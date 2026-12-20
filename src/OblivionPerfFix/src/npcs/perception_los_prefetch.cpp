@@ -54,6 +54,7 @@
 // - H: the helper itself (its prologue up to the result byte's first store), equal to C's call target.
 // - the NPC's own root +0x1A0 at R+0x145.
 #include "common.h"
+#include "../core/rollback_safe.h"
 
 #include <algorithm>
 #include <atomic>
@@ -851,14 +852,15 @@ const char* Discover(const GameModule& game, Sites& s)
     return nullptr;
 }
 
-bool PatchCall(uint8_t* site, const uint8_t* to)
+bool MakeCallSite(uint8_t* site, const uint8_t* to, rollback::PatchSite* out)
 {
     const int64_t rel = to - (site + 5);
     if (rel != static_cast<int32_t>(rel)) return false;
     uint8_t bytes[5] = {0xE8};
     const int32_t rel32 = static_cast<int32_t>(rel);
     memcpy(bytes + 1, &rel32, 4);
-    return WriteCode(site, bytes);
+    *out = rollback::PatchSite::MakeCode(site, bytes, sizeof bytes);
+    return true;
 }
 
 uint64_t g_statFrame = 0;
@@ -900,6 +902,23 @@ bool InstallPerceptionLosPrefetch(bool beforeGameCode, int threads, bool ignoreC
     }
     uint8_t* const region = AllocNearGame(192);
     if (!region) { Log("[perclos] no memory near the game's code: PerceptionLosPrefetch not installed"); return false; }
+    uint8_t* const jmp = region + 64;
+    uint8_t* const joinStub = region + 80;
+    uint8_t* const attJmp = region + 128;
+    uint8_t* const childJmp = region + 144;
+    // Validate all rel32 ranges and snapshot sites before sealing executable memory.
+    rollback::PatchSite coreSites[2]{};
+    if (!MakeCallSite(s.callSite, jmp, &coreSites[0]) || !MakeCallSite(s.settingsCall, region, &coreSites[1])) {
+        FreeOwnCode(region);
+        Log("[perclos] stubs out of reach: PerceptionLosPrefetch not installed");
+        return false;
+    }
+    rollback::PatchSite joinSite{};
+    const bool joinReady = s.joinCall && MakeCallSite(s.joinCall, joinStub, &joinSite);
+    rollback::PatchSite cacheSites[2]{};
+    const bool cacheReady = joinReady && s.selfAttCall && ignoreCache &&
+                            MakeCallSite(s.selfAttCall, attJmp, &cacheSites[0]) &&
+                            MakeCallSite(s.selfChildCall, childJmp, &cacheSites[1]);
     // region +0: the round stub (called instead of the settings getter; the caller's frame is at our entry rsp + 8)
     //   sub rsp,28h; mov rax,getter; call rax; mov [rsp+20h],rax; mov rcx,rdi; lea rdx,[rsp+90h]; mov r8,rax;
     //   mov rax,Prefetch; call rax; mov rax,[rsp+20h]; add rsp,28h; ret
@@ -919,13 +938,11 @@ bool InstallPerceptionLosPrefetch(bool beforeGameCode, int threads, bool ignoreC
     put({0x48, 0x8B, 0x44, 0x24, 0x20});
     put({0x48, 0x83, 0xC4, 0x28});
     put({0xC3});
-    uint8_t* const jmp = region + 64;
     p = jmp;
     put({0xFF, 0x25, 0x00, 0x00, 0x00, 0x00});
     put64(reinterpret_cast<const void*>(&HelperHook));
     // region +80: the join stub (called instead of the world getter at the loop's exit; rcx = the NPC, kept for the getter)
     //   push rcx; sub rsp,20h; mov rax,Join; call rax; add rsp,20h; pop rcx; mov rax,getter; jmp rax
-    uint8_t* const joinStub = region + 80;
     if (s.joinCall) {
         p = joinStub;
         put({0x51});
@@ -938,8 +955,6 @@ bool InstallPerceptionLosPrefetch(bool beforeGameCode, int threads, bool ignoreC
         put({0xFF, 0xE0});
     }
     // region +128 / +144: jmp [rip+0] to the two gather hooks
-    uint8_t* const attJmp = region + 128;
-    uint8_t* const childJmp = region + 144;
     if (s.selfAttCall) {
         p = attJmp;
         put({0xFF, 0x25, 0x00, 0x00, 0x00, 0x00});
@@ -948,13 +963,10 @@ bool InstallPerceptionLosPrefetch(bool beforeGameCode, int threads, bool ignoreC
         put({0xFF, 0x25, 0x00, 0x00, 0x00, 0x00});
         put64(reinterpret_cast<const void*>(&ChildHook));
     }
-    DWORD old;
-    if (!VirtualProtect(region, 192, PAGE_EXECUTE_READ, &old)) {
-        FreeOwnCode(region);
+    if (!rollback::SealExecMemoryOrFree(region, 192, "perclos")) {
         Log("[perclos] could not make the stubs executable: PerceptionLosPrefetch not installed");
         return false;
     }
-    FlushInstructionCache(GetCurrentProcess(), region, 192);
     g_helper = reinterpret_cast<HelperFn>(s.helper);
     g_class = reinterpret_cast<ClassFn>(s.classFn);
     g_rangeConst = s.rangeConst;
@@ -962,22 +974,54 @@ bool InstallPerceptionLosPrefetch(bool beforeGameCode, int threads, bool ignoreC
     g_eye = s.eye;
     g_lwiStatic = reinterpret_cast<uint8_t* const*>(s.lwiStatic);
     g_threads = std::clamp(threads, 0, 8);
-    // the call site first: alone it only forwards to the game's helper (no round state yet)
-    if (!PatchCall(s.callSite, jmp)) { Log("[perclos] could not patch the line-of-sight call: PerceptionLosPrefetch not installed"); return false; }
-    // the join next: alone it finds nothing open
-    if (s.joinCall && PatchCall(s.joinCall, joinStub)) g_joinInstalled = true;
-    else Log("[perclos] the round's exit %s: PerceptionLosPrefetchOverlap stays off", s.joinCall ? "could not be patched" : "differs");
-    // the helper's two NPC gathers (alone they find no valid cache and forward), only with the join (which ends the cache)
-    if (g_joinInstalled && s.selfAttCall && ignoreCache) {
-        g_attached = reinterpret_cast<AttachedFn>(s.attachedFn);
-        g_child = reinterpret_cast<ChildFn>(s.childFn);
-        g_malloc = reinterpret_cast<MallocFn>(s.mallocFn);
-        if (PatchCall(s.selfAttCall, attJmp) && PatchCall(s.selfChildCall, childJmp)) g_cacheInstalled = true;
-        else Log("[perclos] could not patch the helper's gathers: PerceptionLosIgnoreCache stays off");
-    } else if (ignoreCache && !s.selfAttCall) Log("[perclos] the helper's gathers differ: PerceptionLosIgnoreCache stays off");
-    if (!PatchCall(s.settingsCall, region)) {
-        Log("[perclos] could not patch the round's settings call (the call site forwards only): PerceptionLosPrefetch not installed");
+    // Core transaction (call site first, then settings call); owns `region`.
+    const rollback::RollbackOutcome coreRo = rollback::ApplyPatchTransaction(
+        coreSites, region, {}, /*liveExposed=*/!beforeGameCode, "perclos");
+    if (!coreRo.applied) {
+        if (coreRo.canClearOriginals) {
+            g_helper = nullptr;
+            g_class = nullptr;
+            g_fov = nullptr;
+            g_eye = nullptr;
+            g_lwiStatic = nullptr;
+        }
+        Log("[perclos] could not patch %s: PerceptionLosPrefetch not installed",
+            coreRo.failedSite == 0 ? "the line-of-sight call" : "the round's settings call");
         return false;
+    }
+    // Optional round-end join sharing the already-published `region` (codeBase = nullptr).
+    if (joinReady &&
+        rollback::ApplyPatchTransaction(std::span<const rollback::PatchSite>(&joinSite, 1), nullptr, {},
+                                        /*liveExposed=*/!beforeGameCode, "perclos")
+            .applied) {
+        g_joinInstalled = true;
+    } else {
+        Log("[perclos] the round's exit %s: PerceptionLosPrefetchOverlap stays off",
+            s.joinCall ? "could not be patched" : "differs");
+    }
+    // Optional helper NPC gathers (both together, sharing `region`), only with the join (which ends the cache).
+    if (g_joinInstalled && s.selfAttCall && ignoreCache) {
+        if (!cacheReady) {
+            Log("[perclos] could not patch the helper's gathers: PerceptionLosIgnoreCache stays off");
+        } else {
+            g_attached = reinterpret_cast<AttachedFn>(s.attachedFn);
+            g_child = reinterpret_cast<ChildFn>(s.childFn);
+            g_malloc = reinterpret_cast<MallocFn>(s.mallocFn);
+            const rollback::RollbackOutcome cacheRo = rollback::ApplyPatchTransaction(
+                cacheSites, nullptr, {}, /*liveExposed=*/!beforeGameCode, "perclos");
+            if (cacheRo.applied) {
+                g_cacheInstalled = true;
+            } else {
+                if (cacheRo.canClearOriginals) {
+                    g_attached = nullptr;
+                    g_child = nullptr;
+                    g_malloc = nullptr;
+                }
+                Log("[perclos] could not patch the helper's gathers: PerceptionLosIgnoreCache stays off");
+            }
+        }
+    } else if (ignoreCache && !s.selfAttCall) {
+        Log("[perclos] the helper's gathers differ: PerceptionLosIgnoreCache stays off");
     }
     g_installed = true;
     Log("[perclos] perception round exe+0x%X (settings call exe+0x%X), line-of-sight call exe+0x%X -> helper exe+0x%X hooked; "

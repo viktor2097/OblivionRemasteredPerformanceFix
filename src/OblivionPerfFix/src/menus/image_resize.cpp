@@ -16,6 +16,7 @@
 // redirected at its one call site in the TArray version; the self-test compares the result with the game's own
 // function, byte for byte, on many images.
 #include "common.h"
+#include "rollback_safe.h"
 
 #include <emmintrin.h>
 
@@ -219,50 +220,35 @@ bool ApplyImageResizeFix(bool beforeGameCode)
         return false;
     }
     uint8_t* const stub = region + (reinterpret_cast<uintptr_t>(target) & 0xFFFF);
-    const uint8_t jmp[6] = {0xFF, 0x25, 0, 0, 0, 0};
-    void* const hook = reinterpret_cast<void*>(&ResizeHook);
-    memcpy(stub, jmp, sizeof jmp);
-    memcpy(stub + sizeof jmp, &hook, sizeof hook);
-    DWORD old;
-    VirtualProtect(region, kRegion, PAGE_EXECUTE_READ, &old);
-    FlushInstructionCache(GetCurrentProcess(), stub, 14);
     const int64_t rel = stub - (call + 5);
     if (rel != static_cast<int32_t>(rel)) {
         FreeOwnCode(region);
         Log("[resize] call stub out of reach: fix not installed");
         return false;
     }
-    g_original = reinterpret_cast<ViewResizeFn>(target);
+    const uint8_t jmp[6] = {0xFF, 0x25, 0, 0, 0, 0};
+    void* const hook = reinterpret_cast<void*>(&ResizeHook);
+    memcpy(stub, jmp, sizeof jmp);
+    memcpy(stub + sizeof jmp, &hook, sizeof hook);
+    if (!rollback::SealExecMemoryOrFree(region, kRegion, "resize", {}, nullptr, stub, 14)) {
+        Log("[resize] could not make call stub executable: fix not installed");
+        return false;
+    }
+    uint8_t origExpected[5] = {0xE8};
+    const int32_t origRel32 = static_cast<int32_t>(target - (call + 5));
+    memcpy(origExpected + 1, &origRel32, sizeof origRel32);
     uint8_t insn[5] = {0xE8};
     const int32_t rel32 = static_cast<int32_t>(rel);
     memcpy(insn + 1, &rel32, sizeof rel32);
-    size_t first = 5, last = 0;
-    for (size_t i = 0; i < 5; ++i)
-        if (insn[i] != call[i]) { first = std::min(first, i); last = i; }
-    const uintptr_t lo = reinterpret_cast<uintptr_t>(call) + first, hi = reinterpret_cast<uintptr_t>(call) + last;
-    const uintptr_t qword = lo & ~uintptr_t{7};
-    bool ok = false;
-    if (first == 5) {
-        ok = true;
-    } else if (hi < qword + 8) {
-        auto* q = reinterpret_cast<volatile LONG64*>(qword);
-        if (CodeSiteProtect(reinterpret_cast<void*>(qword), 8, &old)) {
-            const LONG64 before = *q;
-            LONG64 after = before;
-            for (size_t i = first; i <= last; ++i)
-                reinterpret_cast<uint8_t*>(&after)[reinterpret_cast<uintptr_t>(call) + i - qword] = insn[i];
-            ok = InterlockedCompareExchange64(q, after, before) == before;
-            VirtualProtect(reinterpret_cast<void*>(qword), 8, old, &old);
-            FlushInstructionCache(GetCurrentProcess(), reinterpret_cast<void*>(qword), 8);
-        }
-    } else if (beforeGameCode) {
-        ok = WriteCode(call, insn);
-    } else {
-        Log("[resize] the call cannot be switched atomically while the game runs: fix not installed");
-    }
-    if (!ok) {
-        FreeOwnCode(region);
-        Log("[resize] writing the call at exe+0x%llX failed: fix not installed", static_cast<unsigned long long>(call - game.base));
+    const ViewResizeFn prevOriginal = g_original;
+    g_original = reinterpret_cast<ViewResizeFn>(target);
+    const rollback::RollbackOutcome outcome = rollback::CommitSingleSiteAtomic(
+        call, origExpected, insn, sizeof insn, beforeGameCode, region, {}, "resize");
+    if (!outcome.applied) {
+        if (outcome.canClearOriginals) g_original = prevOriginal;
+        Log("[resize] writing the call at exe+0x%llX failed (%s): fix not installed",
+            static_cast<unsigned long long>(call - game.base),
+            outcome.lostCas ? "concurrent modification" : outcome.allRestored ? "rolled back" : "retained");
         return false;
     }
     g_call = call;

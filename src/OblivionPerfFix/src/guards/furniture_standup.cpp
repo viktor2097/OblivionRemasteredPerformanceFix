@@ -43,6 +43,7 @@
 // constructor and GUObjectArray by their patterns at start-up. Start-up install when on, then live (`FurnitureStandUpFix=0`
 // later gives the game's answer again).
 #include "common.h"
+#include "../core/rollback_safe.h"
 
 #include <windows.h>
 
@@ -342,23 +343,33 @@ bool InstallFurnitureStandUpFix(bool beforeGameCode, bool enabled)
     if (!s.fname || !s.objArray) return Fail(!s.fname ? "FName's constructor not found" : "GUObjectArray not found");
     uint8_t* const stub = AllocNearGame(kStubSize);
     if (!stub) return Fail("no free memory near the game's code");
+    const int64_t rel = stub - (d.site + 5);
+    if (rel != static_cast<int32_t>(rel)) {
+        FreeOwnCode(stub);
+        return Fail("the stub is out of reach");
+    }
     void* const hook = reinterpret_cast<void*>(&Hook);
     const uint8_t jmpAbs[6] = {0xFF, 0x25, 0, 0, 0, 0};
     memcpy(stub, jmpAbs, 6);
     memcpy(stub + 6, &hook, 8);
-    DWORD old;
-    VirtualProtect(stub, kStubSize, PAGE_EXECUTE_READ, &old);
-    FlushInstructionCache(GetCurrentProcess(), stub, kStubSize);
-    const int64_t rel = stub - (d.site + 5);
-    if (rel != static_cast<int32_t>(rel)) return Fail("the stub is out of reach");
+    if (!rollback::SealExecMemoryOrFree(stub, kStubSize, "standup"))
+        return Fail("could not make stub executable");
     s.original = reinterpret_cast<GetterFn>(d.getter);
     s.dockOff = d.dockOff;
     s.weakOff = d.weakOff;
     s.stateOff = d.stateOff;
     s.stub = stub;
     const int32_t rel32 = static_cast<int32_t>(rel);
-    if (!WriteCode(d.site + 1, std::span<const uint8_t>(reinterpret_cast<const uint8_t*>(&rel32), 4)))
+    const rollback::PatchSite site = rollback::PatchSite::MakeCode(d.site + 1, &rel32, 4);
+    const rollback::RollbackOutcome outcome = rollback::ApplyPatchTransaction(
+        std::span<const rollback::PatchSite>(&site, 1), stub, {}, /*liveExposed=*/false, "standup");
+    if (!outcome.applied) {
+        if (outcome.canClearOriginals) {
+            s.original = nullptr;
+            s.stub = nullptr;
+        }
         return Fail("could not patch IsDocked's call");
+    }
     s.site = d.site;
     s.installed = true;
     s.on = true;

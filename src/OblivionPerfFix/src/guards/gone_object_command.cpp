@@ -93,6 +93,7 @@
 //
 // Both kinds: start-up only (written before game code runs).
 #include "common.h"
+#include "rollback_safe.h"
 
 namespace opf {
 namespace {
@@ -472,17 +473,16 @@ bool InstallCallSite(int which)
         return SiteFail(which, "stub out of reach");
     }
     GoneCmdTestBuildStub(stub, stub, d.helper, &g_skips[which].n);
-    DWORD old;
-    if (!VirtualProtect(stub, kStubMem, PAGE_EXECUTE_READ, &old)) {
-        FreeOwnCode(stub);
+    if (!rollback::SealExecMemoryOrFree(stub, kStubMem, "gonecmd")) {
         return SiteFail(which, "stub protection");
     }
-    FlushInstructionCache(GetCurrentProcess(), stub, kStubMem);
     uint8_t patch[5]{0xE8};
     const int32_t r32 = static_cast<int32_t>(rel);
     memcpy(patch + 1, &r32, 4);
-    if (!WriteCode(d.site, patch)) {
-        FreeOwnCode(stub);
+    const rollback::PatchSite site = rollback::PatchSite::MakeCode(d.site, patch, 5);
+    const rollback::RollbackOutcome outcome = rollback::ApplyPatchTransaction(
+        std::span<const rollback::PatchSite>(&site, 1), stub, {}, CurrentLoadStage() == LoadStage::Late, "gonecmd");
+    if (!outcome.applied) {
         return SiteFail(which, "could not write the handler's call");
     }
     g_handler[which] = d.handler;
@@ -587,6 +587,7 @@ bool InstallDetourSite(int which)
     size_t epiLen = GoneCmdTestNullExit(Game().base, d.handler, d.site, epi, sizeof epi, unwind, sizeof unwind, &unwindLen);
     if (!epiLen) return SiteFail(which, "the handler's unwind data is not one this guard can leave by");  // Discover checked it
     if (d.cont) epiLen = GoneCmdTestContinue(epi, d.cont);  // the null path goes on in the handler (the unwind info stays)
+    if (def.move < 5u || def.move - 5u >= 8u) return SiteFail(which, "a window too long");
     if (kDetCode + StubSizeFor(def, epiLen) > kDetMem) return SiteFail(which, "stub too large");
     uint8_t* const mem = AllocNearGame(kDetMem);
     if (!mem) return SiteFail(which, "no memory near the game's code");
@@ -606,15 +607,11 @@ bool InstallDetourSite(int which)
     table->BeginAddress = static_cast<DWORD>(kDetCode);
     table->EndAddress = static_cast<DWORD>(kDetCode + len);
     table->UnwindData = static_cast<DWORD>(kDetUnwind);
-    DWORD old;
-    if (!VirtualProtect(mem, kDetMem, PAGE_EXECUTE_READ, &old)) {
-        FreeOwnCode(mem);
+    if (!rollback::SealExecMemoryOrFree(mem, kDetMem, "gonecmd")) {
         return SiteFail(which, "stub protection");
     }
-    FlushInstructionCache(GetCurrentProcess(), mem, kDetMem);
     // a stub a stack walk cannot pass would cost crash reports their stacks: not installed without it
-    if (!RtlAddFunctionTable(table, 1, reinterpret_cast<DWORD64>(mem))) {
-        FreeOwnCode(mem);
+    if (!rollback::RegisterUnwindOrFree(mem, table, 1, "gonecmd")) {
         return SiteFail(which, "the stub's unwind info could not be registered");
     }
     uint8_t patch[16] = {0xE9};
@@ -623,15 +620,11 @@ bool InstallDetourSite(int which)
     static const uint8_t nops[8][7] = {{}, {0x90}, {0x66, 0x90}, {0x0F, 0x1F, 0x00}, {0x0F, 0x1F, 0x40, 0x00},
                                          {0x0F, 0x1F, 0x44, 0x00, 0x00}, {0x66, 0x0F, 0x1F, 0x44, 0x00, 0x00},
                                          {0x0F, 0x1F, 0x80, 0x00, 0x00, 0x00, 0x00}};  // the recommended multi-byte nops
-    if (def.move - 5u >= 8u) {
-        RtlDeleteFunctionTable(table);
-        FreeOwnCode(mem);
-        return SiteFail(which, "a window too long");
-    }
     memcpy(patch + 5, nops[def.move - 5], def.move - 5u);
-    if (!WriteCode(d.site, std::span<const uint8_t>(patch, def.move))) {
-        RtlDeleteFunctionTable(table);
-        FreeOwnCode(mem);
+    const rollback::PatchSite site = rollback::PatchSite::MakeCode(d.site, patch, def.move);
+    const rollback::RollbackOutcome outcome = rollback::ApplyPatchTransaction(
+        std::span<const rollback::PatchSite>(&site, 1), mem, {table, true}, CurrentLoadStage() == LoadStage::Late, "gonecmd");
+    if (!outcome.applied) {
         return SiteFail(which, "could not write the handler's code");
     }
     g_handler[which] = d.handler;

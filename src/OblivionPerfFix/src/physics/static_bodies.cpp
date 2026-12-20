@@ -34,6 +34,7 @@
 // Site: InitStaticBodies' call of CreateShapesAndActors, right after its IsInGameThread test (found by pattern, the
 // two call targets checked). Start-up install (one call redirected); afterwards the ini switches it live.
 #include "common.h"
+#include "../core/rollback_safe.h"
 
 #include <atomic>
 #include <cstring>
@@ -83,7 +84,9 @@ int g_minBodies = 64;
 // finds nothing to claim (or claims from a later job, which is as good): the game thread never waits for a worker that
 // took no slice, only for slices in progress. A claimed slice keeps its job (and so the job's fields) alive until done.
 constexpr uint64_t kSliceBits = 20, kSliceMask = (1ull << kSliceBits) - 1;
+constexpr uint64_t kGenShift = 40, kGenMask = (1ull << 24) - 1;
 constexpr int kMaxSlices = static_cast<int>(kSliceMask);
+constexpr int kNoSlice = -1;
 struct Job {
     const uint8_t* helper = nullptr;
     UeArray* bodies = nullptr;
@@ -117,24 +120,49 @@ void Jitter(uint32_t& rnd)
 }
 
 // Opens the job's slices to claims (its fields set before). No slice of the previous job is in progress here.
-void OpenJob(int slices)
+// Returns the 24-bit generation written into bits 40-63 of the claim word.
+uint32_t OpenJobWord(std::atomic<uint64_t>& claimWord, int slices)
 {
-    const uint64_t gen = (g_job.claim.load(std::memory_order_relaxed) >> 40) + 1;
-    g_job.claim.store((gen << 40) | (static_cast<uint64_t>(slices) << kSliceBits), std::memory_order_release);
+    const uint64_t total = static_cast<uint64_t>(slices < 0 ? 0 : (slices > kMaxSlices ? kMaxSlices : slices));
+    const uint64_t gen = ((claimWord.load(std::memory_order_relaxed) >> kGenShift) + 1) & kGenMask;
+    claimWord.store((gen << kGenShift) | (total << kSliceBits), std::memory_order_release);
+    return static_cast<uint32_t>(gen);
 }
 
-int NextSlice() { return static_cast<int>(g_job.claim.load(std::memory_order_relaxed) & kSliceMask); }
+uint32_t OpenJob(int slices) { return OpenJobWord(g_job.claim, slices); }
 
-// Claims the job's next slice; -1 when none is left.
-int ClaimSlice()
+// Claims the job's next slice (unbounded, for worker threads and ParallelStaticBodies); kNoSlice when none is left.
+int ClaimSliceWord(std::atomic<uint64_t>& claimWord)
 {
-    uint64_t c = g_job.claim.load(std::memory_order_acquire);
+    uint64_t c = claimWord.load(std::memory_order_acquire);
     for (;;) {
         const uint64_t slices = (c >> kSliceBits) & kSliceMask, next = c & kSliceMask;
-        if (next >= slices) return -1;
-        if (g_job.claim.compare_exchange_weak(c, c + 1, std::memory_order_acq_rel, std::memory_order_acquire))
+        if (next >= slices) return kNoSlice;
+        if (claimWord.compare_exchange_weak(c, c + 1, std::memory_order_acq_rel, std::memory_order_acquire))
             return static_cast<int>(next);
     }
+}
+
+int ClaimSlice() { return ClaimSliceWord(g_job.claim); }
+
+// Atomically claims the next slice only if the packed claim word still belongs to `expectedGen` and `next <= lastRequiredSlice`
+// (and `next < total`). Re-validates all three conditions from the fresh snapshot on every CAS retry. Returns kNoSlice otherwise.
+int ClaimThroughWord(std::atomic<uint64_t>& claimWord, uint32_t expectedGen, uint32_t lastRequiredSlice)
+{
+    uint64_t c = claimWord.load(std::memory_order_acquire);
+    for (;;) {
+        const uint32_t gen = static_cast<uint32_t>(c >> kGenShift);
+        const uint32_t total = static_cast<uint32_t>((c >> kSliceBits) & kSliceMask);
+        const uint32_t next = static_cast<uint32_t>(c & kSliceMask);
+        if (gen != expectedGen || next >= total || next > lastRequiredSlice) return kNoSlice;
+        if (claimWord.compare_exchange_weak(c, c + 1, std::memory_order_acq_rel, std::memory_order_acquire))
+            return static_cast<int>(next);
+    }
+}
+
+int ClaimThrough(uint32_t expectedGen, uint32_t lastRequiredSlice)
+{
+    return ClaimThroughWord(g_job.claim, expectedGen, lastRequiredSlice);
 }
 
 void RunOneSlice(int s)
@@ -354,17 +382,21 @@ bool InstallParallelStaticBodies(bool beforeGameCode, int threads, int minBodies
     if (!StartPool(threads)) return Fail("no helper threads");
     uint8_t* const stub = AllocNearGame(16);
     if (!stub) return Fail("no free memory near the game's code");
+    const int64_t rel = stub - (g.call + 5);
+    if (rel != static_cast<int32_t>(rel)) {
+        FreeOwnCode(stub);
+        return Fail("the hook is out of reach");
+    }
     const uint8_t jmpAbs[6] = {0xFF, 0x25, 0, 0, 0, 0};
     void* const hook = reinterpret_cast<void*>(&CreateHook);
     memcpy(stub, jmpAbs, sizeof jmpAbs);
     memcpy(stub + sizeof jmpAbs, &hook, sizeof hook);
-    DWORD old;
-    VirtualProtect(stub, 16, PAGE_EXECUTE_READ, &old);
-    FlushInstructionCache(GetCurrentProcess(), stub, 16);
-    const int64_t rel = stub - (g.call + 5);
-    if (rel != static_cast<int32_t>(rel)) return Fail("the hook is out of reach");
+    if (!rollback::SealExecMemoryOrFree(stub, 16, "bodies")) return Fail("could not make stub executable");
     const int32_t rel32 = static_cast<int32_t>(rel);
-    if (!WriteCode(g.call + 1, std::span<const uint8_t>(reinterpret_cast<const uint8_t*>(&rel32), 4))) return Fail("could not patch the call");
+    const rollback::PatchSite site = rollback::PatchSite::MakeCode(g.call + 1, &rel32, 4);
+    const rollback::RollbackOutcome outcome =
+        rollback::ApplyPatchTransaction(std::span<const rollback::PatchSite>(&site, 1), stub, {}, /*liveExposed=*/false, "bodies");
+    if (!outcome.applied) return Fail("could not patch the call");
     g_installed = true;
     Log("[bodies] installed (%d helper threads, at least %d bodies per component)", g_threads, g_minBodies);
     return true;
@@ -775,20 +807,35 @@ bool PipeFail(const char* what)
     return false;
 }
 
-bool RedirectCall(uint8_t* call, void* target)
+struct CallRedirect {
+    uint8_t* call;
+    void* target;
+};
+
+bool RedirectCalls(std::span<const CallRedirect> calls)
 {
-    uint8_t* const stub = AllocNearGame(16);
-    if (!stub) return false;
+    if (calls.empty() || calls.size() > 8) return false;
+    const size_t sz = calls.size() * 16;
+    uint8_t* const region = AllocNearGame(sz);
+    if (!region) return false;
     const uint8_t jmpAbs[6] = {0xFF, 0x25, 0, 0, 0, 0};
-    memcpy(stub, jmpAbs, sizeof jmpAbs);
-    memcpy(stub + sizeof jmpAbs, &target, sizeof target);
-    DWORD old;
-    VirtualProtect(stub, 16, PAGE_EXECUTE_READ, &old);
-    FlushInstructionCache(GetCurrentProcess(), stub, 16);
-    const int64_t rel = stub - (call + 5);
-    if (rel != static_cast<int32_t>(rel)) return false;
-    const int32_t rel32 = static_cast<int32_t>(rel);
-    return WriteCode(call + 1, std::span<const uint8_t>(reinterpret_cast<const uint8_t*>(&rel32), 4));
+    rollback::PatchSite sites[8]{};
+    for (size_t i = 0; i < calls.size(); ++i) {
+        uint8_t* const stub = region + i * 16;
+        const int64_t rel = stub - (calls[i].call + 5);
+        if (rel != static_cast<int32_t>(rel)) {
+            FreeOwnCode(region);
+            return false;
+        }
+        memcpy(stub, jmpAbs, sizeof jmpAbs);
+        memcpy(stub + sizeof jmpAbs, &calls[i].target, sizeof calls[i].target);
+        const int32_t rel32 = static_cast<int32_t>(rel);
+        sites[i] = rollback::PatchSite::MakeCode(calls[i].call + 1, &rel32, 4);
+    }
+    if (!rollback::SealExecMemoryOrFree(region, sz, "bodies")) return false;
+    const rollback::RollbackOutcome outcome = rollback::ApplyPatchTransaction(
+        std::span<const rollback::PatchSite>(sites, calls.size()), region, {}, /*liveExposed=*/false, "bodies");
+    return outcome.applied;
 }
 }  // namespace
 
@@ -848,8 +895,11 @@ bool InstallPipelinedSceneAdd(bool beforeGameCode, int minBodies)
     DescribeThread(t, L"OblivionPerfFix scene add");
     CloseHandle(t);
     // The inner call first (it passes straight through while nothing is pipelined), then the outer one.
-    if (!RedirectCall(gp.siteB, reinterpret_cast<void*>(&ToSolverStub))) return PipeFail("could not patch AddActorToSolver's call");
-    if (!RedirectCall(gp.siteA, reinterpret_cast<void*>(&SceneAddHook))) return PipeFail("could not patch AddActorsToScene's call");
+    const CallRedirect redirects[2] = {
+        {gp.siteB, reinterpret_cast<void*>(&ToSolverStub)},
+        {gp.siteA, reinterpret_cast<void*>(&SceneAddHook)},
+    };
+    if (!RedirectCalls(redirects)) return PipeFail("could not patch scene-add calls");
     g_pipeInstalled = true;
     Log("[bodies] scene add installed (at least %d bodies)", g_pipeMin);
     return true;
@@ -1059,9 +1109,12 @@ bool InstallDirtyTreeQuickInsert(bool beforeGameCode)
     if (*g_leafCap < 1 || *g_leafCap > 1024) return QiFail("leaf capacity out of range");
     g_fbs = reinterpret_cast<FbsFn>(fbs);
     g_insertLeaf = reinterpret_cast<InsertLeafFn>(il);
-    if (!RedirectCall(fbsCall, reinterpret_cast<void*>(&FbsHook))) return QiFail("could not patch FindBestSibling's call");
-    if (!RedirectCall(call1, reinterpret_cast<void*>(&DirtyInsertHook)) || !RedirectCall(call2, reinterpret_cast<void*>(&DirtyInsertHook)))
-        return QiFail("could not patch the dirty-tree inserts");
+    const CallRedirect redirects[3] = {
+        {fbsCall, reinterpret_cast<void*>(&FbsHook)},
+        {call1, reinterpret_cast<void*>(&DirtyInsertHook)},
+        {call2, reinterpret_cast<void*>(&DirtyInsertHook)},
+    };
+    if (!RedirectCalls(redirects)) return QiFail("could not patch dirty-tree insert calls");
     g_qiInstalled = true;
     Log("[bodies] dirty-tree quick insert installed: InsertLeaf exe+0x%X (dirty calls exe+0x%X / 0x%X), FindBestSibling exe+0x%X, "
         "leaf capacity exe+0x%X (%d)",
@@ -1189,23 +1242,38 @@ struct Ctx34 {
     UeArray* bodies;
     UeArray* transforms;
     int n;
+    int slices;
+    uint32_t gen;
     bool stream;
     uint64_t waitUs = 0, tailUs = 0;
     int gtSlices = 0;
 };
 
-// The game thread needs slice s: while no helper has taken it yet, make the next unclaimed slice (<= s: they go in array
-// order) itself; once s is taken, wait for it (slices beyond s would only delay the game thread's own next chunk).
-void WaitSlice(int s, Ctx34& c)
+// Last slice index required for the 64-body chunk starting at `start` of an `n`-body component (bodies [0, n - 1) come from
+// slices; body n - 1 was created alone on the game thread before OpenJob). Clamped to totalSlices - 1; kNoSlice if none.
+int ChunkEndSlice(int start, int n, int totalSlices)
+{
+    const int m = n - 1;
+    const int end = start + kChunk < n ? start + kChunk : n;
+    const int slicedEnd = end < m ? end : m;
+    if (start < 0 || start >= slicedEnd || totalSlices <= 0) return kNoSlice;
+    int last = (slicedEnd - 1) / kSlice34;
+    if (last >= totalSlices) last = totalSlices - 1;
+    return last;
+}
+
+// The game thread needs slice s (belonging to a chunk spanning through lastRequiredSlice): while any unclaimed slice
+// <= lastRequiredSlice of this job generation remains, atomically claim and run it (never over-claiming past
+// lastRequiredSlice); once all slices through lastRequiredSlice are claimed, wait for slice s to finish.
+void WaitSlice(int s, int lastRequiredSlice, Ctx34& c)
 {
     uint64_t t0 = 0;
+    const uint32_t bound = static_cast<uint32_t>(lastRequiredSlice < s ? s : lastRequiredSlice);
     for (;;) {
         const int done = g_job.done.load(std::memory_order_acquire);  // before the flag: a slice finished after it changes it
         if (g_job.sliceDone[s].load(std::memory_order_acquire)) break;
-        if (NextSlice() <= s) {
-            const int k = ClaimSlice();
-            if (k >= 0) { RunOneSlice(k); ++c.gtSlices; continue; }
-        }
+        const int k = ClaimThrough(c.gen, bound);
+        if (k >= 0) { RunOneSlice(k); ++c.gtSlices; continue; }
         if (!t0) t0 = NowUs();
         WaitWord(g_job.done, g_doneGate, [done](int v) { return v != done; });
     }
@@ -1240,12 +1308,14 @@ void ChunkLoop(void* p)
         g_ps.active.store(true, std::memory_order_release);
         SetEvent(g_pipeGo);
     }
-    const int m = c.n - 1;  // bodies [0, m) come from the slices; body m (the game's first) was made before
-    uint8_t made = 1;       // the lambda's first capture: creation already done
+    static_assert(kChunk % kSlice34 == 0, "kChunk must be an exact multiple of kSlice34");
+    uint8_t made = 1;  // the lambda's first capture: creation already done
     for (int start = 0; start < c.n; start += kChunk) {
         const int end = start + kChunk < c.n ? start + kChunk : c.n;
-        const int slicedEnd = end < m ? end : m;
-        for (int s = start / kSlice34; s * kSlice34 < slicedEnd; ++s) WaitSlice(s, c);
+        const int chunkEndSlice = ChunkEndSlice(start, c.n, c.slices);
+        if (chunkEndSlice >= 0) {
+            for (int s = start / kSlice34; s <= chunkEndSlice; ++s) WaitSlice(s, chunkEndSlice, c);
+        }
         alignas(16) uint8_t copy[kHelperCopy];
         memcpy(copy, c.h, kHelperCopy);
         UeArray b{c.bodies->data + static_cast<size_t>(start) * 8, end - start, end - start};
@@ -1309,13 +1379,13 @@ bool PipelinedCreate(uint8_t* h, UeArray* bodies, UeArray* transforms, int n, bo
     g_job.sliceDone = g_sliceFlags.get();
     g_job.done.store(0, std::memory_order_relaxed);
     g_job.failed.store(0, std::memory_order_relaxed);
-    OpenJob(slices);
+    const uint32_t gen = OpenJob(slices);
     const int wake = slices < g_threads ? slices : g_threads;
     if (wake > 0) ReleaseSemaphore(g_wake, wake, nullptr);
-    Ctx34 ctx{h, bodies, transforms, n, stream};
+    Ctx34 ctx{h, bodies, transforms, n, slices, gen, stream};
     FRef fr{&ChunkLoop, &ctx};
     g34.execWrite(scene, &fr);  // the game's ExecuteWrite: write lock, ChunkLoop, unlock
-    for (int s = 0; s < slices; ++s) WaitSlice(s, ctx);  // all made already (every chunk waited); a guard
+    for (int s = 0; s < slices; ++s) WaitSlice(s, s, ctx);  // all made already (every chunk waited); a guard
     JoinSlices(slices);  // every done count in (a slice reads the job only until its count)
     if (g_job.failed.load() != 0) Log("[bodies] pipelined creation: a slice failed (not expected for static bodies)");
     g_job.sliceDone = nullptr;
@@ -1418,6 +1488,26 @@ void PipelinedBodyCreationTestSetup(void* lambda, void* execWrite, uint32_t post
     g34.postOff = postOff;
     g34.postBit = postBit;
     g34Found = true;
+}
+
+uint32_t StaticBodiesTestOpenClaimWord(std::atomic<uint64_t>& claimWord, int slices)
+{
+    return OpenJobWord(claimWord, slices);
+}
+
+int StaticBodiesTestClaimSlice(std::atomic<uint64_t>& claimWord)
+{
+    return ClaimSliceWord(claimWord);
+}
+
+int StaticBodiesTestClaimThrough(std::atomic<uint64_t>& claimWord, uint32_t expectedGen, uint32_t lastRequiredSlice)
+{
+    return ClaimThroughWord(claimWord, expectedGen, lastRequiredSlice);
+}
+
+int StaticBodiesTestChunkEndSlice(int start, int n, int slices)
+{
+    return ChunkEndSlice(start, n, slices);
 }
 
 }  // namespace opf

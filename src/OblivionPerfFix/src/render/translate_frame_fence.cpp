@@ -44,6 +44,7 @@
 //    FRHICommandEndFrame, whose vtable must be BeginFrame's + 0x10 (the two commands are declared together);
 //  - FGraphEvent::IsComplete's "closed" bit from its inlined copies (all must agree).
 #include "common.h"
+#include "rollback_safe.h"
 
 #include <atomic>
 #include <cstring>
@@ -223,11 +224,16 @@ bool InstallFrameFence(bool beforeGameCode)
     if (g.installed) return true;
     if (!g.found && !FindFrameFence()) return false;
     if (memcmp(g.beginFrame, kPrologue, sizeof kPrologue) != 0) return Fail("BeginFrame's first instruction changed");
-    if (!g.region) g.region = AllocNearGame(0x10000);
-    if (!g.region) return Fail("no free memory near the game's code");
+    uint8_t* const region = AllocNearGame(0x10000);
+    if (!region) return Fail("no free memory near the game's code");
     // region: [0] trampoline: the replaced instruction, jmp [rip+0] -> BeginFrame + 5; [32] jmp [rip+0] -> hook
-    uint8_t* const trampoline = g.region;
-    uint8_t* const stub = g.region + 32;
+    uint8_t* const trampoline = region;
+    uint8_t* const stub = region + 32;
+    const int64_t rel = stub - (g.beginFrame + 5);
+    if (rel != static_cast<int32_t>(rel)) {
+        FreeOwnCode(region);
+        return Fail("the hook is out of reach");
+    }
     const uint8_t jmpAbs[6] = {0xFF, 0x25, 0, 0, 0, 0};
     uint8_t* const resume = g.beginFrame + sizeof kPrologue;
     void* const hook = reinterpret_cast<void*>(&BeginFrameHook);
@@ -236,34 +242,20 @@ bool InstallFrameFence(bool beforeGameCode)
     memcpy(trampoline + sizeof kPrologue + sizeof jmpAbs, &resume, sizeof resume);
     memcpy(stub, jmpAbs, sizeof jmpAbs);
     memcpy(stub + sizeof jmpAbs, &hook, sizeof hook);
-    DWORD old;
-    VirtualProtect(g.region, 0x10000, PAGE_EXECUTE_READ, &old);
-    FlushInstructionCache(GetCurrentProcess(), g.region, 64);
-    g.original = reinterpret_cast<BeginFrameFn>(trampoline);
-
-    const int64_t rel = stub - (g.beginFrame + 5);
-    if (rel != static_cast<int32_t>(rel)) return Fail("the hook is out of reach");
+    if (!rollback::SealExecMemoryOrFree(region, 0x10000, "rdg", {}, nullptr, region, 64))
+        return Fail("could not make the trampoline executable");
     uint8_t jmp[5] = {0xE9};
     const int32_t rel32 = static_cast<int32_t>(rel);
     memcpy(jmp + 1, &rel32, sizeof rel32);
-    // The 5 bytes are one instruction inside one aligned qword: a thread is either before it or past it, so the
-    // switch is a single atomic write even while the render thread runs.
-    const uintptr_t at = reinterpret_cast<uintptr_t>(g.beginFrame);
-    bool ok = false;
-    if ((at & 7) <= 3) {
-        auto* q = reinterpret_cast<volatile LONG64*>(at & ~uintptr_t{7});
-        if (CodeSiteProtect(const_cast<LONG64*>(q), 8, &old)) {
-            const LONG64 before = *q;
-            LONG64 after = before;
-            memcpy(reinterpret_cast<uint8_t*>(&after) + (at & 7), jmp, sizeof jmp);
-            ok = InterlockedCompareExchange64(q, after, before) == before;
-            VirtualProtect(const_cast<LONG64*>(q), 8, old, &old);
-            FlushInstructionCache(GetCurrentProcess(), const_cast<LONG64*>(q), 8);
-        }
-    } else if (beforeGameCode) {
-        ok = WriteCode(g.beginFrame, jmp);
+    const BeginFrameFn prevOrig = g.original;
+    g.original = reinterpret_cast<BeginFrameFn>(trampoline);
+    const rollback::RollbackOutcome outcome = rollback::CommitSingleSiteAtomic(
+        g.beginFrame, kPrologue, jmp, sizeof jmp, beforeGameCode, region, {}, "rdg");
+    if (!outcome.applied) {
+        if (outcome.canClearOriginals) g.original = prevOrig;
+        return Fail("could not place the detour");
     }
-    if (!ok) return Fail("could not place the detour");
+    g.region = region;
     g.installed = true;
     Log("[rdg] frame fence installed (BeginFrame detoured)");
     return true;

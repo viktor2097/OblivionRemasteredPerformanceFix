@@ -29,6 +29,7 @@
 // The swim lock and every frame of a game without a swim are not touched. Off (live): the game's own test and the
 // game's down path again, bit for bit.
 #include "common.h"
+#include "rollback_safe.h"
 
 #include <atomic>
 #include <cstring>
@@ -261,38 +262,44 @@ bool InstallArmsAfterSwimFix(bool beforeGameCode)
     memcpy(&data->k, d.k, 8);
     data->tol = kTolerance;
     uint8_t* const downStub = mem + 0x100;
+    const auto relFits = [](const uint8_t* from, const uint8_t* to) {
+        const int64_t r = to - from;
+        return r == static_cast<int32_t>(r);
+    };
+    const int64_t rel = mem - (d.site + 10), relDown = downStub - (d.downJbe + 6);
+    if (rel != static_cast<int32_t>(rel) || relDown != static_cast<int32_t>(relDown) ||
+        !relFits(mem + 143, d.setter) || !relFits(mem + 160, d.normal) ||
+        !relFits(mem + 186, d.back) || !relFits(downStub + 38, d.downPose)) {
+        FreeOwnCode(mem);
+        return Fail("the stub is out of reach");
+    }
     const size_t len = ArmsAfterSwimBuildStub(mem, data, d.back, d.normal, d.setter, d.flagOff, d.upOff, d.speedOff);
     const size_t len2 = ArmsAfterSwimBuildDownStub(downStub, data, d.downPose, d.flagOff);
-    DWORD old;
-    if (len != 186 || len2 != 38 || !VirtualProtect(mem, 0x1000, PAGE_EXECUTE_READ, &old)) {
+    if (len != 186 || len2 != 38) {
         FreeOwnCode(mem);
         return Fail("stub");
     }
-    FlushInstructionCache(GetCurrentProcess(), mem, 0x1000);
+    if (!rollback::SealExecMemoryOrFree(mem, 0x1000, "armswim")) {
+        return Fail("stub");
+    }
     // the blend's test: the block's movsd [rbp+d8],xmm0 first (it is overwritten), then jmp stub, then nops to +0x43
     uint8_t patch[kSiteLen];
     memcpy(patch, d.block + kMovsd, 5);
     patch[5] = 0xE9;
-    const int64_t rel = mem - (d.site + 10), relDown = downStub - (d.downJbe + 6);
-    if (rel != static_cast<int32_t>(rel) || relDown != static_cast<int32_t>(relDown)) {
-        FreeOwnCode(mem);
-        return Fail("the stub is out of reach");
-    }
     Put32(patch + 6, static_cast<int32_t>(rel));
     static const uint8_t kNops[16] = {0x66, 0x0F, 0x1F, 0x84, 0x00, 0x00, 0x00, 0x00, 0x00, 0x0F, 0x1F, 0x80, 0x00, 0x00, 0x00, 0x00};
     memcpy(patch + 10, kNops, 16);
-    uint8_t downRel[4], oldDownRel[4];
+    uint8_t downRel[4];
     Put32(downRel, static_cast<int32_t>(relDown));
-    memcpy(oldDownRel, d.downJbe + 2, 4);
     // the down branch first (its stub starts off, and clears only a flag the fixed blend would end anyway), then the test
-    if (!WriteCode(d.downJbe + 2, downRel)) {
-        FreeOwnCode(mem);
-        return Fail("could not write the down branch's jump");
-    }
-    if (!WriteCode(d.site, patch)) {
-        WriteCode(d.downJbe + 2, oldDownRel);
-        FreeOwnCode(mem);
-        return Fail("could not write the blend's test");
+    const rollback::PatchSite sites[2] = {
+        rollback::PatchSite::MakeCode(d.downJbe + 2, downRel, 4),
+        rollback::PatchSite::MakeCode(d.site, patch, kSiteLen),
+    };
+    const rollback::RollbackOutcome outcome = rollback::ApplyPatchTransaction(
+        sites, mem, {}, /*liveExposed=*/!beforeGameCode, "armswim");
+    if (!outcome.applied) {
+        return Fail(outcome.failedSite == 0 ? "could not write the down branch's jump" : "could not write the blend's test");
     }
     s.site = d.site;
     s.downJbe = d.downJbe;

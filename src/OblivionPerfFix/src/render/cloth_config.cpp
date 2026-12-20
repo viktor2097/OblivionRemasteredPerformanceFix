@@ -40,6 +40,7 @@
 //   facade:    views {T* data, int32 num}: Key +0x08 (FString), LowValue +0x18, HighValue +0x28
 //              (FVector3f), StringValue +0x38 (FString), Flags +0x48 (uint8); collection at +0xA8.
 #include "common.h"
+#include "rollback_safe.h"
 
 #include <emmintrin.h>
 #include <intrin.h>
@@ -490,61 +491,41 @@ uint8_t* AllocNear(size_t size)
 // Points the call at a stub "jmp [rip+0]; dq hook". The stub sits at the original target's address
 // modulo 64 KB, so the new rel32 keeps its low 16 bits and only two bytes of the instruction change;
 // when those lie in one aligned qword the switch is a single atomic write (safe while the game runs).
-bool Redirect(uint8_t* call, void* hook, bool beforeGameCode)
+bool Redirect(uint8_t* call, uint8_t* original, void* hook, bool beforeGameCode, bool* canClearOrigOut)
 {
+    if (canClearOrigOut) *canClearOrigOut = true;
     constexpr size_t kRegion = 0x20000;
-    uint8_t* const original = RipTarget(call, 1, 5);
     uint8_t* const region = AllocNear(kRegion);
     if (!region) {
         Log("[cloth] no free memory near the game's code for the call stub: fix disabled");
         return false;
     }
     uint8_t* const stub = region + (reinterpret_cast<uintptr_t>(original) & 0xFFFF);
-    const uint8_t jmp[6] = {0xFF, 0x25, 0, 0, 0, 0};
-    memcpy(stub, jmp, sizeof jmp);
-    memcpy(stub + sizeof jmp, &hook, sizeof hook);
-    DWORD old;
-    VirtualProtect(region, kRegion, PAGE_EXECUTE_READ, &old);
-    FlushInstructionCache(GetCurrentProcess(), stub, 14);
-
     const int64_t rel = stub - (call + 5);
     if (rel != static_cast<int32_t>(rel)) {
         FreeOwnCode(region);
         Log("[cloth] call stub out of reach: fix disabled");
         return false;
     }
+    const uint8_t jmp[6] = {0xFF, 0x25, 0, 0, 0, 0};
+    memcpy(stub, jmp, sizeof jmp);
+    memcpy(stub + sizeof jmp, &hook, sizeof hook);
+    if (!rollback::SealExecMemoryOrFree(region, kRegion, "cloth", {}, nullptr, stub, 14)) {
+        Log("[cloth] could not make call stub executable: fix disabled");
+        return false;
+    }
+    uint8_t origExpected[5] = {0xE8};
+    const int32_t origRel32 = static_cast<int32_t>(original - (call + 5));
+    memcpy(origExpected + 1, &origRel32, sizeof origRel32);
     uint8_t insn[5] = {0xE8};
     const int32_t rel32 = static_cast<int32_t>(rel);
     memcpy(insn + 1, &rel32, sizeof rel32);
-    size_t first = 5, last = 0;
-    for (size_t i = 0; i < 5; ++i)
-        if (insn[i] != call[i]) { first = std::min(first, i); last = i; }
-    const uintptr_t lo = reinterpret_cast<uintptr_t>(call) + first, hi = reinterpret_cast<uintptr_t>(call) + last;
-    const uintptr_t qword = lo & ~uintptr_t{7};
-    bool ok;
-    if (first == 5) {
-        ok = true;  // unreachable: the stub is never the original target
-    } else if (hi < qword + 8) {
-        auto* q = reinterpret_cast<volatile LONG64*>(qword);
-        ok = CodeSiteProtect(reinterpret_cast<void*>(qword), 8, &old) != 0;
-        if (ok) {
-            const LONG64 before = *q;
-            LONG64 after = before;
-            for (size_t i = first; i <= last; ++i)
-                reinterpret_cast<uint8_t*>(&after)[reinterpret_cast<uintptr_t>(call) + i - qword] = insn[i];
-            ok = InterlockedCompareExchange64(q, after, before) == before;
-            VirtualProtect(reinterpret_cast<void*>(qword), 8, old, &old);
-            FlushInstructionCache(GetCurrentProcess(), reinterpret_cast<void*>(qword), 8);
-        }
-    } else if (beforeGameCode) {
-        ok = WriteCode(call, insn);
-    } else {
-        Log("[cloth] the call cannot be switched atomically while the game runs: fix disabled");
-        ok = false;
-    }
-    if (!ok) {
-        FreeOwnCode(region);
-        Log("[cloth] writing the call at exe+0x%X failed: fix disabled", static_cast<unsigned>(call - Game().base));
+    const rollback::RollbackOutcome outcome = rollback::CommitSingleSiteAtomic(
+        call, origExpected, insn, sizeof insn, beforeGameCode, region, {}, "cloth");
+    if (!outcome.applied) {
+        if (canClearOrigOut) *canClearOrigOut = outcome.canClearOriginals;
+        Log("[cloth] writing the call at exe+0x%X failed (%s): fix disabled", static_cast<unsigned>(call - Game().base),
+            outcome.lostCas ? "concurrent modification" : outcome.allRestored ? "rolled back" : "retained");
         return false;
     }
     g.stub = stub;
@@ -559,8 +540,13 @@ bool ApplyClothConfigFix(bool beforeGameCode)
     if (g.installed) return true;
     const GameModule& game = Game();
     if (!g.found && !Find(game)) return false;
+    const InitializeFn prevOrig = g.original;
     g.original = reinterpret_cast<InitializeFn>(g.initialize);
-    if (!Redirect(g.callSite, reinterpret_cast<void*>(&InitializeHook), beforeGameCode)) return false;
+    bool canClearOrig = false;
+    if (!Redirect(g.callSite, g.initialize, reinterpret_cast<void*>(&InitializeHook), beforeGameCode, &canClearOrig)) {
+        if (canClearOrig) g.original = prevOrig;
+        return false;
+    }
     g.installed = true;
     Log("[cloth] config cache installed (call stub at %p)", static_cast<void*>(g.stub));
     return true;

@@ -28,6 +28,7 @@
 // Found by bytes: the deferred renderer's call (the capture flag of the view, the scene's manager, the call) and, inside
 // the called function, the pool's field with the vtable slots of AddRef. Start-up install, then live.
 #include "common.h"
+#include "rollback_safe.h"
 
 #include <atomic>
 #include <cstddef>
@@ -154,6 +155,49 @@ uint32_t Disp32(const uint8_t* p)
     return v;
 }
 
+bool CommitCaptureShadowPoolPatch(const CaptureShadowPoolSites& s, const rollback::RollbackOps& ops = {},
+                                  rollback::RollbackOutcome* outRo = nullptr, const char** errOut = nullptr)
+{
+    uint8_t* const thunk = AllocNearGame(16);  // jmp [rip+0]; dq hook
+    if (!thunk) {
+        if (errOut) *errOut = "no free memory near the game's code";
+        return false;
+    }
+    const uint8_t jmp[6] = {0xFF, 0x25, 0, 0, 0, 0};
+    void* const hook = reinterpret_cast<void*>(&InitializeHook);
+    memcpy(thunk, jmp, sizeof jmp);
+    memcpy(thunk + 6, &hook, sizeof hook);
+    const int64_t rel = thunk - (s.call + 5);
+    const int32_t rel32 = static_cast<int32_t>(rel);
+    if (rel != rel32) {
+        const auto freeFn = ops.freeCode ? ops.freeCode : &FreeOwnCode;
+        (void)freeFn(thunk);
+        if (errOut) *errOut = "thunk out of reach";
+        return false;
+    }
+    if (!rollback::SealExecMemoryOrFree(thunk, 16, "capshadow", ops)) {
+        if (errOut) *errOut = "could not seal thunk memory";
+        return false;
+    }
+    g_orig = reinterpret_cast<InitializeFn>(s.initialize);
+    g_field = s.field;
+    uint8_t patch[5]{0xE8};
+    memcpy(patch + 1, &rel32, 4);
+    const rollback::PatchSite site = rollback::PatchSite::MakeCode(s.call, patch, sizeof patch);
+    const rollback::RollbackOutcome ro = rollback::ApplyPatchTransaction(
+        std::span<const rollback::PatchSite>(&site, 1), thunk, {}, /*liveExposed=*/false, "capshadow", ops);
+    if (outRo) *outRo = ro;
+    if (!ro.applied) {
+        if (ro.canClearOriginals) {
+            g_orig = nullptr;
+            g_field = 0;
+        }
+        if (errOut) *errOut = "could not write the call";
+        return false;
+    }
+    return true;
+}
+
 }  // namespace
 
 const char* CaptureShadowPoolFind(const GameModule& game, CaptureShadowPoolSites* out)
@@ -202,31 +246,9 @@ bool InstallCaptureShadowPool(bool beforeGameCode)
         Log("[capshadow] CaptureShadowPoolKeep not installed: %s (another game version?)", why);
         return false;
     }
-    uint8_t* const thunk = AllocNearGame(16);  // jmp [rip+0]; dq hook
-    if (!thunk) {
-        Log("[capshadow] CaptureShadowPoolKeep not installed: no free memory near the game's code");
-        return false;
-    }
-    const uint8_t jmp[6] = {0xFF, 0x25, 0, 0, 0, 0};
-    void* const hook = reinterpret_cast<void*>(&InitializeHook);
-    memcpy(thunk, jmp, sizeof jmp);
-    memcpy(thunk + 6, &hook, sizeof hook);
-    DWORD old;
-    const int64_t rel = thunk - (s.call + 5);
-    bool ok = VirtualProtect(thunk, 16, PAGE_EXECUTE_READ, &old) && rel == static_cast<int32_t>(rel);
-    if (ok) {
-        FlushInstructionCache(GetCurrentProcess(), thunk, 16);
-        g_orig = reinterpret_cast<InitializeFn>(s.initialize);
-        g_field = s.field;
-        uint8_t patch[5]{0xE8};
-        const int32_t rel32 = static_cast<int32_t>(rel);
-        memcpy(patch + 1, &rel32, 4);
-        ok = WriteCode(s.call, patch);
-    }
-    if (!ok) {
-        FreeOwnCode(thunk);
-        g_orig = nullptr;
-        Log("[capshadow] CaptureShadowPoolKeep not installed: could not write the call");
+    const char* err = nullptr;
+    if (!CommitCaptureShadowPoolPatch(s, {}, nullptr, &err)) {
+        Log("[capshadow] CaptureShadowPoolKeep not installed: %s", err ? err : "could not write the call");
         return false;
     }
     g_installed = true;

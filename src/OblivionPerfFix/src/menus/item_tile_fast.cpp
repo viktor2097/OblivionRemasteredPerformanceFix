@@ -48,6 +48,7 @@
 // refuses with a log line), then live (a switch takes effect at the next list build). Shares the build's begin and end
 // calls with ItemSortMemo (container_list_window.cpp).
 #include "common.h"
+#include "rollback_safe.h"
 
 #include <atomic>
 #include <cstddef>
@@ -430,12 +431,9 @@ bool InstallItemTileFast(bool beforeGameCode)
         memcpy(t + 128 + 16 * i, jmp, sizeof jmp);
         memcpy(t + 128 + 16 * i + 6, &hooks[i], 8);
     }
-    DWORD old;
-    if (!VirtualProtect(t, 192, PAGE_EXECUTE_READ, &old)) {
-        FreeOwnCode(t);
+    if (!rollback::SealExecMemoryOrFree(t, 192, "tilefast")) {
         return Fail("thunk protection");
     }
-    FlushInstructionCache(GetCurrentProcess(), t, 192);
     g_dfs = reinterpret_cast<DfsFn>(s.dfsFn);
     g_instFn = reinterpret_cast<Fn4>(s.instFn);
     // Sites: the count, the template call, the search, then the walk (it reads the count; all are inert until a build
@@ -463,16 +461,18 @@ bool InstallItemTileFast(bool beforeGameCode)
         g_instFn = nullptr;
         return Fail("thunk out of reach");
     }
-    uint8_t saved[4][7];
+    rollback::PatchSite patchSites[4]{};
     for (int i = 0; i < 4; ++i) {
-        memcpy(saved[i], sites[i].at, sites[i].len);
-        if (!WriteCode(sites[i].at, std::span<const uint8_t>(sites[i].bytes, sites[i].len))) {
-            for (int j = 0; j < i; ++j) WriteCode(sites[j].at, std::span<const uint8_t>(saved[j], sites[j].len));
-            FreeOwnCode(t);  // start-up: nothing runs it, every site holds the game's bytes again
+        patchSites[i] = rollback::PatchSite::MakeCode(sites[i].at, sites[i].bytes, sites[i].len);
+    }
+    const rollback::RollbackOutcome outcome = rollback::ApplyPatchTransaction(
+        patchSites, t, {}, /*liveExposed=*/!beforeGameCode, "tilefast");
+    if (!outcome.applied) {
+        if (outcome.canClearOriginals) {
             g_dfs = nullptr;
             g_instFn = nullptr;
-            return Fail("could not write a call site");
         }
+        return Fail("could not write a call site");
     }
     g_thunks = t;
     g_installed = true;
@@ -772,9 +772,10 @@ int ItemTileFastTestThunks()
     memcpy(caller + sizeof c1, &rel, 4);
     const uint8_t c2[] = {0x0F, 0x94, 0x02, 0x4C, 0x89, 0xE0, 0x41, 0x5C, 0xC3};
     memcpy(caller + sizeof c1 + 4, c2, sizeof c2);
-    DWORD old;
-    VirtualProtect(mem, 4096, PAGE_EXECUTE_READ, &old);
-    FlushInstructionCache(GetCurrentProcess(), mem, 4096);
+    if (!rollback::SealExecMemory(mem, 4096)) {
+        VirtualFree(mem, 0, MEM_RELEASE);
+        return 0x20000000;
+    }
     using Count = uint64_t (*)(uint64_t, uint64_t, uint64_t, uint64_t);
     using Walk = uint64_t (*)(const uint8_t* list, uint8_t* zf);
     const auto count = reinterpret_cast<Count>(mem);

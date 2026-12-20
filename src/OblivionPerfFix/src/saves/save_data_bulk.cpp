@@ -21,6 +21,7 @@
 // The remembered bytes are dropped when the writer's string flags (ForceUnicode, byte swap) change, and the previous sizes keep
 // only the objects written in the last save. Installed only while the game starts (both patterns found or nothing is written); then live.
 #include "common.h"
+#include "rollback_safe.h"
 
 #include <atomic>
 #include <cstring>
@@ -238,26 +239,33 @@ bool InstallSaveDataBulk(bool beforeGameCode)
     // the call site: mov rax,[rdi]; mov rcx,rdi; call [rax+0D0h] (12 bytes) -> mov rcx,rdi; call thunk; nop x4
     uint8_t* const region = AllocNearGame(16);
     if (!region) return Fail("no memory near the game's code");
+    uint8_t* const call = site + kCallSite;
+    const int64_t rel = region - (call + 3 + 5);
+    if (rel != static_cast<int32_t>(rel)) {
+        FreeOwnCode(region);
+        return Fail("the thunk is out of reach");
+    }
     const uint8_t jmpAbs[6] = {0xFF, 0x25, 0, 0, 0, 0};
     void* const target = reinterpret_cast<void*>(&SerializeThunk);
     memcpy(region, jmpAbs, sizeof jmpAbs);
     memcpy(region + sizeof jmpAbs, &target, sizeof target);
-    DWORD old;
-    VirtualProtect(region, 16, PAGE_EXECUTE_READ, &old);
-    FlushInstructionCache(GetCurrentProcess(), region, 16);
-    uint8_t* const call = site + kCallSite;
-    const int64_t rel = region - (call + 3 + 5);
-    if (rel != static_cast<int32_t>(rel)) return Fail("the thunk is out of reach");
+    if (!rollback::SealExecMemoryOrFree(region, 16, "savedata"))
+        return Fail("could not make thunk executable");
     const int32_t rel32 = static_cast<int32_t>(rel);
     uint8_t code[kCallLen] = {0x48, 0x8B, 0xCF, 0xE8, 0, 0, 0, 0, 0x0F, 0x1F, 0x40, 0x00};
     memcpy(code + 4, &rel32, 4);
     g_writerVtable = writerVtable;
     g_resizeTo = reinterpret_cast<ResizeToFn>(resizeTo);
     g_nameOrig = reinterpret_cast<NameWriterFn>(*slot);
-    if (!WritePointer(slot, reinterpret_cast<void*>(&NameWriterHook))) return Fail("the FName writer slot could not be written");
-    if (!WriteCode(call, std::span<const uint8_t>(code, kCallLen))) {
-        WritePointer(slot, reinterpret_cast<void*>(g_nameOrig));
-        return Fail("the Serialize call could not be redirected");
+    const rollback::PatchSite patchSites[2] = {
+        rollback::PatchSite::MakePointer(slot, reinterpret_cast<void*>(&NameWriterHook)),
+        rollback::PatchSite::MakeCode(call, code, kCallLen),
+    };
+    const rollback::RollbackOutcome outcome = rollback::ApplyPatchTransaction(
+        patchSites, region, {}, /*liveExposed=*/!beforeGameCode, "savedata");
+    if (!outcome.applied) {
+        return Fail(outcome.failedSite == 0 ? "the FName writer slot could not be written"
+                                            : "the Serialize call could not be redirected");
     }
     g_installed = true;
     g_site = call;

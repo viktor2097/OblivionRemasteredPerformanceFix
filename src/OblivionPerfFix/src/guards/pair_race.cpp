@@ -39,6 +39,7 @@
 //
 // The log tag is [pairrace]. Addresses are build 19115871's.
 #include "common.h"
+#include "rollback_safe.h"
 
 #include <intrin.h>
 
@@ -112,7 +113,11 @@ bool PatchEarlyReleases(const PairRaceDiscovery& d)
 {
     uint8_t* const code = AllocNearGame(64);
     uint8_t* const data = AllocNearGame(64);
-    if (!code || !data) return false;
+    if (!code || !data) {
+        if (code) FreeOwnCode(code);
+        if (data) FreeOwnCode(data);
+        return false;
+    }
     auto* const count = reinterpret_cast<volatile uint64_t*>(data);
     count[0] = count[1] = 0;
     uint8_t stubs[2][16];
@@ -120,32 +125,38 @@ bool PatchEarlyReleases(const PairRaceDiscovery& d)
     memcpy(stubs[1], kStubRax, 16);
     for (int i = 0; i < 2; ++i) {
         const int64_t rel = reinterpret_cast<const uint8_t*>(const_cast<const uint64_t*>(&count[i])) - (code + 16 * i + kStubCountEnd);
-        if (rel != static_cast<int32_t>(rel)) return false;
+        if (rel != static_cast<int32_t>(rel)) {
+            FreeOwnCode(code);
+            FreeOwnCode(data);
+            return false;
+        }
         const int32_t rel32 = static_cast<int32_t>(rel);
         memcpy(stubs[i] + kStubCountRel, &rel32, 4);
     }
-    memcpy(code, stubs, sizeof stubs);
-    DWORD old;
-    if (!VirtualProtect(code, 64, PAGE_EXECUTE_READ, &old)) return false;
-    FlushInstructionCache(GetCurrentProcess(), code, 64);
     // RunSession: call early release -> call stub 0 (rel32 only)
     const int64_t r0 = code - (d.runCall + 5);
     // drain: cmp qword [rax+60h],0; je +34h -> call stub 1; jmp +34h (the same target)
     const int64_t r1 = (code + 16) - (d.drain + kDrainCmp + 5);
-    if (r0 != static_cast<int32_t>(r0) || r1 != static_cast<int32_t>(r1)) return false;
+    if (r0 != static_cast<int32_t>(r0) || r1 != static_cast<int32_t>(r1)) {
+        FreeOwnCode(code);
+        FreeOwnCode(data);
+        return false;
+    }
+    memcpy(code, stubs, sizeof stubs);
+    if (!rollback::SealExecMemoryOrFree(code, 64, "pairrace", {}, data)) return false;
     uint8_t run[5] = {0xE8};
     const int32_t r0_32 = static_cast<int32_t>(r0);
     memcpy(run + 1, &r0_32, 4);
     uint8_t drain[7] = {0xE8, 0, 0, 0, 0, kJmpShort, kDrainJeRel};
     const int32_t r1_32 = static_cast<int32_t>(r1);
     memcpy(drain + 1, &r1_32, 4);
-    uint8_t saved[5];
-    memcpy(saved, d.runCall, sizeof saved);
-    if (!WriteCode(d.runCall, run)) return false;
-    if (!WriteCode(d.drain + kDrainCmp, drain)) {
-        WriteCode(d.runCall, saved);
-        return false;
-    }
+    const rollback::PatchSite sites[2] = {
+        rollback::PatchSite::MakeCode(d.runCall, run, sizeof run),
+        rollback::PatchSite::MakeCode(d.drain + kDrainCmp, drain, sizeof drain),
+    };
+    const rollback::RollbackOutcome ro = rollback::ApplyPatchTransaction(
+        sites, code, {}, /*liveExposed=*/false, "pairrace", {}, data);
+    if (!ro.applied) return false;
     g_count = count;
     return true;
 }

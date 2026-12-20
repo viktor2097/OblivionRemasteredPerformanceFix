@@ -24,6 +24,7 @@
 //
 // Changes the picture on purpose (the menu background in HDR only), so off by default. Start-up install, then live.
 #include "common.h"
+#include "rollback_safe.h"
 
 #include <algorithm>
 #include <atomic>
@@ -181,31 +182,6 @@ void ConvertPixels(uint8_t* px, int64_t n, const uint8_t (&table)[256])
     }, &ctx);
 }
 
-// A rel32 call or jump at `site` pointed at `stub`: one atomic qword write when the rel32 fits in one aligned qword,
-// otherwise only before the game's code runs.
-bool RedirectRel32(uint8_t* site, uint8_t* stub, bool beforeGameCode)
-{
-    const int64_t rel = stub - (site + 5);
-    if (rel != static_cast<int32_t>(rel)) return false;
-    uint8_t insn[5] = {site[0]};
-    const int32_t rel32 = static_cast<int32_t>(rel);
-    memcpy(insn + 1, &rel32, sizeof rel32);
-    const uintptr_t lo = reinterpret_cast<uintptr_t>(site) + 1, qword = lo & ~uintptr_t{7};
-    if (lo + 3 < qword + 8) {
-        auto* q = reinterpret_cast<volatile LONG64*>(qword);
-        DWORD old;
-        if (!CodeSiteProtect(reinterpret_cast<void*>(qword), 8, &old)) return false;
-        const LONG64 before = *q;
-        LONG64 after = before;
-        memcpy(reinterpret_cast<uint8_t*>(&after) + (lo - qword), insn + 1, 4);
-        const bool ok = InterlockedCompareExchange64(q, after, before) == before;
-        VirtualProtect(reinterpret_cast<void*>(qword), 8, old, &old);
-        FlushInstructionCache(GetCurrentProcess(), reinterpret_cast<void*>(qword), 8);
-        return ok;
-    }
-    return beforeGameCode && WriteCode(site, insn);
-}
-
 }  // namespace
 
 // &GConsoleManager for HdrMenuRows' HudAspectRow (hdr_menu.cpp): found once from the game's lookup above; null when not
@@ -309,48 +285,40 @@ bool ApplyHdrMenuBackground(bool beforeGameCode)
         return false;
     }
     uint8_t* const stub = region;
-    const uint8_t jmp[6] = {0xFF, 0x25, 0, 0, 0, 0};
-    void* const hook = reinterpret_cast<void*>(&ResizeWrapper);
-    memcpy(stub, jmp, sizeof jmp);
-    memcpy(stub + sizeof jmp, &hook, sizeof hook);
-    DWORD old;
-    VirtualProtect(region, kRegion, PAGE_EXECUTE_READ, &old);
-    FlushInstructionCache(GetCurrentProcess(), stub, 14);
     const int64_t rel = stub - (call + 5);
     if (rel != static_cast<int32_t>(rel)) {
         FreeOwnCode(region);
         Log("[hdrbg] call stub out of reach: HdrMenuBackground not installed");
         return false;
     }
-    g_original = reinterpret_cast<ResizeFn>(target);
-    g_manager = manager;
+    const uint8_t jmp[6] = {0xFF, 0x25, 0, 0, 0, 0};
+    void* const hook = reinterpret_cast<void*>(&ResizeWrapper);
+    memcpy(stub, jmp, sizeof jmp);
+    memcpy(stub + sizeof jmp, &hook, sizeof hook);
+    if (!rollback::SealExecMemoryOrFree(region, kRegion, "hdrbg", {}, nullptr, stub, 14)) {
+        Log("[hdrbg] could not make call stub executable: HdrMenuBackground not installed");
+        return false;
+    }
+    uint8_t origExpected[5] = {0xE8};
+    const int32_t origRel32 = static_cast<int32_t>(target - (call + 5));
+    memcpy(origExpected + 1, &origRel32, sizeof origRel32);
     uint8_t insn[5] = {0xE8};
     const int32_t rel32 = static_cast<int32_t>(rel);
     memcpy(insn + 1, &rel32, sizeof rel32);
-    // the rel32 in one aligned qword: one atomic write; otherwise only before the game's code runs
-    const uintptr_t lo = reinterpret_cast<uintptr_t>(call) + 1, qword = lo & ~uintptr_t{7};
-    bool ok = false;
-    if (lo + 3 < qword + 8) {
-        auto* q = reinterpret_cast<volatile LONG64*>(qword);
-        if (CodeSiteProtect(reinterpret_cast<void*>(qword), 8, &old)) {
-            const LONG64 before = *q;
-            LONG64 after = before;
-            memcpy(reinterpret_cast<uint8_t*>(&after) + (lo - qword), insn + 1, 4);
-            ok = InterlockedCompareExchange64(q, after, before) == before;
-            VirtualProtect(reinterpret_cast<void*>(qword), 8, old, &old);
-            FlushInstructionCache(GetCurrentProcess(), reinterpret_cast<void*>(qword), 8);
+    const ResizeFn prevOrig = g_original;
+    void** const prevMgr = g_manager;
+    g_original = reinterpret_cast<ResizeFn>(target);
+    g_manager = manager;
+    const rollback::RollbackOutcome outcome = rollback::CommitSingleSiteAtomic(
+        call, origExpected, insn, sizeof insn, beforeGameCode, region, {}, "hdrbg");
+    if (!outcome.applied) {
+        if (outcome.canClearOriginals) {
+            g_original = prevOrig;
+            g_manager = prevMgr;
         }
-    } else if (beforeGameCode) {
-        ok = WriteCode(call, insn);
-    } else {
-        Log("[hdrbg] the call cannot be switched atomically while the game runs: HdrMenuBackground not installed");
-    }
-    if (!ok) {
-        FreeOwnCode(region);
-        g_original = nullptr;
-        g_manager = nullptr;
-        Log("[hdrbg] writing the call at exe+0x%llX failed: HdrMenuBackground not installed",
-            static_cast<unsigned long long>(call - game.base));
+        Log("[hdrbg] writing the call at exe+0x%llX failed (%s): HdrMenuBackground not installed",
+            static_cast<unsigned long long>(call - game.base),
+            outcome.lostCas ? "concurrent modification" : outcome.allRestored ? "rolled back" : "retained");
         return false;
     }
     g_call = call;
@@ -485,20 +453,40 @@ bool ApplyHdrSaveThumbnail(bool beforeGameCode)
         Log("[hdrthumb] no free memory near the game's code for the call stub: HdrSaveThumbnail not installed");
         return false;
     }
+    const int64_t rel = region - (call + 5);
+    if (rel != static_cast<int32_t>(rel)) {
+        FreeOwnCode(region);
+        Log("[hdrthumb] call stub out of reach: HdrSaveThumbnail not installed");
+        return false;
+    }
     const uint8_t jmp[6] = {0xFF, 0x25, 0, 0, 0, 0};
     void* const hook = reinterpret_cast<void*>(&CopyWrapper);
     memcpy(region, jmp, sizeof jmp);
     memcpy(region + sizeof jmp, &hook, sizeof hook);
-    DWORD old;
-    VirtualProtect(region, kRegion, PAGE_EXECUTE_READ, &old);
-    FlushInstructionCache(GetCurrentProcess(), region, 14);
+    if (!rollback::SealExecMemoryOrFree(region, kRegion, "hdrthumb", {}, nullptr, region, 14)) {
+        Log("[hdrthumb] could not make call stub executable: HdrSaveThumbnail not installed");
+        return false;
+    }
+    uint8_t origThumbCall[5] = {0xE8};
+    const int32_t origRel32 = static_cast<int32_t>(target - (call + 5));
+    memcpy(origThumbCall + 1, &origRel32, sizeof origRel32);
+    uint8_t insn[5] = {0xE8};
+    const int32_t rel32 = static_cast<int32_t>(rel);
+    memcpy(insn + 1, &rel32, sizeof rel32);
+    const CopyFn prevCopy = g_copy;
+    void** const prevMgr = g_manager;
     g_copy = reinterpret_cast<CopyFn>(target);
     if (!g_manager) g_manager = manager;
-    if (!RedirectRel32(call, region, beforeGameCode)) {
-        FreeOwnCode(region);
-        g_copy = nullptr;
-        Log("[hdrthumb] writing the call at exe+0x%llX failed: HdrSaveThumbnail not installed",
-            static_cast<unsigned long long>(call - game.base));
+    const rollback::RollbackOutcome outcome = rollback::CommitSingleSiteAtomic(
+        call, origThumbCall, insn, sizeof insn, beforeGameCode, region, {}, "hdrthumb");
+    if (!outcome.applied) {
+        if (outcome.canClearOriginals) {
+            g_copy = prevCopy;
+            g_manager = prevMgr;
+        }
+        Log("[hdrthumb] writing the call at exe+0x%llX failed (%s): HdrSaveThumbnail not installed",
+            static_cast<unsigned long long>(call - game.base),
+            outcome.lostCas ? "concurrent modification" : outcome.allRestored ? "rolled back" : "retained");
         return false;
     }
     g_thumbCall = call;

@@ -40,6 +40,7 @@
 // only with at least ParallelMinProcessors (8) usable logical processors and WaitOnAddress (looked up at run time, so the
 // DLL still imports only KERNEL32); otherwise only the one-UpdateViews part acts.
 #include "common.h"
+#include "rollback_safe.h"
 
 #include <intrin.h>
 
@@ -406,8 +407,9 @@ bool FindSites(const GameModule& game)
 }
 
 // call rel32 to a stub (through a jmp in the slot near the game: absolute jump to the C++ stub)
-bool PatchCall(uint8_t* site, size_t len, uint8_t* slot, void* stub)
+bool PrepareCallSite(uint8_t* site, size_t len, uint8_t* slot, void* stub, rollback::PatchSite* out)
 {
+    if (len < 5 || len > 16) return false;
     const uint8_t jmpAbs[6] = {0xFF, 0x25, 0, 0, 0, 0};
     memcpy(slot, jmpAbs, 6);
     memcpy(slot + 6, &stub, 8);
@@ -418,7 +420,8 @@ bool PatchCall(uint8_t* site, size_t len, uint8_t* slot, void* stub)
     code[0] = 0xE8;
     const int32_t rel32 = static_cast<int32_t>(rel);
     memcpy(code + 1, &rel32, 4);
-    return WriteCode(site, std::span<const uint8_t>(code, len));
+    *out = rollback::PatchSite::MakeCode(site, code, len);
+    return out->snapshotOk;
 }
 
 // One helper (a second only spins: a delete takes 1.44 us, the loop body ~1.9 us); none below ParallelMinProcessors (8)
@@ -469,14 +472,17 @@ bool InstallPhysicsDestroyBatch(bool beforeGameCode, int minProcessors)
     const int cpus = static_cast<int>(UsableLogicalProcessors());
     StartHelpers(cpus >= minProcessors ? 1 : 0);  // smaller PCs: the one-UpdateViews part only
     g.items.resize(8192);
-    DWORD old;
-    VirtualProtect(region, 64, PAGE_READWRITE, &old);
-    bool ok = PatchCall(g.siteB, kSiteBLen, region, reinterpret_cast<void*>(&DeleteStub)) &&
-              PatchCall(g.siteC, 5, region + 16, reinterpret_cast<void*>(&ViewsStub)) &&
-              PatchCall(g.siteA, 5, region + 32, reinterpret_cast<void*>(&DestroyWrapper));
-    VirtualProtect(region, 64, PAGE_EXECUTE_READ, &old);
-    FlushInstructionCache(GetCurrentProcess(), region, 64);
-    if (!ok) return Fail("could not patch the calls");
+    rollback::PatchSite patchSites[3]{};
+    if (!PrepareCallSite(g.siteB, kSiteBLen, region, reinterpret_cast<void*>(&DeleteStub), &patchSites[0]) ||
+        !PrepareCallSite(g.siteC, 5, region + 16, reinterpret_cast<void*>(&ViewsStub), &patchSites[1]) ||
+        !PrepareCallSite(g.siteA, 5, region + 32, reinterpret_cast<void*>(&DestroyWrapper), &patchSites[2])) {
+        FreeOwnCode(region);
+        return Fail("could not patch the calls");
+    }
+    if (!rollback::SealExecMemoryOrFree(region, 64, "destroybatch"))
+        return Fail("could not make stubs executable");
+    if (!rollback::ApplyPatchTransaction(patchSites, region, {}, /*liveExposed=*/false, "destroybatch").applied)
+        return Fail("could not patch the calls");
     g.installed = true;
     // why there is no helper (then only the single-thread UpdateViews part acts)
     char none[96] = "";

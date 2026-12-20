@@ -43,6 +43,7 @@
 // every versioned loading archive, not only the save load (the lab logs the archive types that take it). Install-time: four
 // byte checks inside the game's function (the branch must be as disassembled): the key is tied to this build of the game.
 #include "common.h"
+#include "rollback_safe.h"
 
 #include <emmintrin.h>
 #include <intrin.h>
@@ -445,18 +446,8 @@ uint8_t* MakeThunk(void* target)
     const uint8_t jmpAbs[6] = {0xFF, 0x25, 0, 0, 0, 0};
     memcpy(region, jmpAbs, sizeof jmpAbs);
     memcpy(region + sizeof jmpAbs, &target, sizeof target);
-    DWORD old;
-    VirtualProtect(region, 16, PAGE_EXECUTE_READ, &old);
-    FlushInstructionCache(GetCurrentProcess(), region, 16);
+    if (!rollback::SealExecMemoryOrFree(region, 16, "savestall")) return nullptr;
     return region;
-}
-
-bool RedirectCall(uint8_t* call, uint8_t* thunk)
-{
-    const int64_t rel = thunk - (call + 5);
-    if (rel != static_cast<int32_t>(rel)) return false;
-    const int32_t rel32 = static_cast<int32_t>(rel);
-    return WriteCode(call + 1, std::span<const uint8_t>(reinterpret_cast<const uint8_t*>(&rel32), 4));
 }
 
 }  // namespace
@@ -607,29 +598,66 @@ bool InstallSaveBytes(bool beforeGameCode, bool bulk, bool thumb, bool bulkRead)
     const bool arrays = bulk || bulkRead;
     uint8_t* const saveThunk = bulk ? MakeThunk(reinterpret_cast<void*>(&SaveToMemoryHook)) : nullptr;
     uint8_t* const readThunk = thumb ? MakeThunk(reinterpret_cast<void*>(&ReadBackHook)) : nullptr;
-    if ((bulk && !saveThunk) || (thumb && !readThunk)) return Fail("no free memory near the game's code");
+    if ((bulk && !saveThunk) || (thumb && !readThunk)) {
+        if (saveThunk) FreeOwnCode(saveThunk);
+        if (readThunk) FreeOwnCode(readThunk);
+        return Fail("no free memory near the game's code");
+    }
     if (arrays) {
+        std::vector<rollback::PatchSite> arraySites;
+        arraySites.reserve((bulk ? calls.size() : 0) + slots.size());
+        if (bulk) {
+            for (uint8_t* c : calls) {
+                const int64_t rel = saveThunk - (c + 5);
+                if (rel != static_cast<int32_t>(rel)) {
+                    FreeOwnCode(saveThunk);
+                    if (readThunk) FreeOwnCode(readThunk);
+                    return Fail("a SaveGameToMemory call could not be redirected");
+                }
+                const int32_t rel32 = static_cast<int32_t>(rel);
+                arraySites.push_back(rollback::PatchSite::MakeCode(c + 1, &rel32, 4));
+            }
+            g_saveToMemory = reinterpret_cast<SaveToMemoryFn>(saveFn);
+        }
+        for (void** s : slots)
+            arraySites.push_back(rollback::PatchSite::MakePointer(s, reinterpret_cast<void*>(&ArraySerializeHook)));
         g_arrayOrig = reinterpret_cast<ArraySerializeFn>(arrayFn);
         g_getArchive = reinterpret_cast<GetArchiveFn>(getArchive);
         g_byteSerialize = byteHits[0];
-    }
-    if (bulk) {
-        g_saveToMemory = reinterpret_cast<SaveToMemoryFn>(saveFn);
-        for (uint8_t* c : calls)
-            if (!RedirectCall(c, saveThunk)) return Fail("a SaveGameToMemory call could not be redirected");
+        const rollback::RollbackOutcome arrayOut = rollback::ApplyPatchTransaction(
+            arraySites, saveThunk, {}, /*liveExposed=*/false, "savestall");
+        if (!arrayOut.applied) {
+            if (readThunk) FreeOwnCode(readThunk);
+            if (arrayOut.canClearOriginals) {
+                g_arrayOrig = nullptr;
+                g_saveToMemory = nullptr;
+            }
+            return Fail(arrayOut.failedSite < (bulk ? calls.size() : 0) ? "a SaveGameToMemory call could not be redirected"
+                                                                         : "a vtable slot could not be written");
+        }
     }
     bool thumbOn = false;
     if (thumb) {
         uint8_t* const call = readHits[0] + kReadBackCallOff;
         uint8_t* const target = RipTarget(call, 1, 5);
-        if (game.text.Contains(target) && RedirectCall(call, readThunk)) {
+        const int64_t rel = readThunk - (call + 5);
+        if (game.text.Contains(target) && rel == static_cast<int32_t>(rel)) {
+            const int32_t rel32 = static_cast<int32_t>(rel);
+            const rollback::PatchSite readSite = rollback::PatchSite::MakeCode(call + 1, &rel32, 4);
             g_readBack = reinterpret_cast<ReadBackFn>(target);
-            thumbOn = InstallSaveThumbAsync(call, target);  // SaveThumbnailAsync (save_thumb.cpp)
-        } else Log("[savestall] the screenshot read-back call could not be redirected: SaveThumbnailAsync unavailable");
+            const rollback::RollbackOutcome thumbOut = rollback::ApplyPatchTransaction(
+                std::span<const rollback::PatchSite>(&readSite, 1), readThunk, {}, /*liveExposed=*/false, "savestall");
+            if (thumbOut.applied) {
+                thumbOn = InstallSaveThumbAsync(call, target);  // SaveThumbnailAsync (save_thumb.cpp)
+            } else {
+                if (thumbOut.canClearOriginals) g_readBack = nullptr;
+                Log("[savestall] the screenshot read-back call could not be redirected: SaveThumbnailAsync unavailable");
+            }
+        } else {
+            FreeOwnCode(readThunk);
+            Log("[savestall] the screenshot read-back call could not be redirected: SaveThumbnailAsync unavailable");
+        }
     }
-    if (arrays)
-        for (void** s : slots)
-            if (!WritePointer(s, reinterpret_cast<void*>(&ArraySerializeHook))) return Fail("a vtable slot could not be written");
     g_bulkInstalled = bulk;
     g_readInstalled = bulkRead;
     g_installed = arrays || g_readBack;

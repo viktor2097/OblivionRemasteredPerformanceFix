@@ -109,6 +109,7 @@
 // (nothing installed), 1 = on; installed at start-up if on, then live (a pending pair still runs at the next read after a
 // live switch to 0). MapLocalCaptureOnce: the same hooks, installed if either key is on at the start, then live.
 #include "common.h"
+#include "rollback_safe.h"
 
 #include <atomic>
 #include <cstdio>
@@ -1251,13 +1252,14 @@ void AbsJmp(uint8_t* p, const void* target)
     memcpy(p, jmp, 6);
     memcpy(p + 6, &target, 8);
 }
-// Points the call rel32 at `call` (E8 xx xx xx xx) to `to`
-bool PatchCall(uint8_t* call, const uint8_t* to)
+// Builds a PatchSite pointing the call rel32 at `call` (E8 xx xx xx xx) to `to`.
+rollback::PatchSite MakeCallSite(uint8_t* call, const uint8_t* to)
 {
+    if (!call || call[0] != 0xE8) return rollback::PatchSite{};
     const int64_t rel = to - (call + 5);
-    if (call[0] != 0xE8 || rel != static_cast<int32_t>(rel)) return false;
+    if (rel != static_cast<int32_t>(rel)) return rollback::PatchSite{};
     const int32_t r = static_cast<int32_t>(rel);
-    return WriteCode(call + 1, std::span<const uint8_t>(reinterpret_cast<const uint8_t*>(&r), 4));
+    return rollback::PatchSite::MakeCode(call + 1, &r, 4);
 }
 uint8_t* ThunkImpl(const GameModule& game, void** slot)
 {
@@ -2200,27 +2202,32 @@ bool InstallMapLocalCapture(bool beforeGameCode)
     BuildStub(stubs + 32, g.placeFlag, g.s.swapFn, true);
     BuildStub(stubs + 96, g.placeFlag + 1, g.s.captureFn, false);   // the depth component's
     BuildStub(stubs + 160, g.placeFlag + 2, g.s.captureFn, false);  // the base-colour component's
-    DWORD old;
-    VirtualProtect(stubs, 256, PAGE_EXECUTE_READ, &old);
-    FlushInstructionCache(GetCurrentProcess(), stubs, 256);
     // all or nothing: the read hooks first (harmless alone), Trigger's inner calls (inert while the flag is 0), the set-up
     // call, then the Init and Trigger entries
-    int done = 0;
-    for (int i = 0; i < kReads && done == i; ++i)
-        if (WritePointer(g.s.readEntry[i], reinterpret_cast<void*>(kReadHook[i]))) ++done;
-    const bool c0 = done == kReads && PatchCall(g.s.swapCall, stubs + 32);
-    const bool c1 = c0 && PatchCall(g.s.capCall[0], stubs + 96);
-    const bool c2 = c1 && PatchCall(g.s.capCall[1], stubs + 160);
-    const bool c3 = c2 && PatchCall(g.s.initTrigCall, stubs);
-    const bool ini = c3 && WritePointer(g.s.initEntry, reinterpret_cast<void*>(&InitExec));
-    const bool ok = ini && WritePointer(g.s.trigEntry, reinterpret_cast<void*>(&TrigExec));
-    if (!ok) {
-        for (int i = 0; i < done; ++i) WritePointer(g.s.readEntry[i], reinterpret_cast<void*>(g.origRead[i]));
-        if (c0) PatchCall(g.s.swapCall, g.s.swapFn);
-        if (c1) PatchCall(g.s.capCall[0], g.s.captureFn);
-        if (c2) PatchCall(g.s.capCall[1], g.s.captureFn);
-        if (c3) PatchCall(g.s.initTrigCall, g.s.trigImpl);
-        if (ini) WritePointer(g.s.initEntry, reinterpret_cast<void*>(g.origInit));
+    rollback::PatchSite sites[kReads + 6]{};
+    size_t nSites = 0;
+    for (int i = 0; i < kReads; ++i)
+        sites[nSites++] = rollback::PatchSite::MakePointer(g.s.readEntry[i], reinterpret_cast<void*>(kReadHook[i]));
+    sites[nSites++] = MakeCallSite(g.s.swapCall, stubs + 32);
+    sites[nSites++] = MakeCallSite(g.s.capCall[0], stubs + 96);
+    sites[nSites++] = MakeCallSite(g.s.capCall[1], stubs + 160);
+    sites[nSites++] = MakeCallSite(g.s.initTrigCall, stubs);
+    sites[nSites++] = rollback::PatchSite::MakePointer(g.s.initEntry, reinterpret_cast<void*>(&InitExec));
+    sites[nSites++] = rollback::PatchSite::MakePointer(g.s.trigEntry, reinterpret_cast<void*>(&TrigExec));
+    for (size_t i = 0; i < nSites; ++i) {
+        if (!sites[i].snapshotOk) {
+            FreeOwnCode(stubs);
+            Log("[mapcap] not installed: a native table entry or call site is out of reach or unreadable");
+            return false;
+        }
+    }
+    if (!rollback::SealExecMemoryOrFree(stubs, 256, "mapcap")) {
+        Log("[mapcap] not installed: could not make stubs executable");
+        return false;
+    }
+    const rollback::RollbackOutcome ro = rollback::ApplyPatchTransaction(
+        std::span<const rollback::PatchSite>(sites, nSites), stubs, {}, /*liveExposed=*/!beforeGameCode, "mapcap");
+    if (!ro.applied) {
         Log("[mapcap] not installed: a native table entry or call site could not be written");
         return false;
     }
@@ -3356,9 +3363,10 @@ int MapLocalCaptureTestStubs()
     volatile uint32_t& flag = flags[0];
     const size_t a = BuildStub(mem, &flag, reinterpret_cast<const void*>(&SSwap), true);
     const size_t b = BuildStub(mem + 64, &flag, reinterpret_cast<const void*>(&SCap), false);
-    DWORD old;
-    VirtualProtect(mem, 4096, PAGE_EXECUTE_READ, &old);
-    FlushInstructionCache(GetCurrentProcess(), mem, 4096);
+    if (!rollback::SealExecMemory(mem, 4096)) {
+        VirtualFree(mem, 0, MEM_RELEASE);
+        return 1;
+    }
     using Fn = void (*)(uint8_t*);
     const Fn swap = reinterpret_cast<Fn>(mem), cap = reinterpret_cast<Fn>(mem + 64);
     alignas(16) uint8_t prim[0x100] = {};

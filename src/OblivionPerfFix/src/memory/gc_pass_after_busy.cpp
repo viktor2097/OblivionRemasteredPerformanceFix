@@ -34,6 +34,7 @@
 // moves by the same wait (at most the bound); nothing piles up. "Short of memory" is MemoryRelief's RAM/commit state: with
 // MemoryRelief=0 there is no memory check (the engine's own low-memory GC timer is off in this game: threshold 0).
 #include "common.h"
+#include "../core/rollback_safe.h"
 
 #include <algorithm>
 #include <atomic>
@@ -45,6 +46,8 @@ namespace {
 
 using IntervalFn = float (*)(void* engine, bool playersConnected);
 using BoolFn = bool (*)();
+using PurgeFn = void (*)(bool bUseTimeLimit, double timeLimit);
+using ForceGcFn = void (*)(void* engine, bool bFullPurge);
 
 // ConditionalCollectGarbage's start: mov r11,rsp; push rsi; sub rsp,imm32 (kEntry, 11 bytes: another hook's entry jump may
 // stand there, e.g. the lab's SpikeStages, so it is not part of the search), then from byte 11 (kFunc):
@@ -69,6 +72,19 @@ constexpr size_t kSiteDelta = 24, kSiteCall = 41, kSiteFlagCmp = 47, kSiteFlagCl
                  kSiteAsyncFn = 115;
 // IsIncrementalPurgePending: two byte flags, nothing else (GObjIncrementalPurgeIsInProgress || GObjPurgeIsRequired)
 constexpr char kPurge[] = "80 3D ?? ?? ?? ?? 00 75 ?? 80 3D ?? ?? ?? ?? 00 75 ?? 32 C0 C3 B0 01 C3";
+// ConditionalCollectGarbage -> IncrementalPurgeGarbage(true, (double)TimeLimit): cvtps2pd xmm1,xmm6; mov cl,1; call rel32
+constexpr char kPurgeCall[] = "0F 5A CE B1 01 E8";
+constexpr size_t kPurgeCallOff = 5;
+// UWorld::UpdateLevelStreaming's soft GC trigger (non-full-purge >= ContinuouslyIncrementalGCWhileLevelsPendingPurge):
+// je +8; cmp eax,[LowMemoryPendingPurgeCount]; jge; mov ecx,[SoftCount]; test; je; cmp eax,ecx; jl;
+// mov rcx,[GEngine]; xor edx,edx; call ForceGarbageCollection
+constexpr char kSoftGc[] =
+    "74 08 3B 05 ?? ?? ?? ?? 7D 0E 8B 0D ?? ?? ?? ?? 85 C9 74 12 3B C1 7C 0E 48 8B 0D ?? ?? ?? ?? 33 D2 E8";
+constexpr size_t kSoftGcCallOff = 0x21;
+constexpr char kLowMemCmp[] = "80 3D ?? ?? ?? ?? 00";
+// Hardening 2: ConditionalCollectGarbage normal incremental purge timeLimit load (exe+0x37D8C85):
+//   movss xmm6, [rip + GTimeLimitForIncrementalPurge] (8 bytes)
+constexpr char kNormalPurgeLoad[] = "F3 0F 10 35 ?? ?? ?? ??";
 
 struct Found {
     uint8_t* func;
@@ -78,6 +94,12 @@ struct Found {
     uint8_t* frameCounter;
     uint8_t* asyncVar;
     uint8_t* asyncFnPtr;
+    uint8_t* purgeCallSite;     // optional: ConditionalCollectGarbage's call IncrementalPurgeGarbage
+    uint8_t* purgeFn;
+    uint8_t* normalPurgeLimit;  // Hardening 2: normal gc.TimeLimit float global (elevated low-mem slice detection)
+    uint8_t* softGcCallSite;    // optional: WorldPartition soft GC call ForceGarbageCollection(false)
+    uint8_t* forceGcFn;
+    uint8_t* lowMemFlag;        // GIsLowMemory
     uint32_t slot, tslOff, flagOff;
 };
 
@@ -112,7 +134,22 @@ constexpr uint64_t kAddWorkUs = 50;
 
 std::atomic<int> g_boundMs{0};       // 0 = off
 std::atomic<bool> g_memShort{false};
+// Single-atomic packed defer state: bit 63 = deferredNow, low 32 bits = remainingMs.
+// Published on every Decide() so readers observe a coherent snapshot and no stale hold survives
+// non-holding return paths (including async-loading early return).
+constexpr uint64_t kDeferActiveBit = 1ull << 63;
+std::atomic<uint64_t> g_deferState{0};
 bool g_installed = false;
+
+void PublishDeferState(bool deferredNow, uint64_t remMs)
+{
+    if (!deferredNow) {
+        g_deferState.store(0ull, std::memory_order_release);
+        return;
+    }
+    const uint64_t clamped = remMs > 0xFFFFFFFFull ? 0xFFFFFFFFull : remMs;
+    g_deferState.store(kDeferActiveBit | clamped, std::memory_order_release);
+}
 // game thread state
 bool g_haveLast = false;
 float g_lastTsl = 0.0f;
@@ -120,6 +157,90 @@ bool g_holding = false, g_released = false;
 uint64_t g_holdStartUs = 0, g_holdFrames = 0;
 int g_holdBusy = 0;
 std::atomic<uint64_t> g_lastAddFrame{~0ull}, g_lastRemoveFrame{~0ull};
+// World Partition soft GC frame stamp + adaptive incremental purge slice state (game thread only)
+uint64_t g_softGcFrame = ~0ull;
+PurgeFn g_origPurge = nullptr;
+ForceGcFn g_origForceGc = nullptr;
+const uint8_t* g_lowMemFlag = nullptr;
+const float* g_normalPurgeLimit = nullptr;
+int g_purgeConsecSkips = 0;
+double g_purgeOwedMs = 0.0;
+std::atomic<uint64_t> s_purgeSkips{0}, s_purgeTrims{0}, s_purgeFloors{0}, s_purgeBoosts{0}, s_softGcSeen{0};
+
+constexpr uint64_t kPurgeHeavyUs = 11000;
+constexpr uint64_t kPurgeModUs = 8000;
+constexpr int kPurgeMaxConsecSkips = 2;
+
+// Pure adaptive purge-slice decision (unit-tested in selftest_navlink_gc_ioflush.h).
+// Returns <= 0.0 to skip this frame's incremental purge slice, else the timeLimit (seconds) to pass to IncrementalPurgeGarbage.
+double AdaptPurgeSlice(bool bUseTimeLimit, double timeLimit, bool enabled, bool memShort, bool menuOk, int32_t named, int32_t mode,
+                       bool frameOk, uint64_t elapsedUs, int& consecSkips, double& owedMs, int* actionOut)
+{
+    if (actionOut) *actionOut = 0;  // 0=stock, 1=skip, 2=floor, 3=trim, 4=boost
+    if (!bUseTimeLimit || !enabled || memShort || !menuOk || named != 0 || mode != 0 || !frameOk || timeLimit <= 0.0) {
+        consecSkips = 0;
+        return timeLimit;
+    }
+    if (elapsedUs >= kPurgeHeavyUs) {
+        if (consecSkips < kPurgeMaxConsecSkips) {
+            ++consecSkips;
+            owedMs = std::min(owedMs + timeLimit * 1000.0, 4.0);
+            if (actionOut) *actionOut = 1;
+            return 0.0;
+        }
+        consecSkips = 0;
+        if (actionOut) *actionOut = 2;
+        return std::min(timeLimit, 0.0005);
+    }
+    if (elapsedUs >= kPurgeModUs) {
+        consecSkips = 0;
+        if (timeLimit > 0.001) {
+            owedMs = std::min(owedMs + (timeLimit - 0.001) * 1000.0, 4.0);
+            if (actionOut) *actionOut = 3;
+            return 0.001;
+        }
+        return timeLimit;
+    }
+    consecSkips = 0;
+    if (owedMs > 0.0) {
+        const double boostMs = std::min(owedMs, 0.5);
+        owedMs -= boostMs;
+        if (actionOut) *actionOut = 4;
+        return timeLimit + boostMs * 0.001;
+    }
+    return timeLimit;
+}
+
+void PurgeSliceHook(bool bUseTimeLimit, double timeLimit)
+{
+    int32_t named = 0, mode = 0;
+    const bool menuOk = g_env.menu && g_env.menu(&named, &mode);
+    uint64_t elapsedUs = 0, unitUs = 0;
+    const bool frameOk = g_env.frame && g_env.frame(&elapsedUs, &unitUs);
+    const bool elevatedLowMem =
+        g_normalPurgeLimit && timeLimit > static_cast<double>(*g_normalPurgeLimit) + 1e-6;
+    const bool lowMem = g_memShort.load(std::memory_order_relaxed) || (g_lowMemFlag && *g_lowMemFlag != 0) || elevatedLowMem;
+    int action = 0;
+    const double eff = AdaptPurgeSlice(bUseTimeLimit, timeLimit, g_boundMs.load(std::memory_order_relaxed) > 0, lowMem, menuOk, named,
+                                       mode, frameOk, elapsedUs, g_purgeConsecSkips, g_purgeOwedMs, &action);
+    if (action == 1) {
+        s_purgeSkips.fetch_add(1, std::memory_order_relaxed);
+        return;
+    }
+    if (action == 2) s_purgeFloors.fetch_add(1, std::memory_order_relaxed);
+    else if (action == 3) s_purgeTrims.fetch_add(1, std::memory_order_relaxed);
+    else if (action == 4) s_purgeBoosts.fetch_add(1, std::memory_order_relaxed);
+    g_origPurge(bUseTimeLimit, eff);
+}
+
+void SoftGcForceHook(void* engine, bool bFullPurge)
+{
+    if (!bFullPurge && g_env.frameCounter && (!g_lowMemFlag || *g_lowMemFlag == 0)) {
+        g_softGcFrame = *g_env.frameCounter;
+        s_softGcSeen.fetch_add(1, std::memory_order_relaxed);
+    }
+    g_origForceGc(engine, bFullPurge);
+}
 
 struct Stats {
     std::atomic<uint64_t> due{}, atOnce{}, delayed{}, frames{}, us{}, maxFrames{}, maxUs{};
@@ -177,6 +298,7 @@ void EndHold(Why why, uint64_t nowUs)
             (g_holdBusy & kTime) ? "frame already 13 ms at the call" : "", kWhyName[why]);
     }
     g_holding = false;
+    PublishDeferState(false, 0);
     g_released = true;  // until the pass has run (the timer starts again), no second hold
 }
 
@@ -186,6 +308,16 @@ float g_lastInterval = 0.0f;
 
 void Decide(uint8_t* engine, float interval)
 {
+    // Default every non-holding return path (disabled, !due, async-loading early return, g_released,
+    // expired hold) to clearing g_deferState = (false, 0). Only an active hold on THIS frame publishes (true, remMs).
+    struct PublishOffGuard {
+        bool published = false;
+        ~PublishOffGuard()
+        {
+            if (!published) PublishDeferState(false, 0);
+        }
+    } deferGuard;
+
     g_lastEngine = engine;
     g_lastInterval = interval;
     const int boundMs = g_boundMs.load(std::memory_order_relaxed);
@@ -219,13 +351,18 @@ void Decide(uint8_t* engine, float interval)
     Why stop = kCalm;
     bool hold = false;
     int32_t named = 0, mode = 0;
-    if (!cont) stop = kForced;
-    else if (g_memShort.load(std::memory_order_relaxed)) stop = kMemory;
+    const bool softGc = (g_softGcFrame != ~0ull && g_env.frameCounter && *g_env.frameCounter <= g_softGcFrame + 1);
+    if (!cont && !softGc) stop = kForced;
+    else if (g_memShort.load(std::memory_order_relaxed) || (g_lowMemFlag && *g_lowMemFlag != 0)) stop = kMemory;
     else if (!g_env.menu || !g_env.menu(&named, &mode)) stop = kUnknown;
     else if (named != 0 || mode != 0) stop = kMenu;
     else {
         const int busy = BusyNow(*g_env.frameCounter);
-        if (!busy) stop = kCalm;
+        // When GcPrepAhead is active and a large unprepared level backlog (>= 12) remains in
+        // LevelsPendingUnload, keep holding (strictly inside boundMs) instead of releasing on the first calm frame
+        // with 45-130 levels unprepared (10+ ms OnPreGarbageCollect spike). GcPrepAhead drains <= 8/frame in <1 ms slices.
+        const bool prepBacklog = GcPrepAheadPendingCount() >= 12;
+        if (!busy && !prepBacklog) stop = kCalm;
         else if (!first && nowUs - g_holdStartUs >= static_cast<uint64_t>(boundMs) * 1000) stop = kBound;
         else {
             hold = true;
@@ -244,6 +381,11 @@ void Decide(uint8_t* engine, float interval)
         }
     }
     if (hold) {
+        const uint64_t boundUs = static_cast<uint64_t>(boundMs) * 1000ull;
+        const uint64_t heldUs = nowUs > g_holdStartUs ? nowUs - g_holdStartUs : 0ull;
+        const uint64_t remMs = boundUs > heldUs ? (boundUs - heldUs + 999ull) / 1000ull : 0ull;
+        PublishDeferState(true, remMs);
+        deferGuard.published = true;
         *flag = 1;  // the engine's DelayGarbageCollection(): consumed by its next instruction
         return;
     }
@@ -270,6 +412,9 @@ float GcPassAfterBusyInterval(void* engine, bool playersConnected)
         f.tsl = *reinterpret_cast<const float*>(static_cast<const uint8_t*>(engine) + g_env.tslOff);
         f.interval = interval;
         f.purgePending = g_env.purgePending();
+        // Only treat the delay as our own hold (GcPassIsDeferredNow() == true), never overriding the game's own
+        // DelayGarbageCollection() and never propagating a stale hold across an async-loading early return.
+        f.delayed = GcPassIsDeferredNow() && (*(static_cast<const uint8_t*>(engine) + g_env.flagOff) != 0);
         GcPrepAheadFrame(f);
     }
     return interval;
@@ -279,7 +424,33 @@ float GcPassAfterBusyInterval(void* engine, bool playersConnected)
 // (both fail closed for GcPrepAhead's gates: unknown = loading / busy; review N1)
 bool GcTimerAsyncLoading() { return !g_env.asyncFn || !*g_env.asyncFn || (*g_env.asyncFn)(); }
 int GcTimerBusy() { return g_env.frameCounter ? BusyNow(*g_env.frameCounter) : 15; }
+// Stream-only busy bits (kAdd | kRemove) without re-querying g_env.frame (GcPrepAhead already queried frame once).
+int GcTimerStreamBusy()
+{
+    if (!g_env.frameCounter) return 15;
+    const uint64_t frame = *g_env.frameCounter;
+    int b = 0;
+    const uint64_t add = g_lastAddFrame.load(std::memory_order_relaxed);
+    const uint64_t rem = g_lastRemoveFrame.load(std::memory_order_relaxed);
+    if (add != ~0ull && add + 1 >= frame) b |= kAdd;
+    if (rem != ~0ull && rem + 1 >= frame) b |= kRemove;
+    return b;
+}
 bool GcPassAfterBusyInstalled() { return g_installed; }
+// Lock-free coherent single-atomic snapshot queries for active GC pass deferral.
+bool GcPassReadDeferredSnapshot(uint32_t* outRemMs)
+{
+    const uint64_t state = g_deferState.load(std::memory_order_acquire);
+    const bool active = (state & kDeferActiveBit) != 0;
+    if (outRemMs) *outRemMs = active ? static_cast<uint32_t>(state & 0xFFFFFFFFull) : 0u;
+    return active;
+}
+bool GcPassIsDeferredNow() { return GcPassReadDeferredSnapshot(nullptr); }
+uint64_t GcPassDeferRemainingMs()
+{
+    uint32_t remMs = 0;
+    return GcPassReadDeferredSnapshot(&remMs) ? static_cast<uint64_t>(remMs) : 0ull;
+}
 
 // CapSleepSkip (npc_pacing.cpp), game thread, at the end of a frame before the engine's cap wait: which units the coming frame
 // is known to carry. GFrameCounter moves at the end of FEngineLoop::Tick, so it already holds the coming frame's number.
@@ -410,6 +581,60 @@ bool Discover(const GameModule& game, Found* f, const char** why)
     f->slot = slot;
     f->tslOff = tsl;
     f->flagOff = flagCmp;
+    // Optional: IncrementalPurgeGarbage call inside ConditionalCollectGarbage
+    {
+        const Pattern pc = ParsePattern(kPurgeCall);
+        uint8_t* hit = nullptr;
+        uint8_t* const searchEnd = (func + 0x400 <= game.text.end) ? (func + 0x400) : game.text.end;
+        for (uint8_t* p = func; p + pc.size() + 4 <= searchEnd; ++p) {
+            if (MatchesAt(p, pc)) {
+                if (hit) { hit = nullptr; break; }
+                hit = p;
+            }
+        }
+        if (hit) {
+            uint8_t* const callAt = hit + kPurgeCallOff;
+            uint8_t* const fn = RipTarget(callAt, 1, 5);
+            uint8_t* normLimit = nullptr;
+            const Pattern nlp = ParsePattern(kNormalPurgeLoad);
+            uint8_t* const scanStart = (hit >= func + 0x70) ? (hit - 0x70) : func;
+            for (uint8_t* p = scanStart; p + nlp.size() <= hit; ++p) {
+                if (MatchesAt(p, nlp)) {
+                    uint8_t* const gptr = RipTarget(p, 4, 8);
+                    if (game.data.Contains(gptr)) {
+                        normLimit = gptr;
+                        break;
+                    }
+                }
+            }
+            if (game.text.Contains(fn) && normLimit) {
+                f->purgeCallSite = callAt;
+                f->purgeFn = fn;
+                f->normalPurgeLimit = normLimit;
+            }
+        }
+    }
+    // Optional: World Partition soft GC call ForceGarbageCollection(false)
+    {
+        const auto sgs = FindAll(game.text, ParsePattern(kSoftGc));
+        if (sgs.size() == 1) {
+            uint8_t* const callAt = sgs[0] + kSoftGcCallOff;
+            uint8_t* const fn = RipTarget(callAt, 1, 5);
+            uint8_t* lowMem = nullptr;
+            const Pattern lmp = ParsePattern(kLowMemCmp);
+            for (uint8_t* p = sgs[0] - 0x24; p + lmp.size() <= sgs[0]; ++p) {
+                if (p >= game.text.begin && MatchesAt(p, lmp)) {
+                    uint8_t* const lm = RipTarget(p, 2, 7);
+                    if (game.data.Contains(lm)) lowMem = lm;
+                }
+            }
+            if (game.text.Contains(fn) && lowMem) {
+                f->softGcCallSite = callAt;
+                f->forceGcFn = fn;
+                f->lowMemFlag = lowMem;
+            }
+        }
+    }
     return true;
 }
 
@@ -434,14 +659,40 @@ bool InstallGcPassAfterBusy(bool beforeGameCode, int key, bool sharedUse)
         Log("[gcafterbusy] GcPassAfterBusy NOT installed (the game's way): %s", why);
         return false;
     }
-    uint8_t* const mem = AllocNearGame(16);
+    uint8_t* const mem = AllocNearGame(64);
     if (!mem) { Log("[gcafterbusy] GcPassAfterBusy NOT installed (the game's way): no memory near the game's code"); return false; }
+    uint8_t insn[6];
+    if (!MakeCall(f.site, mem, insn)) {
+        FreeOwnCode(mem);
+        Log("[gcafterbusy] GcPassAfterBusy NOT installed (the game's way): slot out of reach");
+        return false;
+    }
+    auto makeRelCall = [](const uint8_t* site, const uint8_t* to, uint8_t out[5]) {
+        const int64_t r = to - (site + 5);
+        if (r != static_cast<int32_t>(r)) return false;
+        const int32_t r32 = static_cast<int32_t>(r);
+        out[0] = 0xE8;
+        memcpy(out + 1, &r32, 4);
+        return true;
+    };
     void* const hook = reinterpret_cast<void*>(&GcPassAfterBusyInterval);
     memcpy(mem, &hook, sizeof hook);
-    DWORD old;
-    VirtualProtect(mem, 16, PAGE_READONLY, &old);
-    uint8_t insn[6];
-    if (!MakeCall(f.site, mem, insn)) { Log("[gcafterbusy] GcPassAfterBusy NOT installed (the game's way): slot out of reach"); return false; }
+    auto writeStub = [](uint8_t* at, void* target) -> uint8_t* {
+        const uint8_t jmpAbs[6] = {0xFF, 0x25, 0, 0, 0, 0};
+        memcpy(at, jmpAbs, 6);
+        memcpy(at + 6, &target, sizeof target);
+        return at;
+    };
+    uint8_t* const purgeStub = writeStub(mem + 16, reinterpret_cast<void*>(&PurgeSliceHook));
+    uint8_t* const softStub = writeStub(mem + 32, reinterpret_cast<void*>(&SoftGcForceHook));
+    uint8_t pb[5]{};
+    const bool purgeRelOk = f.purgeCallSite && f.purgeFn && makeRelCall(f.purgeCallSite, purgeStub, pb);
+    uint8_t sb[5]{};
+    const bool softRelOk = f.softGcCallSite && f.forceGcFn && makeRelCall(f.softGcCallSite, softStub, sb);
+    if (!rollback::SealExecMemoryOrFree(mem, 64, "gcafterbusy")) {
+        Log("[gcafterbusy] GcPassAfterBusy NOT installed (the game's way): could not make hook stubs executable");
+        return false;
+    }
     g_env.slot = f.slot;
     g_env.tslOff = f.tslOff;
     g_env.flagOff = f.flagOff;
@@ -453,20 +704,47 @@ bool InstallGcPassAfterBusy(bool beforeGameCode, int key, bool sharedUse)
     g_env.now = &QpcUs;
     g_env.frame = &NpcPacingFrameState;
     g_env.menu = &ReadMenuFreeze;
+    g_lowMemFlag = f.lowMemFlag;
+    g_normalPurgeLimit = reinterpret_cast<const float*>(f.normalPurgeLimit);
     g_boundMs = key == 1 ? 500 : key;
-    if (!WriteCode(f.site, std::span<const uint8_t>(insn, 6))) {
+    const rollback::PatchSite site = rollback::PatchSite::MakeCode(f.site, insn, sizeof insn);
+    const rollback::RollbackOutcome ro = rollback::ApplyPatchTransaction(
+        std::span<const rollback::PatchSite>(&site, 1), mem, {}, /*liveExposed=*/!beforeGameCode, "gcafterbusy");
+    if (!ro.applied) {
+        if (ro.canClearOriginals) {
+            g_env = Env{};
+            g_lowMemFlag = nullptr;
+            g_normalPurgeLimit = nullptr;
+            g_boundMs = 0;
+        }
         Log("[gcafterbusy] GcPassAfterBusy NOT installed (the game's way): could not patch the call");
         return false;
     }
-    if (memcmp(f.site, insn, 6) != 0 || *reinterpret_cast<void* const*>(mem) != hook) {
-        Log("[gcafterbusy] GcPassAfterBusy: the patched call does not read back as written (left as is, counted as installed)");
+    bool purgeHooked = false, softHooked = false;
+    if (purgeRelOk) {
+        g_origPurge = reinterpret_cast<PurgeFn>(f.purgeFn);
+        const rollback::PatchSite ps = rollback::PatchSite::MakeCode(f.purgeCallSite, pb, sizeof pb);
+        const rollback::RollbackOutcome roPurge = rollback::ApplyPatchTransaction(
+            std::span<const rollback::PatchSite>(&ps, 1), nullptr, {}, /*liveExposed=*/!beforeGameCode, "gcafterbusy");
+        if (roPurge.applied) purgeHooked = true;
+        else if (roPurge.canClearOriginals) g_origPurge = nullptr;
+    }
+    if (softRelOk) {
+        g_origForceGc = reinterpret_cast<ForceGcFn>(f.forceGcFn);
+        const rollback::PatchSite ss = rollback::PatchSite::MakeCode(f.softGcCallSite, sb, sizeof sb);
+        const rollback::RollbackOutcome roSoft = rollback::ApplyPatchTransaction(
+            std::span<const rollback::PatchSite>(&ss, 1), nullptr, {}, /*liveExposed=*/!beforeGameCode, "gcafterbusy");
+        if (roSoft.applied) softHooked = true;
+        else if (roSoft.canClearOriginals) g_origForceGc = nullptr;
     }
     g_installed = true;
     Log("[gcafterbusy] ConditionalCollectGarbage exe+0x%X (entry: %s), timer call exe+0x%X (vtable +0x%X), UEngine timer +0x%X, "
-        "delay flag +0x%X: installed, %s",
+        "delay flag +0x%X, purgeSlice %s (exe+0x%X), softGc %s (exe+0x%X): installed, %s",
         static_cast<unsigned>(f.func - game.base), f.func[0] == 0xE9 ? "another hook's jump" : "the game's",
         static_cast<unsigned>(f.site - game.base), f.slot, f.tslOff, f.flagOff,
-        key ? "a due timer pass waits for a calm frame while the game is busy" : "off (GcPassAfterBusy=0)");
+        purgeHooked ? "on" : "off", f.purgeCallSite ? static_cast<unsigned>(f.purgeCallSite - game.base) : 0u,
+        softHooked ? "on" : "off", f.softGcCallSite ? static_cast<unsigned>(f.softGcCallSite - game.base) : 0u,
+        key ? "a due timer/soft pass waits for a calm frame while busy + adaptive purge slicing" : "off (GcPassAfterBusy=0)");
     return true;
 }
 
@@ -486,19 +764,22 @@ void LogGcPassAfterBusyStats()
 {
     if (!g_installed) return;
     const uint64_t due = s.due.exchange(0);
-    if (!due) return;
+    const uint64_t pSk = s_purgeSkips.exchange(0), pTr = s_purgeTrims.exchange(0), pFl = s_purgeFloors.exchange(0),
+                   pBo = s_purgeBoosts.exchange(0), soft = s_softGcSeen.exchange(0);
+    if (!due && !pSk && !pTr && !pFl && !pBo && !soft) return;
     uint64_t w[kWhyN], b[4];
     for (int i = 0; i < kWhyN; ++i) w[i] = s.why[i].exchange(0);
     for (int i = 0; i < 4; ++i) b[i] = s.busy[i].exchange(0);
     const uint64_t once = s.atOnce.exchange(0), delayed = s.delayed.exchange(0), frames = s.frames.exchange(0),
                    us = s.us.exchange(0), mf = s.maxFrames.exchange(0), mu = s.maxUs.exchange(0);
     auto u = [](uint64_t v) { return static_cast<unsigned long long>(v); };
-    Log("[gcafterbusy] since last report: %llu timer passes due, %llu ran at once on a calm frame, %llu put off (%llu frames, %.1f ms; "
-        "longest %llu frames, %.1f ms; busy frames: cell added %llu, removed %llu, character steps %llu, frame >= 13 ms at the call %llu), "
-        "released by a calm frame %llu, by the bound %llu; never put off: forced %llu, menu/loading %llu, memory short %llu, "
-        "state unknown %llu, game's own delay %llu",
-        u(due), u(once), u(delayed), u(frames), us / 1000.0, u(mf), mu / 1000.0, u(b[0]), u(b[1]), u(b[2]), u(b[3]), u(w[kCalm]),
-        u(w[kBound]), u(w[kForced]), u(w[kMenu]), u(w[kMemory]), u(w[kUnknown]), u(w[kGame]));
+    Log("[gcafterbusy] since last report: %llu timer/soft passes due (soft %llu), %llu ran at once on a calm frame, %llu put off "
+        "(%llu frames, %.1f ms; longest %llu frames, %.1f ms; busy frames: cell added %llu, removed %llu, character steps %llu, "
+        "frame >= 13 ms at the call %llu), released by a calm frame %llu, by the bound %llu; never put off: forced %llu, "
+        "menu/loading %llu, memory short %llu, state unknown %llu, game's own delay %llu; purgeSlice skip=%llu floor=%llu trim=%llu boost=%llu",
+        u(due), u(soft), u(once), u(delayed), u(frames), us / 1000.0, u(mf), mu / 1000.0, u(b[0]), u(b[1]), u(b[2]), u(b[3]),
+        u(w[kCalm]), u(w[kBound]), u(w[kForced]), u(w[kMenu]), u(w[kMemory]), u(w[kUnknown]), u(w[kGame]),
+        u(pSk), u(pFl), u(pTr), u(pBo));
 }
 
 // UE's IsIncrementalPurgePending (GObjIncrementalPurgeIsInProgress || GObjPurgeIsRequired: true from a pass's reachability
@@ -550,7 +831,11 @@ void GcPassAfterBusyTestSetup(const GcPassAfterBusyFakes& k)
     g_env.frame = k.frame;
     g_env.menu = k.menu;
     g_haveLast = g_holding = g_released = false;
-    g_lastAddFrame = g_lastRemoveFrame = ~0ull;
+    PublishDeferState(false, 0);
+    g_lastAddFrame = g_lastRemoveFrame = g_softGcFrame = ~0ull;
+    g_lowMemFlag = nullptr;
+    g_purgeConsecSkips = 0;
+    g_purgeOwedMs = 0.0;
     g_passLogs = 0;
     g_installed = true;  // the stats line is written (nothing is patched)
     s.due = s.atOnce = s.delayed = s.frames = s.us = s.maxFrames = s.maxUs = 0;
@@ -567,8 +852,50 @@ void GcPassAfterBusyTestTeardown()
     g_boundMs.store(0);
     g_memShort.store(false);
     g_haveLast = g_holding = g_released = false;
-    g_lastAddFrame = g_lastRemoveFrame = ~0ull;
+    PublishDeferState(false, 0);
+    g_lastAddFrame = g_lastRemoveFrame = g_softGcFrame = ~0ull;
+    g_lowMemFlag = nullptr;
+    g_purgeConsecSkips = 0;
+    g_purgeOwedMs = 0.0;
     g_passLogs = 0;
+}
+
+bool GcPassAfterBusyTestPurgeDiscover(const GameModule& game, uint32_t outRvas[5])
+{
+    Found f{};
+    const char* why = "";
+    if (!Discover(game, &f, &why) || !f.purgeCallSite || !f.purgeFn || !f.softGcCallSite || !f.forceGcFn || !f.lowMemFlag)
+        return false;
+    outRvas[0] = static_cast<uint32_t>(f.purgeCallSite - game.base);
+    outRvas[1] = static_cast<uint32_t>(f.purgeFn - game.base);
+    outRvas[2] = static_cast<uint32_t>(f.softGcCallSite - game.base);
+    outRvas[3] = static_cast<uint32_t>(f.forceGcFn - game.base);
+    outRvas[4] = static_cast<uint32_t>(f.lowMemFlag - game.base);
+    return true;
+}
+
+bool GcPassAfterBusyTestPurgeSliceUnit()
+{
+    int skips = 0, act = 0;
+    double owed = 0.0;
+    // Full purge (bUseTimeLimit=false) -> always untouched
+    if (AdaptPurgeSlice(false, 0.002, true, false, true, 0, 0, true, 20000, skips, owed, &act) != 0.002 || act != 0) return false;
+    // Low memory -> always untouched
+    if (AdaptPurgeSlice(true, 0.002, true, true, true, 0, 0, true, 20000, skips, owed, &act) != 0.002 || act != 0) return false;
+    // Menu / loading -> always untouched
+    if (AdaptPurgeSlice(true, 0.002, true, false, true, 1, 0, true, 20000, skips, owed, &act) != 0.002 || act != 0) return false;
+    // Heavy frame 1 -> skip (0.0)
+    if (AdaptPurgeSlice(true, 0.002, true, false, true, 0, 0, true, 13000, skips, owed, &act) != 0.0 || act != 1 || skips != 1) return false;
+    // Heavy frame 2 -> skip (0.0)
+    if (AdaptPurgeSlice(true, 0.002, true, false, true, 0, 0, true, 14000, skips, owed, &act) != 0.0 || act != 1 || skips != 2) return false;
+    // Heavy frame 3 -> anti-starvation floor (0.5 ms), resets skips
+    if (AdaptPurgeSlice(true, 0.002, true, false, true, 0, 0, true, 15000, skips, owed, &act) != 0.0005 || act != 2 || skips != 0) return false;
+    // Moderate frame (9 ms) -> trim to 1.0 ms
+    if (AdaptPurgeSlice(true, 0.002, true, false, true, 0, 0, true, 9000, skips, owed, &act) != 0.001 || act != 3) return false;
+    // Calm frame (5 ms) with owedMs > 0 -> boost by +0.5 ms (2.5 ms total)
+    const double boosted = AdaptPurgeSlice(true, 0.002, true, false, true, 0, 0, true, 5000, skips, owed, &act);
+    if (act != 4 || boosted < 0.00249 || boosted > 0.00251) return false;
+    return true;
 }
 
 void GcPassAfterBusyTestCounts(uint64_t out[16])

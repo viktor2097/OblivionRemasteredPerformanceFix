@@ -44,6 +44,7 @@
 // composite vtables (slot 3 the composite cancel, slot 9 the child-done step, slot 10 the post with its state-6 check;
 // QueuedPlayer found once and left out).
 #include "common.h"
+#include "rollback_safe.h"
 
 #include <atomic>
 #include <cstring>
@@ -373,19 +374,18 @@ bool InstallHeadCancelNoWait(bool beforeGameCode, int mode)
         Log("[headcancel] HeadCancelNoWait: no memory near the game's code, not installed");
         return false;
     }
+    const int64_t rel = stub - (d.site + 5);
+    if (rel != static_cast<int32_t>(rel)) {
+        FreeOwnCode(stub);
+        Log("[headcancel] HeadCancelNoWait: stub out of reach, not installed");
+        return false;
+    }
     void* const hook = reinterpret_cast<void*>(&LoopCallHook);
     const uint8_t head[9] = {0x4C, 0x8B, 0xC6, 0xFF, 0x25, 0, 0, 0, 0};
     memcpy(stub, head, sizeof head);
     memcpy(stub + sizeof head, &hook, 8);
-    DWORD old;
-    if (!VirtualProtect(stub, 32, PAGE_EXECUTE_READ, &old)) {
+    if (!rollback::SealExecMemoryOrFree(stub, 32, "headcancel")) {
         Log("[headcancel] HeadCancelNoWait: could not make the stub executable, not installed");
-        return false;
-    }
-    FlushInstructionCache(GetCurrentProcess(), stub, 32);
-    const int64_t rel = stub - (d.site + 5);
-    if (rel != static_cast<int32_t>(rel)) {
-        Log("[headcancel] HeadCancelNoWait: stub out of reach, not installed");
         return false;
     }
     g_api.cancel = reinterpret_cast<HeadCancelCtx::CancelFn>(d.cancel);
@@ -400,7 +400,14 @@ bool InstallHeadCancelNoWait(bool beforeGameCode, int mode)
     uint8_t call[5] = {0xE8, 0, 0, 0, 0};
     const int32_t r32 = static_cast<int32_t>(rel);
     memcpy(call + 1, &r32, 4);
-    if (!WriteCode(d.site, std::span<const uint8_t>(call, 5))) {
+    const rollback::PatchSite site = rollback::PatchSite::MakeCode(d.site, call, sizeof call);
+    const rollback::RollbackOutcome ro = rollback::ApplyPatchTransaction(
+        std::span<const rollback::PatchSite>(&site, 1), stub, {}, /*liveExposed=*/!beforeGameCode, "headcancel");
+    if (!ro.applied) {
+        if (ro.canClearOriginals) {
+            g_ctx.api = nullptr;
+            g_api = {};
+        }
         Log("[headcancel] HeadCancelNoWait: could not patch the child loop, not installed");
         return false;
     }

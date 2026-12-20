@@ -52,6 +52,7 @@
 // Both vtable slots are plain pointer writes, done at start-up on either route (version.dll or OBSE64: the reader thread
 // fetches the slot at every call); with the key at 0 or 1 at start-up nothing is touched.
 #include "common.h"
+#include "rollback_safe.h"
 
 #include <windows.h>
 #include <winioctl.h>
@@ -503,8 +504,19 @@ bool InstallParallelFileReads(int reads)
     g_notifyOriginal = reinterpret_cast<NotifyFn>(info.serviceNotify);
     g_want.store(reads > kMaxReads ? kMaxReads : reads, std::memory_order_relaxed);
     // ServiceNotify first: once StartRequests is ours, every new request must reach g_wake.
-    if (!WritePointer(info.slot + kNotifySlot, reinterpret_cast<void*>(&ServiceNotifyHook)) ||
-        !WritePointer(info.slot, reinterpret_cast<void*>(&StartRequestsHook))) {
+    const rollback::PatchSite sites[2] = {
+        rollback::PatchSite::MakePointer(info.slot + kNotifySlot, reinterpret_cast<void*>(&ServiceNotifyHook)),
+        rollback::PatchSite::MakePointer(info.slot, reinterpret_cast<void*>(&StartRequestsHook)),
+    };
+    const rollback::RollbackOutcome ro = rollback::ApplyPatchTransaction(
+        sites, nullptr, {}, CurrentLoadStage() == LoadStage::Late, "fileread");
+    if (!ro.applied) {
+        if (ro.canClearOriginals) {
+            g_original = nullptr;
+            g_pop = nullptr;
+            g_notifyOriginal = nullptr;
+            g_want.store(0, std::memory_order_relaxed);
+        }
         Log("[fileread] ParallelFileReads: could not replace the reader's vtable slots: not installed");
         return false;
     }

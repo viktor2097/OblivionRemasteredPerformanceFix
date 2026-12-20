@@ -25,6 +25,7 @@
 // Each redirect is a 5-byte call to a small stub that hands the hook two of the caller's saved registers in the arguments
 // whose values the pattern fixes (r8 = 1, r9 = the game's constant), which the hook passes on as they were.
 #include "common.h"
+#include "rollback_safe.h"
 
 #include <atomic>
 #include <cmath>
@@ -331,6 +332,11 @@ bool ApplyArrowHitSoundFix()
     //   arrow: mov r8,rbp (the hit component); mov r9,rdi (the shooter)
     uint8_t* stub = AllocNearGame(64);
     if (!stub) return Fail("no memory near the game's code");
+    const int64_t relBow = stub - (bowCall + 5), relArrow = stub + 32 - (arrowCall + 5);
+    if (relBow != static_cast<int32_t>(relBow) || relArrow != static_cast<int32_t>(relArrow)) {
+        FreeOwnCode(stub);
+        return Fail("stub out of reach");
+    }
     const uint8_t bowMov[6] = {0x49, 0x89, 0xF8, 0x49, 0x89, 0xD9};
     const uint8_t arrowMov[6] = {0x49, 0x89, 0xE8, 0x49, 0x89, 0xF9};
     const uint8_t jmp[6] = {0xFF, 0x25, 0, 0, 0, 0};
@@ -341,16 +347,8 @@ bool ApplyArrowHitSoundFix()
         memcpy(stub + 32 * i + 6, jmp, sizeof jmp);
         memcpy(stub + 32 * i + 12, &hooks[i], sizeof(void*));
     }
-    DWORD old;
-    if (!VirtualProtect(stub, 64, PAGE_EXECUTE_READ, &old)) {
-        FreeOwnCode(stub);
+    if (!rollback::SealExecMemoryOrFree(stub, 64, "arrowhit")) {
         return Fail("stub protection");
-    }
-    FlushInstructionCache(GetCurrentProcess(), stub, 64);
-    const int64_t relBow = stub - (bowCall + 5), relArrow = stub + 32 - (arrowCall + 5);
-    if (relBow != static_cast<int32_t>(relBow) || relArrow != static_cast<int32_t>(relArrow)) {
-        FreeOwnCode(stub);
-        return Fail("stub out of reach");
     }
     g_post = reinterpret_cast<PostFn>(post);
     g_setSwitches = reinterpret_cast<SwitchFn>(setSwitches);
@@ -365,13 +363,20 @@ bool ApplyArrowHitSoundFix()
     memcpy(bowPatch + 1, &b32, 4);
     memcpy(arrowPatch + 1, &a32, 4);
     // The arrow's call first: until the handler's call is redirected too, arrow posts are only remembered.
-    if (!WriteCode(arrowCall, arrowPatch)) return Fail("could not write the arrow's call");
-    if (!WriteCode(bowCall, bowPatch)) {
-        uint8_t back[5]{0xE8};
-        const int32_t o32 = static_cast<int32_t>(post - (arrowCall + 5));
-        memcpy(back + 1, &o32, 4);
-        WriteCode(arrowCall, back);
-        return Fail("could not write the handler's call");
+    const rollback::PatchSite sites[2] = {
+        rollback::PatchSite::MakeCode(arrowCall, arrowPatch, 5),
+        rollback::PatchSite::MakeCode(bowCall, bowPatch, 5),
+    };
+    const rollback::RollbackOutcome outcome = rollback::ApplyPatchTransaction(
+        sites, stub, {}, CurrentLoadStage() == LoadStage::Late, "arrowhit");
+    if (!outcome.applied) {
+        if (outcome.canClearOriginals) {
+            g_post = nullptr;
+            g_setSwitches = nullptr;
+            g_weakGet = nullptr;
+            g_arrowClass = nullptr;
+        }
+        return Fail(outcome.failedSite == 0 ? "could not write the arrow's call" : "could not write the handler's call");
     }
     g_bowCall = bowCall;
     g_arrowCall = arrowCall;

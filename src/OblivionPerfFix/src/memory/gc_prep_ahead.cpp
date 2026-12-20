@@ -44,6 +44,8 @@
 
 namespace opf {
 bool NpcPacingFrameState(uint64_t* elapsedUs, uint64_t* unitUs);  // npcs/npc_pacing.cpp
+bool GcPassIsDeferredNow();                                       // memory/gc_pass_after_busy.cpp
+int GcTimerStreamBusy();                                          // memory/gc_pass_after_busy.cpp (stream bits only)
 
 namespace {
 
@@ -200,7 +202,7 @@ int32_t g_prevPrepared = 0, g_numAtDue = 0;
 bool g_windowOpen = false;
 // this cycle (since the last pass)
 int g_cycLevels = 0, g_cycFrames = 0;
-uint64_t g_cycUs = 0, g_cycMaxUs = 0, g_cycFirstUs = 0;
+uint64_t g_cycUs = 0, g_cycMaxUs = 0, g_cycFirstUs = 0, g_cycFirstDueUs = 0;
 bool g_cycSoft = false;    // a level of this cycle was prepared in a soft-trigger window (the timer's window closed)
 bool g_softPause = false;  // the last cycle's soft-window preparations waited too long: no soft window until the next pass
 // "wanted again": package names of levels prepared early, by pass generation
@@ -218,7 +220,8 @@ constexpr int kMaxPassLogs = 400;
 
 struct Stats {
     std::atomic<uint64_t> levels{}, frames{}, us{}, maxUs{}, windows{}, passes{}, passesPrepped{}, left{}, late{}, budget{},
-        nulls{}, gone{}, cancelOld{}, cancelYoung{}, wanted{}, wantedAfter{}, softWindows{}, lateSoft{}, softPaused{}, lockStops{};
+        nulls{}, gone{}, cancelOld{}, cancelYoung{}, wanted{}, wantedAfter{}, softWindows{}, lateSoft{}, softPaused{}, lockStops{},
+        deferredDrainLevels{};
     std::atomic<uint64_t> why[kWhyN]{};
 } s;
 
@@ -228,6 +231,25 @@ uint64_t QpcUs()
     LARGE_INTEGER t;
     QueryPerformanceCounter(&t);
     return static_cast<uint64_t>(static_cast<double>(t.QuadPart) / perUs);
+}
+
+int64_t QpcTicksNow()
+{
+    LARGE_INTEGER t;
+    QueryPerformanceCounter(&t);
+    return t.QuadPart;
+}
+
+uint64_t QpcTicksToUs(int64_t deltaTicks)
+{
+    if (deltaTicks <= 0) return 0ull;
+    static const uint64_t freq = [] {
+        LARGE_INTEGER f;
+        QueryPerformanceFrequency(&f);
+        return f.QuadPart > 0 ? static_cast<uint64_t>(f.QuadPart) : 10000000ull;
+    }();
+    const uint64_t dt = static_cast<uint64_t>(deltaTicks);
+    return (dt / freq) * 1000000ull + ((dt % freq) * 1000000ull) / freq;
 }
 
 void AtomicMax(std::atomic<uint64_t>& a, uint64_t v)
@@ -325,7 +347,7 @@ void Reset()
     g_prevValid = false;
     g_windowOpen = false;
     g_cycLevels = g_cycFrames = 0;
-    g_cycUs = g_cycMaxUs = g_cycFirstUs = 0;
+    g_cycUs = g_cycMaxUs = g_cycFirstUs = g_cycFirstDueUs = 0;
     g_cycSoft = g_softPause = false;
 }
 
@@ -337,14 +359,19 @@ void OnPass(uint64_t nowUs)
         s.passesPrepped.fetch_add(1, std::memory_order_relaxed);
         s.left.fetch_add(static_cast<uint64_t>(std::max(0, g_numAtDue)), std::memory_order_relaxed);
         const uint64_t ahead = nowUs > g_cycFirstUs ? nowUs - g_cycFirstUs : 0;
-        late = ahead > kLateUs;
+        // Judge soft-prediction accuracy against when UE first requested this pass (hit soft count or interval),
+        // not when UE finished waiting on async loading or an earlier incremental purge.
+        const uint64_t predEndUs = (g_cycFirstDueUs >= g_cycFirstUs) ? g_cycFirstDueUs : nowUs;
+        const uint64_t predAhead = predEndUs > g_cycFirstUs ? predEndUs - g_cycFirstUs : 0;
+        late = predAhead > kLateUs;
         if (late) (g_cycSoft ? s.lateSoft : s.late).fetch_add(1, std::memory_order_relaxed);
         if (g_passLogs < kMaxPassLogs) {
             ++g_passLogs;
             Log("[gcprepahead] GC pass: %d levels prepared early in %d frames (%.2f ms, longest %.2f ms), %d left for the pass; "
-                "first early preparation %.2f s before the pass%s%s",
-                g_cycLevels, g_cycFrames, g_cycUs / 1000.0, g_cycMaxUs / 1000.0, g_numAtDue, ahead / 1e6,
-                g_cycSoft ? " (soft-trigger window)" : "", late ? ": LATE (prepared levels waited > 2 s)" : "");
+                "first early preparation %.2f s before the pass (requested at %.2f s)%s%s",
+                g_cycLevels, g_cycFrames, g_cycUs / 1000.0, g_cycMaxUs / 1000.0, g_numAtDue, ahead / 1e6, predAhead / 1e6,
+                g_cycSoft ? " (soft-trigger window)" : "",
+                late ? ": LATE (prediction > 2 s before request)" : "");
         }
     }
     // A late cycle with soft-window preparations: the prediction failed (the levels stopped coming), so the next cycle
@@ -353,7 +380,7 @@ void OnPass(uint64_t nowUs)
     if (g_softPause) s.softPaused.fetch_add(1, std::memory_order_relaxed);
     g_cycSoft = false;
     g_cycLevels = g_cycFrames = 0;
-    g_cycUs = g_cycMaxUs = g_cycFirstUs = 0;
+    g_cycUs = g_cycMaxUs = g_cycFirstUs = g_cycFirstDueUs = 0;
     g_numAtDue = 0;
     g_windowOpen = false;
     g_stamps.clear();  // the pass emptied the list (new entries of this frame are stamped from now)
@@ -366,6 +393,14 @@ void OnPass(uint64_t nowUs)
 // GcPassAfterBusy's hook calls the step only while this is true (on, or switched off with state still to drop). Game thread.
 bool GcPrepAheadActive() { return g_installed && (g_on.load(std::memory_order_relaxed) != 0 || g_prevValid); }
 
+// GcPassAfterBusy: how many streamed-out levels are currently waiting in LevelsPendingUnload while GcPrepAhead is on.
+int32_t GcPrepAheadPendingCount()
+{
+    if (!g_installed || g_on.load(std::memory_order_relaxed) == 0 || !g_env.num) return 0;
+    const int32_t n = *g_env.num;
+    return n > 0 ? n : 0;
+}
+
 // The step: GcPassAfterBusy's hook in ConditionalCollectGarbage's timer path calls this once per frame, after its own
 // decision (the delay flag may be set by then) and before the engine's pass test. Game thread, no world in tick.
 void GcPrepAheadFrame(const GcTimerFrame& f)
@@ -376,11 +411,20 @@ void GcPrepAheadFrame(const GcTimerFrame& f)
         if (g_prevValid || !g_stamps.empty()) Reset();
         return;
     }
+    // Capture wall-clock entry timestamp BEFORE list maintenance (Sync), lookup, and lock acquisition,
+    // and query g_env.frame EXACTLY ONCE per invocation so every gate and pre-admission check uses one consistent clock.
+    const int64_t qpcEntry = QpcTicksNow();
+    uint64_t elapsed = 0, unitUs = 0;
+    const bool frameOk = g_env.frame && g_env.frame(&elapsed, &unitUs);
     const uint64_t nowUs = g_env.now();
     const uint64_t minAgeUs = static_cast<uint64_t>(p.minAgeMs) * 1000, windowUs = static_cast<uint64_t>(p.windowMs) * 1000;
     const int32_t prepared = *g_env.prepared;
-    // A pass ran since the last frame: it zeroes NumberOfPrepared, and resets the timer
-    if (g_prevValid && (prepared < g_prevPrepared || (f.tsl < g_prevTsl && prepared == 0))) OnPass(nowUs);
+    // A pass ran since the last frame: it zeroes NumberOfPrepared, and resets TimeSinceLastPendingKillPurge to 0.
+    // Guard against UpdateLevelStreaming calling ForceGarbageCollection(false) every frame while >= 64 levels wait
+    // behind async loading / purge: ForceGarbageCollection sets TSL = interval + 1.0f, so a slightly smaller dt on the
+    // next frame makes f.tsl < g_prevTsl even though both remain > f.interval and no GC ran!
+    const bool tslResetToZero = f.tsl < g_prevTsl && (f.interval <= 0.0f || f.tsl < f.interval);
+    if (g_prevValid && (prepared < g_prevPrepared || (tslResetToZero && prepared == 0))) OnPass(nowUs);
     g_prevValid = true;
     g_prevTsl = f.tsl;
     Sync(nowUs, minAgeUs);
@@ -388,53 +432,110 @@ void GcPrepAheadFrame(const GcTimerFrame& f)
         ~End() { g_prevPrepared = *g_env.prepared; }
     } end;
     const int32_t num = static_cast<int32_t>(g_stamps.size());
-    // the engine's pass test (the delay flag aside): the pass runs now, or is held for a frame; it prepares the rest itself
-    const bool due = !f.purgePending && f.tsl > f.interval && f.interval > 0.0f;
-    if (due) g_numAtDue = num;  // what the pass will find (read again every due frame until it runs)
+    // When GcPassAfterBusy put off an overdue pass (f.delayed / GcPassIsDeferredNow()), the pass will NOT run on this
+    // frame and is guaranteed to run shortly (<= 500 ms hold bound): draining pending levels smoothly across the held
+    // frames in sub-1 ms slices (strictly capped by configured budgetUs <= 1000 us) eliminates 3-19 ms OnPreGarbageCollect
+    // bursts when the hold releases. Note: never overrides the game's own DelayGarbageCollection() when
+    // GcPassAfterBusy is not holding (both f.delayed and GcPassIsDeferredNow() stay false).
+    const bool passDeferred = GcPassIsDeferredNow();
+    const bool overdue = !f.purgePending && f.tsl > f.interval && f.interval > 0.0f;
+    const bool delayedHold = (f.delayed || passDeferred) && overdue;
+    const bool due = !delayedHold && overdue;
+    if (due) g_numAtDue = num;  // what the pass will find when it actually runs
+    const int32_t count = *g_env.softCount;
+    if (g_cycLevels > 0 && g_cycFirstDueUs == 0 &&
+        ((f.tsl > f.interval && f.interval > 0.0f) || (count >= 16 && num + prepared >= count)))
+        g_cycFirstDueUs = nowUs;
     if (num == 0) { g_windowOpen = false; return; }
     // The window: the timer pass within windowMs, or World Partition's soft pass (UpdateLevelStreaming forces a pass when
-    // Num + Prepared reaches the count). The soft pass has no clock, so its window is kept short: it opens only when the
-    // pass is at most maxPerFrame levels away and that many levels arrived within windowMs (they are coming now), and not
-    // in the cycle after one whose soft-window preparations waited > 2 s for their pass (the levels stopped coming).
+    // Num + Prepared reaches the count), or an already-overdue pass held by GcPassAfterBusy (delayedHold).
     const bool timer = f.interval > 0.0f && static_cast<double>(f.tsl) + p.windowMs / 1000.0 > static_cast<double>(f.interval);
     bool soft = false;
-    const int32_t count = *g_env.softCount;
+    bool softRamp = false;
     if (count >= 16 && !g_softPause) {
         const int32_t need = count - (num + prepared);
         soft = need <= 0 ||
                (need <= p.maxPerFrame && need <= num && nowUs - g_stamps[static_cast<size_t>(num - need)].firstUs <= windowUs);
+        // Continuous-traversal ramp: during active fast traversal
+        // (>= 8 levels unloaded within 2 s, >= 50% of soft-GC count reached, oldest entry >= 1 s), predict
+        // time-to-soft-GC from the recent 8-level arrival rate: ETA = need * spanUs / 8. Open ONLY when ETA <= 0.75 s
+        // and never "stay armed" if unloading slows down, preserving level reuse (zero pop-in / re-stream bursts
+        // under gc.PendingKillEnabled=1) while draining calmly before the soft GC pass.
+        if (!soft && !timer && num >= 8 && need > 0 && num + prepared >= count / 2 &&
+            nowUs - g_stamps[0].firstUs >= 1000000ull) {
+            const uint64_t spanUs = nowUs - g_stamps[static_cast<size_t>(num - 8)].firstUs;
+            const uint64_t effSpanUs = spanUs < 100000ull ? 100000ull : spanUs;
+            if (spanUs <= 2000000ull && static_cast<uint64_t>(need) * effSpanUs <= 750000ull * 8) {
+                soft = true;
+                softRamp = true;
+            }
+        }
     }
-    if (!timer && !soft) { g_windowOpen = false; return; }
+    if (!timer && !soft && !delayedHold) { g_windowOpen = false; return; }
     if (!g_windowOpen) {
         g_windowOpen = true;
         s.windows.fetch_add(1, std::memory_order_relaxed);
-        if (!timer) s.softWindows.fetch_add(1, std::memory_order_relaxed);
+        if (!timer && !delayedHold) s.softWindows.fetch_add(1, std::memory_order_relaxed);
     }
-    // The gates (the first that fails is counted)
+    // The gates (the first that fails is counted).
+    // While GcPassAfterBusy is actively putting off a due GC pass (deferredDrain), the held frames are by
+    // definition busy (e.g. cell added/removed, character steps, frame >= 13 ms). Previously refusing on elapsed/busy
+    // left 17-33 levels unprepared to all dump inside the bound-forced pass (+3-5 ms). During deferredDrain, bypass the
+    // calm-frame gates (async loading, frame elapsed/busy) while strictly keeping every safety gate (due, purge,
+    // menu/loading, lowMemory, AnyWorldInTick, non-blocking TryGCLock) and strictly enforcing configured budgetUs
+    // (capped at <= 1000 us ceiling, NEVER a 1 ms floor). Because the imminent GC pass within <= 500 ms is literally
+    // about to prepare every pending level at age 0, draining at age 0 during deferredDrain has zero reuse-window loss.
+    const bool passDeferredDrain = passDeferred && overdue;
+    const bool activeDrain = delayedHold || softRamp;
+    const uint64_t frameLimitUs = passDeferredDrain ? 15000ull
+                                                    : ((delayedHold || softRamp) ? 10000ull : kFrameLimitUs);
+    const uint64_t effectiveMinAgeUs = passDeferredDrain
+                                           ? 0ull
+                                           : (delayedHold ? std::min<uint64_t>(minAgeUs, 250000ull)
+                                                          : (softRamp ? std::min<uint64_t>(minAgeUs, 1000000ull) : minAgeUs));
+    const int effectiveMax = delayedHold ? std::max(p.maxPerFrame, 8)
+                                         : (softRamp ? std::max(p.maxPerFrame, 4) : p.maxPerFrame);
+    // Strict ceiling <= 1000 us respecting user-configured p.budgetUs (never a 1 ms floor).
+    const uint64_t baseBudgetUs = p.budgetUs > 0 ? static_cast<uint64_t>(p.budgetUs) : 0ull;
+    const uint64_t effectiveBudgetUs = delayedHold ? std::min<uint64_t>(baseBudgetUs, 1000ull) : baseBudgetUs;
+    const int busyMask = (delayedHold || softRamp) ? 4 : 7;  // delayedHold/softRamp: refuse on >= 1 ms character setup units (bit 2)
+    const uint64_t entryWallUs = QpcTicksToUs(QpcTicksNow() - qpcEntry);
     Why why = kWhyN;
     int32_t named = 0, mode = 0;
-    uint64_t elapsed = 0, unitUs = 0;
     if (due) why = kDue;
     else if (f.purgePending) why = kPurge;
     else if (!g_env.menu || !g_env.menu(&named, &mode) || named != 0 || mode != 0) why = kMenu;
     else if (*g_env.lowMemory) why = kLowMem;
-    else if (GcTimerAsyncLoading()) why = kAsync;
+    else if (!activeDrain && GcTimerAsyncLoading()) why = kAsync;
     else if (AnyWorldInTick()) why = kInTickW;
-    else if (!g_env.frame || !g_env.frame(&elapsed, &unitUs)) why = kFrameUnknown;
-    else if (elapsed >= kFrameLimitUs) why = kLong;
-    else if (GcTimerBusy() & 7) why = kBusy;  // cell added / removed this or the last frame, >= 1 ms of character steps
-    else if (nowUs - g_stamps[0].firstUs < minAgeUs) why = kYoung;
+    // Fail closed on unknown frame clock (!g_env.frame or frame() == false) for BOTH ordinary prep and deferred drain.
+    else if (!frameOk) why = kFrameUnknown;
+    else if (elapsed + entryWallUs >= frameLimitUs) why = kLong;
+    else if (!passDeferredDrain && ((GcTimerStreamBusy() | (unitUs >= 1000ull ? 4 : 0)) & busyMask)) why = kBusy;  // cell added / removed this or the last frame, >= 1 ms of character steps
+    else if (nowUs - g_stamps[0].firstUs < effectiveMinAgeUs) why = kYoung;
     if (why != kWhyN) {
         s.why[why].fetch_add(1, std::memory_order_relaxed);
         return;
     }
-    // Prepare the oldest entries, in list order, within the frame's budget
-    uint64_t spent = 0;
+    // Prepare the oldest entries, in list order, within the frame's single wall-clock deadline.
+    // UE's FLevelStreamingGCHelper::PrepareStreamedOutLevelForGC (exe+0x3326890) is a single non-preemptible
+    // engine call, so this pre-admission gate enforces the strict admission wall-clock contract
+    // min(frameLimitUs [15,000 us deferredDrain / 10,000 us delayedHold|softRamp / 12,000 us ordinary],
+    //     effectiveBudgetUs [configured budgetUs capped at <= 1,000 us during delayedHold])
+    // measured from qpcEntry including all list maintenance (Sync), weak-pointer lookup (Get), and GC lock (TryGCLock) overhead.
+    const auto budgetExhausted = [&]() -> bool {
+        const uint64_t wallUs = QpcTicksToUs(QpcTicksNow() - qpcEntry);
+        return wallUs >= effectiveBudgetUs || elapsed + wallUs >= frameLimitUs;
+    };
     int done = 0;
     size_t i = 0;
-    while (i < g_stamps.size() && done < p.maxPerFrame) {
+    while (i < g_stamps.size() && done < effectiveMax) {
         Stamp& st = g_stamps[i];
-        if (nowUs - st.firstUs < minAgeUs) break;  // the rest are younger
+        if (nowUs - st.firstUs < effectiveMinAgeUs) break;  // the rest are younger
+        if (budgetExhausted()) {
+            s.budget.fetch_add(1, std::memory_order_relaxed);
+            break;
+        }
         const uint64_t key = st.key;
         void* const level = g_env.get(&key);
         if (!level) {  // stale or already garbage: the pass's own loop gets it (and skips it)
@@ -450,13 +551,16 @@ void GcPrepAheadFrame(const GcTimerFrame& f)
             else s.lockStops.fetch_add(1, std::memory_order_relaxed);
             break;
         }
-        LARGE_INTEGER t0, t1;
-        QueryPerformanceCounter(&t0);
+        if (budgetExhausted()) {
+            g_env.unlock();
+            s.budget.fetch_add(1, std::memory_order_relaxed);
+            break;
+        }
+        const int64_t t0 = QpcTicksNow();
         g_env.prep(level);
-        QueryPerformanceCounter(&t1);
+        const int64_t t1 = QpcTicksNow();
         g_env.unlock();
-        static const double perUs = [] { LARGE_INTEGER q; QueryPerformanceFrequency(&q); return static_cast<double>(q.QuadPart) / 1e6; }();
-        const uint64_t us = static_cast<uint64_t>(static_cast<double>(t1.QuadPart - t0.QuadPart) / perUs);
+        const uint64_t us = QpcTicksToUs(t1 - t0);
         // the call may have changed the list (the unloaded event's listeners): re-read it, remove by value
         if (!RemoveByValue(key)) s.gone.fetch_add(1, std::memory_order_relaxed);
         g_stamps.erase(g_stamps.begin() + static_cast<ptrdiff_t>(i));
@@ -466,20 +570,16 @@ void GcPrepAheadFrame(const GcTimerFrame& f)
             g_ring[g_ringNext] = PrepRec{name, g_gen};
             g_ringNext = (g_ringNext + 1) % kRing;
         }
-        spent += us;
         ++done;
         if (!g_cycLevels) g_cycFirstUs = nowUs;
         ++g_cycLevels;
-        if (!timer) g_cycSoft = true;
+        if (!timer && !delayedHold) g_cycSoft = true;
         g_cycUs += us;
         g_cycMaxUs = std::max(g_cycMaxUs, us);
         s.levels.fetch_add(1, std::memory_order_relaxed);
+        if (passDeferredDrain) s.deferredDrainLevels.fetch_add(1, std::memory_order_relaxed);
         s.us.fetch_add(us, std::memory_order_relaxed);
         AtomicMax(s.maxUs, us);
-        if (spent >= static_cast<uint64_t>(p.budgetUs) || elapsed + spent >= kFrameLimitUs) {
-            if (i < g_stamps.size() && done < p.maxPerFrame) s.budget.fetch_add(1, std::memory_order_relaxed);
-            break;
-        }
     }
     if (done) {
         ++g_cycFrames;
@@ -707,21 +807,22 @@ void LogGcPrepAheadStats()
                    left = s.left.exchange(0), late = s.late.exchange(0), budget = s.budget.exchange(0), nulls = s.nulls.exchange(0),
                    gone = s.gone.exchange(0), cOld = s.cancelOld.exchange(0), cYoung = s.cancelYoung.exchange(0),
                    wanted = s.wanted.exchange(0), wantedAfter = s.wantedAfter.exchange(0), softW = s.softWindows.exchange(0),
-                   lateSoft = s.lateSoft.exchange(0), paused = s.softPaused.exchange(0), lockStops = s.lockStops.exchange(0);
+                   lateSoft = s.lateSoft.exchange(0), paused = s.softPaused.exchange(0), lockStops = s.lockStops.exchange(0),
+                   defDrain = s.deferredDrainLevels.exchange(0);
     if (!windows && !passes && !levels && !cOld && !cYoung && !wanted && !wantedAfter) return;
     auto u = [](uint64_t v) { return static_cast<unsigned long long>(v); };
-    Log("[gcprepahead] since last report: %llu levels prepared early in %llu frames (%.2f ms, longest %.2f ms, %.3f ms a level), "
-        "%llu windows (%llu by the soft trigger); %llu GC passes, %llu with early preparation (%llu levels left for them); "
-        "late passes (prepared levels waited > 2 s): %llu timer + %llu soft-trigger (soft windows paused after it %llu); "
-        "prepared early and wanted again: before the pass %llu, within 2 s after it %llu; "
+    Log("[gcprepahead] since last report: %llu levels prepared early in %llu frames (%.2f ms, longest %.2f ms, %.3f ms a level, "
+        "deferredDrainLevels=%llu), %llu windows (%llu by the soft trigger); %llu GC passes, %llu with early preparation (%llu "
+        "levels left for them); late passes (prepared levels waited > 2 s): %llu timer + %llu soft-trigger (soft windows paused "
+        "after it %llu); prepared early and wanted again: before the pass %llu, within 2 s after it %llu; "
         "frames refused in a window: pass due %llu, purge %llu, menu/loading %llu, low memory %llu, async loading %llu, "
         "world in tick %llu, frame unknown %llu, frame >= 12 ms %llu, busy %llu, none old enough %llu, GC lock held %llu "
         "(+ %llu frames stopped by it after a level); budget stops %llu; stale entries left for the pass %llu; gone from the "
         "list during the call %llu; taken back by the game (reuse) %llu (pending >= min age) + %llu (younger)",
-        u(levels), u(frames), us / 1000.0, mu / 1000.0, levels ? us / 1000.0 / static_cast<double>(levels) : 0.0, u(windows),
-        u(softW), u(passes), u(pp), u(left), u(late), u(lateSoft), u(paused), u(wanted), u(wantedAfter), u(w[kDue]), u(w[kPurge]),
-        u(w[kMenu]), u(w[kLowMem]), u(w[kAsync]), u(w[kInTickW]), u(w[kFrameUnknown]), u(w[kLong]), u(w[kBusy]), u(w[kYoung]),
-        u(w[kGcLockHeld]), u(lockStops), u(budget), u(nulls), u(gone), u(cOld), u(cYoung));
+        u(levels), u(frames), us / 1000.0, mu / 1000.0, levels ? us / 1000.0 / static_cast<double>(levels) : 0.0, u(defDrain),
+        u(windows), u(softW), u(passes), u(pp), u(left), u(late), u(lateSoft), u(paused), u(wanted), u(wantedAfter), u(w[kDue]),
+        u(w[kPurge]), u(w[kMenu]), u(w[kLowMem]), u(w[kAsync]), u(w[kInTickW]), u(w[kFrameUnknown]), u(w[kLong]), u(w[kBusy]),
+        u(w[kYoung]), u(w[kGcLockHeld]), u(lockStops), u(budget), u(nulls), u(gone), u(cOld), u(cYoung));
 }
 
 // ---- self-test ----
@@ -793,7 +894,8 @@ void GcPrepAheadTestSetup(const GcPrepAheadFakes& k)
     g_lastAdded = nullptr;
     g_passLogs = 0;
     s.levels = s.frames = s.us = s.maxUs = s.windows = s.passes = s.passesPrepped = s.left = s.late = s.budget = s.nulls = s.gone =
-        s.cancelOld = s.cancelYoung = s.wanted = s.wantedAfter = s.softWindows = s.lateSoft = s.softPaused = s.lockStops = 0;
+        s.cancelOld = s.cancelYoung = s.wanted = s.wantedAfter = s.softWindows = s.lateSoft = s.softPaused = s.lockStops =
+            s.deferredDrainLevels = 0;
     for (auto& w : s.why) w = 0;
     g_installed = true;
 }
@@ -819,7 +921,10 @@ void GcPrepAheadTestCounts(uint64_t out[32])
     out[12] = s.wanted; out[13] = s.wantedAfter;
     for (int i = 0; i < kWhyN; ++i) out[14 + i] = s.why[i];
     out[25] = s.softWindows; out[26] = s.lateSoft; out[27] = s.softPaused; out[28] = s.lockStops;
+    out[29] = s.deferredDrainLevels;
 }
+
+uint64_t GcPrepAheadTestDeferredDrainLevels() { return s.deferredDrainLevels.load(std::memory_order_relaxed); }
 
 bool GcPrepAheadTestRemove(uint64_t key) { return RemoveByValue(key); }
 

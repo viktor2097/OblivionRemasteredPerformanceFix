@@ -47,6 +47,7 @@
 // UE 5.3's layout (+0x80 / +0x88); either way checked on the live variable before the first use. Start-up only (the
 // thunk's rel32 is rewritten before the game's code runs; the vtable slots are single 8-byte writes), then switched live.
 #include "common.h"
+#include "rollback_safe.h"
 
 #include <atomic>
 #include <cstdio>
@@ -353,10 +354,17 @@ bool InstallMenuOpenFlashFix(bool beforeGameCode)
         Log("[menuflash] no free memory near the game's code: fix not installed");
         return false;
     }
+    const int64_t rel = region - (jmp + 5);
+    if (rel != static_cast<int32_t>(rel)) {
+        FreeOwnCode(region);
+        Log("[menuflash] RequestCapture's jmp stub out of reach: fix not installed");
+        return false;
+    }
     WriteStub(region, reinterpret_cast<const void*>(&RequestCaptureHook));
-    DWORD old;
-    VirtualProtect(region, 0x20, PAGE_EXECUTE_READ, &old);
-    FlushInstructionCache(GetCurrentProcess(), region, 0x20);
+    if (!rollback::SealExecMemoryOrFree(region, 0x20, "menuflash")) {
+        Log("[menuflash] could not make call stub executable: fix not installed");
+        return false;
+    }
     LARGE_INTEGER f;
     QueryPerformanceFrequency(&f);
     g_qpcPerSecond = f.QuadPart;
@@ -366,18 +374,21 @@ bool InstallMenuOpenFlashFix(bool beforeGameCode)
     g_cvarRef = ref;
     g_numShotSlots = nslots;
     // the restore point first (harmless on its own), then the request
-    bool ok = true;
-    for (int i = 0; i < nslots; ++i) ok &= WritePointer(g_shotSlots[i], reinterpret_cast<void*>(&ProcessShotsHook));
-    const int64_t rel = region - (jmp + 5);
-    if (ok && rel == static_cast<int32_t>(rel)) {
-        const int32_t rel32 = static_cast<int32_t>(rel);
-        uint8_t bytes[4];
-        memcpy(bytes, &rel32, sizeof bytes);
-        ok = WriteCode(jmp + 1, bytes);
-    } else ok = false;
-    if (!ok) {
-        for (int i = 0; i < nslots; ++i) WritePointer(g_shotSlots[i], shots);  // the hook only passes through meanwhile
-        FreeOwnCode(region);
+    std::vector<rollback::PatchSite> sites;
+    sites.reserve(static_cast<size_t>(nslots) + 1);
+    for (int i = 0; i < nslots; ++i) {
+        sites.push_back(rollback::PatchSite::MakePointer(g_shotSlots[i], reinterpret_cast<void*>(&ProcessShotsHook)));
+    }
+    const int32_t rel32 = static_cast<int32_t>(rel);
+    sites.push_back(rollback::PatchSite::MakeCode(jmp + 1, &rel32, sizeof rel32));
+    const rollback::RollbackOutcome outcome = rollback::ApplyPatchTransaction(
+        sites, region, {}, /*liveExposed=*/!beforeGameCode, "menuflash");
+    if (!outcome.applied) {
+        if (outcome.canClearOriginals) {
+            g_requestOrig = nullptr;
+            g_shotsOrig = nullptr;
+            g_numShotSlots = 0;
+        }
         Log("[menuflash] could not redirect RequestCapture's jmp or ProcessScreenShots' slots: fix not installed");
         return false;
     }

@@ -42,6 +42,7 @@
 // vtable is shared by its device objects; a hook already there stays in the chain); acts only on the thread the probe armed, for
 // a 4 MiB UPLOAD buffer, once per armed call. Live on/off.
 #include "common.h"
+#include "../core/rollback_safe.h"
 
 #include <d3d12.h>
 #include <dxgi1_4.h>
@@ -123,9 +124,19 @@ bool Install()
         g_gaveUp = true;
         return true;
     }
-    void** vt = *reinterpret_cast<void***>(device);
-    g_orig = reinterpret_cast<CommittedFn>(vt[kSlotCommitted]);
-    if (!g_orig || !WritePointer(&vt[kSlotCommitted], reinterpret_cast<void*>(&CommittedHook))) {
+    void** const vt = *reinterpret_cast<void***>(device);
+    const rollback::PatchSite site = rollback::PatchSite::MakePointer(
+        &vt[kSlotCommitted], reinterpret_cast<void*>(&CommittedHook));
+    if (!site.snapshotOk || !site.origPtr) {
+        Log("[loadstaging] LoadStagingRam: could not hook the device's CreateCommittedResource: off");
+        g_gaveUp = true;
+        return true;
+    }
+    g_orig = reinterpret_cast<CommittedFn>(site.origPtr);
+    const rollback::RollbackOutcome ro = rollback::ApplyPatchTransaction(
+        std::span<const rollback::PatchSite>(&site, 1), nullptr, {}, /*liveExposed=*/true, "loadstaging");
+    if (!ro.applied) {
+        if (ro.canClearOriginals) g_orig = nullptr;
         Log("[loadstaging] LoadStagingRam: could not hook the device's CreateCommittedResource: off");
         g_gaveUp = true;
         return true;

@@ -48,6 +48,7 @@
 //
 // [Fixes] GpuPoolKeepMB = 0: not installed (start-up); > 0: installed, the budget in MB, live (0 later = give back).
 #include "common.h"
+#include "rollback_safe.h"
 
 #include <windows.h>
 
@@ -385,29 +386,29 @@ bool InstallGpuPoolKeep(bool beforeGameCode)
     if (!Discover(game, &f, &why)) { Log("[poolkeep] GpuPoolKeepMB: %s: not installed", why); return false; }
     uint8_t* const mem = AllocNearGame(16);
     if (!mem) { Log("[poolkeep] GpuPoolKeepMB: no memory near the game's code: not installed"); return false; }
+    rollback::PatchSite patchSites[kMaxSites]{};
+    for (int i = 0; i < f.n; ++i) {  // all in reach before sealing or writing
+        const int64_t d = mem - (f.calls[i] + 5);
+        if (d != static_cast<int32_t>(d)) { FreeOwnCode(mem); Log("[poolkeep] GpuPoolKeepMB: the stub is out of reach: not installed"); return false; }
+        const int32_t rel = static_cast<int32_t>(d);
+        patchSites[i] = rollback::PatchSite::MakeCode(f.calls[i] + 1, &rel, 4);
+    }
     const uint8_t jmpAbs[6] = {0xFF, 0x25, 0, 0, 0, 0};
     const void* hook = reinterpret_cast<const void*>(&Hook);
     memcpy(mem, jmpAbs, 6);
     memcpy(mem + 6, &hook, 8);
-    DWORD old;
-    if (!VirtualProtect(mem, 16, PAGE_EXECUTE_READ, &old)) { Log("[poolkeep] GpuPoolKeepMB: stub not executable: not installed"); return false; }
-    FlushInstructionCache(GetCurrentProcess(), mem, 16);
-    g_orig = reinterpret_cast<CleanFn>(f.fn);
-    int32_t rel[kMaxSites] = {};
-    for (int i = 0; i < f.n; ++i) {  // all in reach before anything is written
-        const int64_t d = mem - (f.calls[i] + 5);
-        if (d != static_cast<int32_t>(d)) { Log("[poolkeep] GpuPoolKeepMB: the stub is out of reach: not installed"); return false; }
-        rel[i] = static_cast<int32_t>(d);
+    if (!rollback::SealExecMemoryOrFree(mem, 16, "poolkeep")) {
+        Log("[poolkeep] GpuPoolKeepMB: stub not executable: not installed");
+        return false;
     }
-    for (int i = 0; i < f.n; ++i) {
-        if (!WriteCode(f.calls[i] + 1, std::span<const uint8_t>(reinterpret_cast<const uint8_t*>(&rel[i]), 4))) {
-            for (int j = 0; j < i; ++j) {  // put the ones written back
-                const int32_t back = static_cast<int32_t>(f.fn - (f.calls[j] + 5));
-                WriteCode(f.calls[j] + 1, std::span<const uint8_t>(reinterpret_cast<const uint8_t*>(&back), 4));
-            }
-            Log("[poolkeep] GpuPoolKeepMB: could not patch a call site: not installed");
-            return false;
-        }
+    g_orig = reinterpret_cast<CleanFn>(f.fn);
+    const rollback::RollbackOutcome outcome = rollback::ApplyPatchTransaction(
+        std::span<const rollback::PatchSite>(patchSites, static_cast<size_t>(f.n)), mem, {},
+        /*liveExposed=*/!beforeGameCode, "poolkeep");
+    if (!outcome.applied) {
+        if (outcome.canClearOriginals) g_orig = nullptr;
+        Log("[poolkeep] GpuPoolKeepMB: could not patch a call site: not installed");
+        return false;
     }
     g_found = f;
     g_installed = true;

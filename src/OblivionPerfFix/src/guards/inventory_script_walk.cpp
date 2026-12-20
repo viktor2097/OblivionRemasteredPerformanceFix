@@ -30,6 +30,7 @@
 // No cap on restarts: one is forced only when a script run freed a pointer the walk keeps; a fallback after a cap could
 // only be the stock read of freed memory, and the stock count-change restart has no cap either.
 #include "common.h"
+#include "rollback_safe.h"
 
 #include <windows.h>
 
@@ -221,6 +222,11 @@ bool InstallInventoryScriptWalkFix()
         return Fail("the walk's call does not reach the item-script run");
     uint8_t* const stub = AllocNearGame(kStubSize);
     if (!stub) return Fail("no memory near the game's code");
+    const int64_t rel = stub - (site + 5);
+    if (rel != static_cast<int32_t>(rel)) {
+        FreeOwnCode(stub);
+        return Fail("stub out of reach");
+    }
     memcpy(stub, kStub, sizeof kStub);
     void* const hook = reinterpret_cast<void*>(&ScriptRunHook);
     memcpy(stub + kStubHook, &hook, sizeof hook);
@@ -229,27 +235,22 @@ bool InstallInventoryScriptWalkFix()
     table->BeginAddress = 0;
     table->EndAddress = sizeof kStub;
     table->UnwindData = static_cast<DWORD>(kStubUnwind);
-    DWORD old;
-    if (!VirtualProtect(stub, kStubSize, PAGE_EXECUTE_READ, &old)) {
-        FreeOwnCode(stub);
+    if (!rollback::SealExecMemoryOrFree(stub, kStubSize, "invwalk")) {
         return Fail("stub protection");
     }
-    FlushInstructionCache(GetCurrentProcess(), stub, kStubSize);
-    // Stacks through the stub walk (crash dumps of a crash inside an item script).
-    if (!RtlAddFunctionTable(table, 1, reinterpret_cast<DWORD64>(stub))) Log("[invwalk] RtlAddFunctionTable failed (stacks through the stub will not walk)");
-    const int64_t rel = stub - (site + 5);
-    if (rel != static_cast<int32_t>(rel)) {
-        RtlDeleteFunctionTable(table);
-        FreeOwnCode(stub);
-        return Fail("stub out of reach");
+    // Stacks through the stub walk (crash dumps of a crash inside an item script): register before writing EXE code.
+    if (!rollback::RegisterUnwindOrFree(stub, table, 1, "invwalk")) {
+        return Fail("the stub's unwind info could not be registered");
     }
     g_scriptRun = reinterpret_cast<ScriptRunFn>(run);
     uint8_t patch[5]{0xE8};
     const int32_t rel32 = static_cast<int32_t>(rel);
     memcpy(patch + 1, &rel32, 4);
-    if (!WriteCode(site, patch)) {
-        RtlDeleteFunctionTable(table);
-        FreeOwnCode(stub);
+    const rollback::PatchSite patchSite = rollback::PatchSite::MakeCode(site, patch, 5);
+    const rollback::RollbackOutcome outcome = rollback::ApplyPatchTransaction(
+        std::span<const rollback::PatchSite>(&patchSite, 1), stub, {table, true}, CurrentLoadStage() == LoadStage::Late, "invwalk");
+    if (!outcome.applied) {
+        if (outcome.canClearOriginals) g_scriptRun = nullptr;
         return Fail("could not write the walk's script call");
     }
     g_site = site;

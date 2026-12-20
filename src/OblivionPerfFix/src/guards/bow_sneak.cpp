@@ -24,6 +24,7 @@
 // The multiplier only matters on the hit function's sneak-attack branch; other hits are the same as before. Calls
 // whose attacker is not the player go to the game's function unchanged.
 #include "common.h"
+#include "rollback_safe.h"
 
 #include <atomic>
 #include <bit>
@@ -207,22 +208,19 @@ bool ApplyBowSneakAttackFix()
     // Each stub: jmp [rip+0]; dq hook
     uint8_t* stub = AllocNearGame(32);
     if (!stub) return Fail("no memory near the game's code");
+    const int64_t relQueue = stub - (queueCall + 5), relImpact = stub + 16 - (impactCall + 5);
+    if (relQueue != static_cast<int32_t>(relQueue) || relImpact != static_cast<int32_t>(relImpact)) {
+        FreeOwnCode(stub);
+        return Fail("stub out of reach");
+    }
     const uint8_t jmp[] = {0xFF, 0x25, 0, 0, 0, 0};
     void* hooks[2] = {reinterpret_cast<void*>(&QueueHook), reinterpret_cast<void*>(&ImpactHook)};
     for (int i = 0; i < 2; ++i) {
         memcpy(stub + 16 * i, jmp, sizeof jmp);
         memcpy(stub + 16 * i + sizeof jmp, &hooks[i], sizeof(void*));
     }
-    DWORD old;
-    if (!VirtualProtect(stub, 32, PAGE_EXECUTE_READ, &old)) {
-        FreeOwnCode(stub);
+    if (!rollback::SealExecMemoryOrFree(stub, 32, "bowsneak")) {
         return Fail("stub protection");
-    }
-    FlushInstructionCache(GetCurrentProcess(), stub, 32);
-    const int64_t relQueue = stub - (queueCall + 5), relImpact = stub + 16 - (impactCall + 5);
-    if (relQueue != static_cast<int32_t>(relQueue) || relImpact != static_cast<int32_t>(relImpact)) {
-        FreeOwnCode(stub);
-        return Fail("stub out of reach");
     }
     g_thunk = reinterpret_cast<HitFn>(thunk);
     g_player = reinterpret_cast<void* const*>(player);
@@ -233,11 +231,18 @@ bool ApplyBowSneakAttackFix()
     const int32_t i32 = static_cast<int32_t>(relImpact);
     memcpy(impactPatch + 1, &i32, 4);
     // The impact's call first: until the handler's call is redirected too, the old engine's hits are only remembered.
-    if (!WriteCode(impactCall, impactPatch)) return Fail("could not write the impact's call");
-    if (!WriteCode(queueCall, queuePatch)) {
-        const uint8_t back[7] = {0x41, 0xFF, 0x92, 0x68, 0x08, 0x00, 0x00};
-        WriteCode(impactCall, back);
-        return Fail("could not write the handler's call");
+    const rollback::PatchSite sites[2] = {
+        rollback::PatchSite::MakeCode(impactCall, impactPatch, sizeof impactPatch),
+        rollback::PatchSite::MakeCode(queueCall, queuePatch, sizeof queuePatch),
+    };
+    const rollback::RollbackOutcome outcome = rollback::ApplyPatchTransaction(
+        sites, stub, {}, CurrentLoadStage() == LoadStage::Late, "bowsneak");
+    if (!outcome.applied) {
+        if (outcome.canClearOriginals) {
+            g_thunk = nullptr;
+            g_player = nullptr;
+        }
+        return Fail(outcome.failedSite == 0 ? "could not write the impact's call" : "could not write the handler's call");
     }
     g_queueCall = queueCall;
     g_impactCall = impactCall;

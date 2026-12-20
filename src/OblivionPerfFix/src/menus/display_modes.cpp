@@ -23,6 +23,7 @@
 // EnumDisplaySettingsW (one pointer write, safe at any time); GetMonitorsInfo is found by its reference to the string
 // "EDID" and its calls through that slot.
 #include "common.h"
+#include "../core/rollback_safe.h"
 
 #include <intrin.h>
 
@@ -339,8 +340,13 @@ int ApplyDisplayModeCache(bool requireBound)
         g_slot = slot;
         return 1;
     }
+    const rollback::PatchSite site = rollback::PatchSite::MakePointerWithOrig(
+        slot, current, reinterpret_cast<void*>(&EnumDisplaySettingsHook));
     g_real = reinterpret_cast<EnumFn>(current);
-    if (!WritePointer(slot, reinterpret_cast<void*>(&EnumDisplaySettingsHook))) {
+    const rollback::RollbackOutcome ro = rollback::ApplyPatchTransaction(
+        std::span<const rollback::PatchSite>(&site, 1), nullptr, {}, /*liveExposed=*/true, "display");
+    if (!ro.applied) {
+        if (ro.canClearOriginals) g_real = nullptr;
         Log("[display] could not write the import slot: fix not installed");
         return 0;
     }

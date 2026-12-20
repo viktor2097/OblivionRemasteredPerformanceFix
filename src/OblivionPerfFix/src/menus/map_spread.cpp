@@ -41,6 +41,7 @@
 // functions) instead of their native tables, so those natives never flushed, and missed the map table's 65th entry; and the
 // ProcessEvent slot is now checked to hold ProcessEvent before it is written (M-S2).
 #include "common.h"
+#include "rollback_safe.h"
 
 #include <atomic>
 #include <cstdarg>
@@ -1107,7 +1108,11 @@ void PatchPe(uint8_t* self)
         return;
     }
     g_origPe = reinterpret_cast<PeFn>(*slot);
-    if (!WritePointer(slot, reinterpret_cast<void*>(&PeHook))) {
+    const rollback::PatchSite peSite = rollback::PatchSite::MakePointer(
+        slot, reinterpret_cast<void*>(&PeHook));
+    const rollback::RollbackOutcome peRo = rollback::ApplyPatchTransaction(
+        std::span<const rollback::PatchSite>(&peSite, 1), nullptr, {}, /*liveExposed=*/true, "mapspread-pe");
+    if (!peRo.applied) {
         g_peFailed = true;
         g_mode = 0;
         g_runMode = 0;
@@ -3525,23 +3530,25 @@ size_t BuildTrampoline(uint8_t* p, uint8_t* fn, size_t len)
     memcpy(p, fn, len);
     return len + BuildAbsJmp(p + len, fn + len);
 }
-bool PatchJmp(uint8_t* at, size_t len, const uint8_t* to)
+rollback::PatchSite MakeJmpSite(uint8_t* at, size_t len, const uint8_t* to)
 {
+    if (!at || len < 5 || len > 16) return rollback::PatchSite{};
     const int64_t rel = to - (at + 5);
-    if (rel != static_cast<int32_t>(rel) || len < 5 || len > 16) return false;
+    if (rel != static_cast<int32_t>(rel)) return rollback::PatchSite{};
     uint8_t code[16];
     memset(code, 0x90, sizeof code);
     code[0] = 0xE9;
     const int32_t r = static_cast<int32_t>(rel);
     memcpy(code + 1, &r, 4);
-    return WriteCode(at, std::span<const uint8_t>(code, len));
+    return rollback::PatchSite::MakeCode(at, code, len);
 }
-bool PatchCall(uint8_t* call, const uint8_t* to)
+rollback::PatchSite MakeCallSite(uint8_t* call, const uint8_t* to)
 {
+    if (!call || call[0] != 0xE8) return rollback::PatchSite{};
     const int64_t nrel = to - (call + 5);
-    if (nrel != static_cast<int32_t>(nrel)) return false;
+    if (nrel != static_cast<int32_t>(nrel)) return rollback::PatchSite{};
     const int32_t r = static_cast<int32_t>(nrel);
-    return WriteCode(call + 1, std::span<const uint8_t>(reinterpret_cast<const uint8_t*>(&r), 4));
+    return rollback::PatchSite::MakeCode(call + 1, &r, 4);
 }
 
 // ---- discovery (patterns; rev130f's table) ----
@@ -3844,14 +3851,22 @@ int PatchTables(const Sites& s)
             }
             BuildNotifyStub(stubs + i * 128, id, pair[1]);
         }
-        DWORD old;
-        VirtualProtect(stubs, static_cast<size_t>(t.count) * 128, PAGE_EXECUTE_READ, &old);
-        FlushInstructionCache(GetCurrentProcess(), stubs, static_cast<size_t>(t.count) * 128);
+        if (!rollback::SealExecMemoryOrFree(stubs, static_cast<size_t>(t.count) * 128, "mapspread")) return n;
+        std::vector<rollback::PatchSite> tableSites;
+        tableSites.reserve(static_cast<size_t>(t.count));
         for (int i = 0; i < t.count; ++i) {
             if (!WrapEntry(ti, i, s.mapAudited)) continue;
             void** const pair = reinterpret_cast<void**>(t.at + i * 16);
-            if (WritePointer(pair + 1, stubs + i * 128)) ++n;
+            tableSites.push_back(rollback::PatchSite::MakePointer(pair + 1, stubs + i * 128));
         }
+        if (tableSites.empty()) {
+            FreeOwnCode(stubs);
+            continue;
+        }
+        const rollback::RollbackOutcome ro = rollback::ApplyPatchTransaction(
+            tableSites, stubs, {}, /*liveExposed=*/false, "mapspread-table");
+        if (!ro.applied) return n;
+        n += static_cast<int>(tableSites.size());
     }
     return n;
 }
@@ -3994,16 +4009,25 @@ void InstallKeep(const GameModule& game, const Sites& s)
         return;
     }
     BuildAbsJmp(stub, reinterpret_cast<const void*>(&CreateIconHook));
-    DWORD old;
-    VirtualProtect(stub, 64, PAGE_EXECUTE_READ, &old);
-    FlushInstructionCache(GetCurrentProcess(), stub, 64);
+    const rollback::PatchSite createSite = MakeCallSite(site, stub);
+    if (!createSite.snapshotOk) {
+        FreeOwnCode(stub);
+        Log("[mapkeep] MapIconKeep: the CreateWidget call is out of reach: not installed");
+        return;
+    }
+    if (!rollback::SealExecMemoryOrFree(stub, 64, "mapkeep")) {
+        Log("[mapkeep] MapIconKeep: could not make stub executable: not installed");
+        return;
+    }
     g_rename = reinterpret_cast<RenameFn>(rename);
     g_origCreate = reinterpret_cast<CreateFn>(RipTarget(site, 1, 5));
     g_destructRet = ret;
     g_realLoop = g_origLoop;
     g_origLoop = &KeepLoop;
-    if (!PatchCall(site, stub)) {
-        g_origLoop = g_realLoop;
+    const rollback::RollbackOutcome createRo = rollback::ApplyPatchTransaction(
+        std::span<const rollback::PatchSite>(&createSite, 1), stub, {}, /*liveExposed=*/false, "mapkeep");
+    if (!createRo.applied) {
+        if (createRo.canClearOriginals) g_origLoop = g_realLoop;
         Log("[mapkeep] MapIconKeep: the CreateWidget call could not be written: not installed");
         return;
     }
@@ -4024,12 +4048,17 @@ void InstallKeep(const GameModule& game, const Sites& s)
         uint8_t* const stub2 = add ? AllocNearGame(64) : nullptr;
         if (add && stub2 && add[0] == 0xE8) {
             BuildAbsJmp(stub2, reinterpret_cast<const void*>(&AddIconHook));
-            DWORD o2;
-            VirtualProtect(stub2, 64, PAGE_EXECUTE_READ, &o2);
-            FlushInstructionCache(GetCurrentProcess(), stub2, 64);
-            g_origAdd = reinterpret_cast<AddFn>(RipTarget(add, 1, 5));
-            g_canvasOff = co;
-            g_addReady = PatchCall(add, stub2);
+            const rollback::PatchSite addSite = MakeCallSite(add, stub2);
+            if (!addSite.snapshotOk) {
+                FreeOwnCode(stub2);
+            } else if (rollback::SealExecMemoryOrFree(stub2, 64, "mapkeep-add")) {
+                g_origAdd = reinterpret_cast<AddFn>(RipTarget(add, 1, 5));
+                g_canvasOff = co;
+                g_addReady = rollback::ApplyPatchTransaction(
+                    std::span<const rollback::PatchSite>(&addSite, 1), stub2, {}, /*liveExposed=*/false, "mapkeep-add").applied;
+            }
+        } else if (stub2) {
+            FreeOwnCode(stub2);
         }
         if (!g_addReady)
             Log("[mapkeep] MapIconKeep: the map's AddChildToCanvas call not found: kept icons keep no Slate tree (each gets a new one, as stock)");
@@ -4114,23 +4143,50 @@ bool InstallOn(const GameModule& game, const Sites& s)
     }
     const int callIds[2] = {9, 8};
     for (int c = 0; c < 2; ++c) BuildNotifyStub(region + (3 + kNumEntries + c) * kSlot, callIds[c], RipTarget(s.calls[c], 1, 5));
-    DWORD old;
-    VirtualProtect(region, kN * kSlot, PAGE_EXECUTE_READ, &old);
-    FlushInstructionCache(GetCurrentProcess(), region, kN * kSlot);
+    rollback::PatchSite codeSites[kN]{};
+    size_t si = 0;
+    codeSites[si++] = MakeJmpSite(s.loop, kLoopCopy, loopS + 64);
+    codeSites[si++] = MakeJmpSite(s.size, kSizeCopy, sizeS + 64);
+    codeSites[si++] = MakeJmpSite(s.clear, kClearCopy, clearS + 64);
+    for (int i = 0; i < kNumEntries; ++i) codeSites[si++] = MakeJmpSite(s.entries[i], kEntries[i].copy, region + (3 + i) * kSlot + 48);
+    for (int c = 0; c < 2; ++c) codeSites[si++] = MakeCallSite(s.calls[c], region + (3 + kNumEntries + c) * kSlot);
+    for (size_t i = 0; i < kN; ++i) {
+        if (!codeSites[i].snapshotOk) {
+            FreeOwnCode(region);
+            Log("[mapspread] MapPopupSpread: a code site is out of reach or unreadable: not installed");
+            return false;
+        }
+    }
+    if (!rollback::SealExecMemoryOrFree(region, kN * kSlot, "mapspread")) {
+        Log("[mapspread] MapPopupSpread: could not make stubs executable: not installed");
+        return false;
+    }
     g_origLoop = reinterpret_cast<LoopFn>(loopS);
     g_origSize = reinterpret_cast<SizeFn>(sizeS);
     g_origClear = reinterpret_cast<ClearFn>(clearS);
-    int ok = 0;
-    ok += PatchJmp(s.loop, kLoopCopy, loopS + 64);
-    ok += PatchJmp(s.size, kSizeCopy, sizeS + 64);
-    ok += PatchJmp(s.clear, kClearCopy, clearS + 64);
-    for (int i = 0; i < kNumEntries; ++i) ok += PatchJmp(s.entries[i], kEntries[i].copy, region + (3 + i) * kSlot + 48);
-    for (int c = 0; c < 2; ++c) ok += PatchCall(s.calls[c], region + (3 + kNumEntries + c) * kSlot);
+    const rollback::RollbackOutcome codeRo = rollback::ApplyPatchTransaction(
+        codeSites, region, {}, /*liveExposed=*/false, "mapspread");
+    if (!codeRo.applied) {
+        if (codeRo.canClearOriginals) {
+            g_origLoop = nullptr;
+            g_origSize = nullptr;
+            g_origClear = nullptr;
+            Log("[mapspread] MapPopupSpread: code site %zu of %zu could not be written (rolled back): not installed",
+                codeRo.failedSite, kN);
+            return false;
+        }
+        // A part could not be restored: retain stubs/originals and keep the fix off in mode 0.
+        Log("[mapspread] MapPopupSpread: code site %zu of %zu could not be written or restored: switched off",
+            codeRo.failedSite, kN);
+        g_installed = true;
+        g_mode = 0;
+        return false;
+    }
     const int tabled = PatchTables(s);
     const int tableTotal = WrappedCount(s);
-    if (ok != static_cast<int>(kN) || tabled != tableTotal) {
+    if (tabled != tableTotal) {
         // A part could not be written: never keep or hold anything (the hooks that are in pass straight through in mode 0).
-        Log("[mapspread] MapPopupSpread: %d of %zu code sites, %d of %d native-table entries written: switched off", ok, kN, tabled,
+        Log("[mapspread] MapPopupSpread: %zu of %zu code sites, %d of %d native-table entries written: switched off", kN, kN, tabled,
             tableTotal);
         g_installed = true;
         g_mode = 0;
@@ -5780,7 +5836,10 @@ int MapSpreadTestFinderRule(const GameModule& game)
     const uint8_t* const src = RipTarget(const_cast<uint8_t*>(s.entries[0]) + 0x33, 1, 5);
     constexpr size_t kLen = 0x214, kThunks = 0x220;
     uint8_t* const code = AllocNearGame(0x280);
-    if (!code || src[kLen - 1] != 0xC3) return 1;
+    if (!code || src[kLen - 1] != 0xC3) {
+        if (code) FreeOwnCode(code);
+        return 1;
+    }
     memcpy(code, src, kLen);
     const struct { size_t at; void* fn; } calls[6] = {
         {0x32, reinterpret_cast<void*>(&FakeStaticClass)}, {0x3E, reinterpret_cast<void*>(&FakeIsA)}, {0x93, reinterpret_cast<void*>(&FakeAnchors)},
@@ -5789,7 +5848,7 @@ int MapSpreadTestFinderRule(const GameModule& game)
         uint8_t* const th = code + kThunks + i * 12;  // mov rax, fn; jmp rax
         th[0] = 0x48, th[1] = 0xB8, th[10] = 0xFF, th[11] = 0xE0;
         memcpy(th + 2, &calls[i].fn, 8);
-        if (code[calls[i].at] != 0xE8) return 1;
+        if (code[calls[i].at] != 0xE8) { FreeOwnCode(code); return 1; }
         const int32_t rel = static_cast<int32_t>(th - (code + calls[i].at + 5));
         memcpy(code + calls[i].at + 1, &rel, 4);
     }
@@ -5797,13 +5856,11 @@ int MapSpreadTestFinderRule(const GameModule& game)
         int32_t rel;
         memcpy(&rel, code + d, 4);
         const int64_t moved = rel + (src - code);
-        if (moved != static_cast<int32_t>(moved)) return 1;
+        if (moved != static_cast<int32_t>(moved)) { FreeOwnCode(code); return 1; }
         rel = static_cast<int32_t>(moved);
         memcpy(code + d, &rel, 4);
     }
-    DWORD old;
-    if (!VirtualProtect(code, 0x280, PAGE_EXECUTE_READ, &old)) return 1;
-    FlushInstructionCache(GetCurrentProcess(), code, 0x280);
+    if (!rollback::SealExecMemoryOrFree(code, 0x280, "mapspread-test")) return 1;
     const auto helper = reinterpret_cast<bool (*)(const void*, const void*, float*)>(code);
     const HitFns sh = g_hit;
     const int snk = g_numKept, sNum = g_numPend;
@@ -5872,6 +5929,7 @@ int MapSpreadTestFinderRule(const GameModule& game)
     g_numKept = snk;
     g_objArray = sArr;
     g_hit = sh;
+    FreeOwnCode(code);
     return fail;
 }
 bool MapSpreadTestHitFns(const GameModule& game, uint32_t rva[3])  // self-test: the finder's helper on the mapped exe

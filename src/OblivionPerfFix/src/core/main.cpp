@@ -9,12 +9,33 @@
 #include <cwchar>
 #include <string>
 
+BOOL WINAPI DllMain(HMODULE module, DWORD reason, LPVOID reserved);
+
 namespace opf {
+
 namespace {
 
 HMODULE g_self = nullptr;
 // RdgSubmitBatchMacOff (S-128): decided once at start-up from the Wine host; RdgSubmitBatch then acts as 0 for the session.
 bool g_rdgBatchHostOff = false;
+
+// Pin this DLL for the lifetime of the process before installing permanent EXE hooks or relays,
+// so an explicit FreeLibrary cannot unmap code still referenced by patched call sites or workers.
+bool PinSelfForProcessLifetime()
+{
+    static std::atomic<bool> s_pinned{false};
+    if (s_pinned.load(std::memory_order_acquire)) return true;
+    HMODULE pinned = nullptr;
+    if (!GetModuleHandleExW(
+            GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS | GET_MODULE_HANDLE_EX_FLAG_PIN,
+            reinterpret_cast<LPCWSTR>(&::DllMain),
+            &pinned) ||
+        !pinned) {
+        return false;
+    }
+    s_pinned.store(true, std::memory_order_release);
+    return true;
+}
 
 std::wstring ModulePath(HMODULE module)
 {
@@ -189,13 +210,17 @@ DWORD WINAPI MonitorThread(LPVOID)
         SetAtmosphereDirtyFilterEnabled(cfg.atmosphereDirtyFilter);
         SetAtmosphereLightFastPathEnabled(cfg.atmosphereLightFastPath);
         SetAtmosphereLightCloudPathEnabled(cfg.atmosphereLightCloudPath);
+        SetAtmosphereSkyChoiceSmartEnabled(cfg.atmosphereSkyChoiceSmart);
         if (g_viewGuardHooked) SetViewRenameGuardMode(ViewGuardMode(cfg));
         if (FrameFenceWanted(cfg) && !FrameFenceAvailable() && !g_frameFenceTried.exchange(true) && FindFrameFence())
             OPF_INSTALL("RdgFrameFence", InstallFrameFence(false));  // switched on while the game runs (the detour is a single atomic write)
         SetRdgUseFrameFence(FrameFenceWanted(cfg));
         SetRdgParallelTranslateEnabled(TranslateWanted(cfg, relief.shared, seconds) && !relief.translate);
-        // Submissions are only batched while parallel translate produces many of them.
-        SetRdgSubmitBatch(RdgParallelTranslateActive() ? RdgSubmitBatchEffective(cfg.rdgSubmitBatch, g_rdgBatchHostOff) : 0, cfg.rdgSubmitMaxAgeUs);
+        // Submissions are batched while parallel translate is on, or always when RdgSubmitBatchAlways=1.
+        // Keep full RdgSubmitMaxAgeUs (default 3000 us) in both modes so sequential RHI lists coalesce
+        // into large ExecuteCommandLists batches instead of fragmenting into tiny 3-list age flushes.
+        const bool parOn = RdgParallelTranslateActive();
+        SetRdgSubmitBatch((parOn || cfg.rdgSubmitBatchAlways) ? RdgSubmitBatchEffective(cfg.rdgSubmitBatch, g_rdgBatchHostOff) : 0, cfg.rdgSubmitMaxAgeUs);
         CheckRdgSubmitBatching();
         SetClothConfigCacheEnabled(cfg.clothConfigCache);
         if (g_frozenClothHooked) SetFrozenClothStretchFix(cfg.frozenClothStretchFix);
@@ -288,6 +313,8 @@ DWORD WINAPI MonitorThread(LPVOID)
         SetPowerAttackAnimKeep(cfg.powerAttackAnimKeep);  // PowerAttackAnimKeep: no effect unless installed at start-up
         SetFlowOverlapsOnce(cfg.flowOverlapsOnce);    // FlowOverlapsOnce: no effect unless installed at start-up
         if (g_lumenHooked) SetLumenKeepCapacityEnabled(cfg.lumenKeepArrayCapacity && !relief.lumen);
+        SetLumenRemoveFastKeep(cfg.lumenKeepArrayCapacity && !relief.lumen && !relief.osCache);
+        SetChaosPushKeepRelief(relief.lumen || relief.osCache || relief.shared);
         if (g_lumenHooked) SetLumenGroupsPrior(cfg.lumenGroupsPrior, LumenPriorSpareMB(cfg));  // also logs its decisions
         if (g_uploadHooked) {
             // LoadPeakKeepsBack alone: no release ramp, and the keep's pools are handed back only in loading frames (review s001rev
@@ -306,6 +333,7 @@ DWORD WINAPI MonitorThread(LPVOID)
         if (g_chaosFound)
             SetChaosTimeSlicing(cfg.physicsTreeTimeSlicing, cfg.physicsSliceIterations, cfg.physicsSliceCopyKB, cfg.physicsSliceAdaptive);
         if (g_flushHooked) SetPhysicsFlushParallel(cfg.physicsFlushParallel, cfg.physicsFlushMinChanges);
+        SetPhysicsPreDrain(cfg.physicsFlushParallel && ParallelHelpersAllowed(cfg));
         if (g_clearHooked) SetInstanceClearReserve(cfg.instanceClearReserve);
         if (g_pacingHooked)
             SetNpcPacing(cfg.npcCreationPacing, cfg.pacingBudgetMs, cfg.pacingMinDistance, cfg.pacingMaxLagFrames, cfg.pacingUseSlack,
@@ -328,6 +356,7 @@ DWORD WINAPI MonitorThread(LPVOID)
         SetUnfreezeBehindLoading(cfg.unfreezeBehindLoading); // prototype UnfreezeBehindLoadingScreen (trade-off; 0 = off)
         SetUnfreezeBehindLoadingFastTravel(cfg.unfreezeBehindLoadingFastTravel);  // ... its own hold after a fast travel (0 = the same)
         SetDrawBehindLoading(cfg.drawBehindLoading);  // DrawBehindLoadingScreen (loadreveal; public 1.3.0): live
+        SetEarlierDoorCheck(cfg.earlierDoorCheck);
         SetMapPopupSpread(cfg.mapPopupSpread);        // MapPopupSpread (mapspread; public 1.3.0): live once installed
         SetMapPopupSpreadMouseQuiet(cfg.mapPopupSpreadMouseQuiet);  // MapPopupSpreadMouseQuiet (mapspreadrace): live
         SetMapIconKeepInOpen(cfg.mapIconKeepInOpen != 0);  // MapIconKeepInOpen (maplocal): live
@@ -431,12 +460,15 @@ DWORD WINAPI MonitorThread(LPVOID)
         SetRayTracingBuildBatch(cfg.rayTracingBuildBatch);  // RayTracingBuildBatch: live once installed (no-op otherwise)
         SetOsPageCacheAsyncRelease(cfg.osPageCacheAsyncRelease);  // OsPageCacheAsyncRelease: applied by SetOsPageCache below
         SetOsPageCache(relief.shared ? 0 : cfg.osPageCache, cfg.osPageCacheMB, cfg.osPageCacheTrimSeconds, relief.osCache);  // OsPageCache: no-op unless installed
+        SetPsoFirstBindWarmRelief(relief.osCache || relief.lumen || relief.upload || relief.shared);  // PsoFirstBindWarm: pause/drain under MemoryRelief or shared GPU
         // PsoPrecompileFast: no-op unless installed at start-up; faster only while TaskWaitDeadlockGuard is in mode 1 (rule R1,
         // its mode was set above in this same pass)
         ApplyPsoPrecompileFast(cfg.psoPrecompileFast, TaskWaitGuardMode());
         SetPsoPrecompileFastInGameMenus(cfg.psoPrecompileFastInGameMenus);
         SetPsoPrecompileFastBudget(static_cast<float>(cfg.psoPrecompileFastBudgetMs < 1 ? 1 : cfg.psoPrecompileFastBudgetMs),
                                    cfg.psoPrecompileColdQueue < 0 ? 0 : cfg.psoPrecompileColdQueue);
+        SetPsoPrecompileLoadingBatch(cfg.psoPrecompileLoadingBatch);
+        SetLoadFastConfig(cfg.loadFastPsoWatchdog, cfg.loadFastReadinessGate, cfg.loadFastKeepTextures, cfg.loadFastSkipStaleBarrier, cfg.loadFastInterleaveFlush);
         PsoPrecompileWatchDriver();  // the cold-cache guard's driver-thread reading (no-op unless installed and precompiling)
         SetAnimTeardownParallel(ParallelHelpersAllowed(cfg) ? cfg.animTeardownParallel : 0);    // AnimTeardownParallel: no-op unless installed at start-up
         SetCellBufferPacedEvict(cfg.cellBufferPacedEvict);    // CellBufferPacedEvict: no-op unless installed at start-up
@@ -469,6 +501,13 @@ DWORD WINAPI MonitorThread(LPVOID)
         SetWaterCaptureNoRhiFlush(cfg.waterCaptureNoRhiFlush);
         SetWaterCaptureNoOcclusionWait(cfg.waterCaptureNoOcclusionWait);
         SetWaterCaptureFastMeshScan(cfg.waterCaptureFastMeshScan);
+        SetVtPrimitiveScan(cfg.vtPrimitiveScan);
+        SetVtPageLookup(cfg.vtPageLookup);
+        SetRvtAndRtFastConfig(cfg.rdgBufferPoolHoldFrames, cfg.rvtDeferredInstanceCull, cfg.rvtLandTrimMode, cfg.gpuDefaultCvars, cfg.primTransformDedup);
+        SetChaosQueryFast(cfg.chaosQueryFast);
+        SetStateCondFast(cfg.stateCondFast);
+        SetWaterCaptureSharedVT(cfg.waterCaptureSharedVT);
+        SetWaterCaptureNoDecals(cfg.waterCaptureNoDecals != 0);
         if (g_navLinkHooked) SetNavLinkFast(cfg.navLinkFast);
         // SaveBytesBulk / SaveThumbnailAsync / SaveRefIdIndex: live once installed (lab: with SaveStallTimers)
         const bool saveTimers = false;
@@ -477,6 +516,12 @@ DWORD WINAPI MonitorThread(LPVOID)
         if (g_saveDataHooked) SetSaveDataBulk(cfg.saveDataBulk, saveTimers);
         if (cfg.statsIntervalSeconds > 0 && seconds % cfg.statsIntervalSeconds == 0) {
             LogAtmosphereStats();
+            LogRvtAndRtFastStats();
+            LogChaosQueryFastStats();
+            LogWaterQuadTreeFastStats();
+            LogIsmTransformFastStats();
+            LogEndPlayDelegateFastStats();
+            LogStateCondFastStats();
             LogRdgSubmitStats();
             LogFrameFenceStats();
             LogClothConfigStats();
@@ -500,8 +545,13 @@ DWORD WINAPI MonitorThread(LPVOID)
             StreamGranLogStats();         // StreamRegisterGranularity (no-op unless active)
             if (g_lumenNarrowHooked) LogLumenCardsNarrowStats();  // LumenCardsNarrow (no line when nothing ran)
             if (g_lumenScanHooked) LogLumenScanCullStats(false);  // LumenScanCull (no line when nothing ran; MISMATCH lines of the proof)
+            LogLumenRemoveFastStats();                            // LumenRemoveFast (fused Consolidate, sort, upload, keep, fusedLoopA, loopB)
+            LogLumenAddFastStats();                               // LumenAddFast (unmerged ISM Add-Pass + FSpanAllocator::Allocate)
+            LogAsyncWorkNoBusyWaitStats();                        // AsyncWorkNoBusyWait (SkeletalMerge + GrassBuild)
             LogRepathParallelStats();     // RepathParallel (no line when nothing ran)
             LogPairReleaseOnceStats();    // PairReleaseOnce (no line unless the count changed)
+            LogFlowSessionGuardStats();   // FlowSessionGuard (no line unless missing-session guards fired)
+            LogPreloadCompleteFastStats(); // PreloadCompleteFast (UVAltarPreloadSubsystem::OnPreloadComplete)
             if (g_rigSetup) LogRigSetupStats();
             if (g_npcBodies) LogNpcBodiesOneLockStats();
             LogRtSceneKeepStats();
@@ -514,6 +564,7 @@ DWORD WINAPI MonitorThread(LPVOID)
             LogResidencyFreshStats();     // ResidencyFreshNew (no line when nothing was tracked)
             LogRayTracingBuildBatchStats();
             LogWaterCaptureStats();
+            LogWaterPageProbe();
             LogWaterInfoSkipStats();  // WaterInfoSkip (no line unless the count changed)
             LogWaterInfoSpreadStats();  // WaterInfoSpread (no line unless the count changed)
             LogMapPopupSpreadStats();   // MapPopupSpread (no line unless a map list was seen since the last one)
@@ -578,6 +629,7 @@ DWORD WINAPI MonitorThread(LPVOID)
             LogSlotClickPayloadCopyStats();
             LogOsPageCacheStats();
             LogPsoPrecompileStats();
+            LogLoadFastStats();
             LogAnimTeardownParallelStats();
             LogCellBufferPacedEvictStats();
             LogSeparableSkinAbove4KStats();
@@ -618,6 +670,19 @@ DWORD WINAPI MonitorThread(LPVOID)
             LogHeadCancelNoWaitStats();       // HeadCancelNoWait (no line unless a head build was not waited for)
             LogPrePlacedRecordGuardStats();  // PrePlacedRecordGuard (no line unless an adoption met a missing record)
             LogChaosMaxPayloadSizeLive();
+            LogVtFileCacheSizeLive();
+            LogVtLockedIoPriorityStats();
+            LogVtGatherParallelStats();
+            LogIoCellFlushStats();
+            LogLegacyFaceGenSkipStats();
+            LogPhysicsPreDrainStats();
+            LogNavLayersFastStats();
+            LogPairingSyncFastStats();
+            LogTickQueuePrefetchStats();
+            LogChaosPushKeepStats();
+            LogPsoFirstBindWarmStats();
+            LogEngineThreadCachesStats();
+            LogControlRigInitFastStats();
             LogStreamChurnStats();
             LogAllocatorTrimStats();
             LogNpcPacingStats();
@@ -719,6 +784,11 @@ void Init(const char* loadedVia, bool proxyOk, LoadStage requested)
     const bool beforeGameCode = stage == LoadStage::InDllMain || stage == LoadStage::BeforeWinMain;
     if (!beforeGameCode)
         Log("[stage] loaded late: the start-up-only fixes stay off (each says so below; installed as version.dll they work)");
+    if (!PinSelfForProcessLifetime()) {
+        Log("[startup] failed to pin module for process lifetime (error %lu): refusing to install permanent hooks",
+            GetLastError());
+        return;
+    }
     // PluginPrefetch (gapfix; S-058): a low-priority thread reads the active plugin files once into the file cache (it runs
     // after DllMain returns, long before the old engine loads them). First, so it has the longest head start.
     StartPluginPrefetch(cfg.pluginPrefetch);
@@ -763,6 +833,23 @@ void Init(const char* loadedVia, bool proxyOk, LoadStage requested)
     if (cfg.captureFsrCopySkip) {
         if (OPF_INSTALL("CaptureFsrCopySkip", InstallCaptureFsrSkip(FsrPreAlphaHooked(), FsrPreAlphaHooked() != nullptr))) SetCaptureFsrSkip(cfg.captureFsrCopySkip);
     } else Log("[capfsr] CaptureFsrCopySkip off in OblivionPerfFix.ini (takes a restart to switch on)");
+    if (cfg.vtPrimitiveScan)
+        OPF_INSTALL("VtPrimitiveScan", InstallVtPrimitiveScan(beforeGameCode, cfg.vtPrimitiveScan));
+    if (cfg.vtPageLookup)
+        OPF_INSTALL("VtPageLookup", InstallVtPageLookup(beforeGameCode, cfg.vtPageLookup));
+    OPF_INSTALL("RvtAndRtFast", InstallRvtAndRtFast(beforeGameCode));
+    SetRvtAndRtFastConfig(cfg.rdgBufferPoolHoldFrames, cfg.rvtDeferredInstanceCull, cfg.rvtLandTrimMode, cfg.gpuDefaultCvars, cfg.primTransformDedup);
+    OPF_INSTALL("ChaosQueryFast", InstallChaosQueryFast(beforeGameCode));
+    SetChaosQueryFast(cfg.chaosQueryFast);
+    OPF_INSTALL("WaterQuadTreeFast", InstallWaterQuadTreeFast(beforeGameCode));
+    OPF_INSTALL("IsmTransformFast", InstallIsmTransformFast(beforeGameCode));
+    OPF_INSTALL("EndPlayDelegateFast", InstallEndPlayDelegateFast(beforeGameCode));
+    OPF_INSTALL("StateCondFast", InstallStateCondFast(beforeGameCode));
+    SetStateCondFast(cfg.stateCondFast);
+    if (cfg.waterCaptureSharedVT)
+        OPF_INSTALL("WaterCaptureSharedVT", InstallWaterCaptureSharedVT(beforeGameCode, cfg.waterCaptureSharedVT));
+    if (cfg.waterCaptureNoDecals)
+        OPF_INSTALL("WaterCaptureNoDecals", InstallWaterCaptureNoDecals(beforeGameCode));
     // WaterInfoSpread (waterspread; public 1.3.0, port130k): water-info updates spread over frames / merged (its own call site in
     // UWaterSubsystem::Tick, independent of the capture keys); start-up only, then live.
     // WaterInfoAfterCrossing (waterlate, S-003) shares that call site: set first, so the site is installed when only it is on.
@@ -808,7 +895,7 @@ void Init(const char* loadedVia, bool proxyOk, LoadStage requested)
         else if (!OPF_INSTALL("RdgSubmitBatch", InstallRdgSubmitBatching(!beforeGameCode))) Log("[rdg] submit batching not available: parallel translate keeps its GPU cost");
         // Automatic mode (2) waits for the monitor thread's first look at the GPU (dxgi.dll cannot be loaded here).
         SetRdgParallelTranslateEnabled(cfg.rdgParallelTranslate == 1);
-        SetRdgSubmitBatch(RdgParallelTranslateActive() ? RdgSubmitBatchEffective(cfg.rdgSubmitBatch, g_rdgBatchHostOff) : 0, cfg.rdgSubmitMaxAgeUs);
+        SetRdgSubmitBatch((RdgParallelTranslateActive() || cfg.rdgSubmitBatchAlways) ? RdgSubmitBatchEffective(cfg.rdgSubmitBatch, g_rdgBatchHostOff) : 0, cfg.rdgSubmitMaxAgeUs);
     }
     // Installed only if enabled at startup; afterwards the ini switches it on and off live.
     if (cfg.clothConfigCache) ApplyClothConfigFix(beforeGameCode);
@@ -980,6 +1067,9 @@ void Init(const char* loadedVia, bool proxyOk, LoadStage requested)
             SetOsPageCache(cfg.osPageCache, cfg.osPageCacheMB, cfg.osPageCacheTrimSeconds, false);
         }
     } else Log("[oscache] disabled in OblivionPerfFix.ini (takes a restart to switch on)");
+    // Binned2Unlock: fixes three stock UE 5.3 FMallocBinned2 mutex-held-across-OS-syscall bugs (ReallocExternal
+    // large->large recursive lock, MallocExternalSmall null mutex, FreeBundles null mutex); start-up InDllMain only.
+    OPF_INSTALL("Binned2Unlock", InstallBinned2Unlock(beforeGameCode));
     // PsoPrecompileFast: SetBatchMode's entry detour, installed only if enabled at startup and only with TaskWaitDeadlockGuard
     // installed above (rule R1, user decision 2026-11-11, issue 51: without the guard the game's own pace); afterwards the
     // ini switches it live, and the guard's mode decides too (faster only in mode 1).
@@ -1076,6 +1166,12 @@ void Init(const char* loadedVia, bool proxyOk, LoadStage requested)
         g_flushTried = true;
         g_flushHooked = OPF_INSTALL("PhysicsInternalFlushParallel", InstallPhysicsFlush(beforeGameCode));
         if (g_flushHooked) SetPhysicsFlushParallel(cfg.physicsFlushParallel, cfg.physicsFlushMinChanges);
+    }
+    // PhysicsPreSwapDrain: 3-way background pre-swap drain of Chaos AsyncAccelerationQueue;
+    // rides on PhysicsFlushParallel's step hook + BulkIndexInsert's thread-local batching, start-up only.
+    if (g_flushHooked && cfg.physicsFlushParallel && ParallelHelpersAllowed(cfg)) {
+        if (OPF_INSTALL("PhysicsPreSwapDrain", InstallPhysicsPreDrain(beforeGameCode)))
+            SetPhysicsPreDrain(true);
     }
     // InstanceClearReserve: one call redirected if enabled at startup (four bytes, written only before the game's code runs); live after.
     if (cfg.instanceClearReserve) {
@@ -1187,9 +1283,10 @@ void Init(const char* loadedVia, bool proxyOk, LoadStage requested)
     // NpcCreationPacing's frame hook); afterwards the ini switches it live.
     if (cfg.streamBehindLoading) {
         if (!g_pacingHooked) Log("[streamload] NpcCreationPacing's frame hook is not installed: not installed");
-        else if (OPF_INSTALL("StreamBehindLoadingScreen", InstallStreamBehindLoading(beforeGameCode, cfg.unfreezeBehindLoading != 0))) {
+        else if (OPF_INSTALL("StreamBehindLoadingScreen", InstallStreamBehindLoading(beforeGameCode, cfg.unfreezeBehindLoading != 0, cfg.earlierDoorCheck == 1))) {
             SetStreamBehindLoading(true);
             SetDrawBehindLoading(cfg.drawBehindLoading);  // DrawBehindLoadingScreen: from the first transition (then live)
+            SetEarlierDoorCheck(cfg.earlierDoorCheck);
         }
     } else Log("[streamload] StreamBehindLoadingScreen off in OblivionPerfFix.ini (takes a restart to switch on)");
     // AnimTeardownParallel: three calls redirected, only if not 0 at startup; afterwards the ini switches it live.
@@ -1224,6 +1321,11 @@ void Init(const char* loadedVia, bool proxyOk, LoadStage requested)
         g_busyWaitFound = true;
         SetBusyWaitFlagCheck(cfg.busyWaitFlagCheck);
     }
+    // AsyncWorkNoBusyWait: prevents heavy FSkeletalMeshMerge::DoMerge and FAsyncGrassTask work from
+    // being hijacked inside another task's BusyWaitUntil loop (sibling of NavmeshBuildNoBusyWait + BusyWaitFlagCheck).
+    OPF_INSTALL("AsyncWorkNoBusyWait", InstallAsyncWorkNoBusyWait(beforeGameCode));
+    // NaniteRtFixes: staging buffer hysteresis bug (shr->shl) + primitive-only dirty flag (ChangedOther->ChangedId).
+    OPF_INSTALL("NaniteRtFixes", InstallNaniteRtFixes(beforeGameCode));
     // CreatureAnimPreload: one byte in the creature queue step, located always; the ini switches it live.
     if (FindCreatureAnimPreload()) {
         g_creatureAnimFound = true;
@@ -1601,7 +1703,9 @@ void Init(const char* loadedVia, bool proxyOk, LoadStage requested)
     }
     else Log("[streamgran] StreamRegisterGranularity, StreamInBudget, NavQueryPriority, PhysicsSubstepCap and FoliageDetailTrim off in OblivionPerfFix.ini (takes a restart to switch on)");
     // HitchLedger's OblivionThread grid-change timer: last (the lab's CellRowDiag times the same entry and wins there).
-    if (cfg.hitchLedger) OPF_INSTALL("HitchLedger", InstallHitchLedgerGrid(beforeGameCode));
+    if (cfg.hitchLedger) {
+        OPF_INSTALL("HitchLedger", InstallHitchLedgerGrid(beforeGameCode));
+    }
     // CellBufferPacedEvict: the TES constructor's buffer clamp, the grid change's entry (chained after CellRowDiag's and
     // HitchLedger's detours of the same entry, so last) and the ini writer, only if not 0 at startup; then live.
     if (cfg.cellBufferPacedEvict) {
@@ -1619,6 +1723,9 @@ void Init(const char* loadedVia, bool proxyOk, LoadStage requested)
         Log("[evictsplit] CellEvictSplit=%d not available: it needs CellBufferPacedEvict (0 in OblivionPerfFix.ini)",
             cfg.cellEvictSplit);
     }
+    // LegacyFaceGenSkip: disables unused 2006 Gamebryo CPU FaceGen head/texture builds on OblivionThread
+    // while preserving the player's Oblivion.ini on disk (shares CellBufferPacedEvict's WriteSetting hook when installed).
+    OPF_INSTALL("LegacyFaceGenSkip", InstallLegacyFaceGenSkip(beforeGameCode));
     // PhysicsDestroyBatch: three call sites in the step's DestroyPendingProxies path, only if != 0 at start-up (then
     // live); before the lab's PhysWaitProbe, whose entry detours would fail this code's entry check.
     if (cfg.physicsDestroyBatch) {
@@ -1668,6 +1775,12 @@ void Init(const char* loadedVia, bool proxyOk, LoadStage requested)
     // ChaosMaxPayloadSize: p.MaxPayloadSize before the engine reads its settings and before any physics scene (start-up,
     // both routes; only over the game's 100000; an Engine.ini value applied later wins).
     SetChaosMaxPayloadSize(cfg.chaosMaxPayloadSize, beforeGameCode);
+    // VtFileCacheSize: UE 5.3 startup CVar default (Engine.ini still wins).
+    ApplyVtFileCacheSize(beforeGameCode);
+    // VtLockedIoPriority: fixes locked-VT IoStore priority inversion & decompression starvation.
+    OPF_INSTALL("VtLockedIoPriority", InstallVtLockedIoPriority(beforeGameCode));
+    // IoCellFlush: fixes IOManager::FinishAllTasks Sleep(50->1) & whole-queue player-cell flush.
+    OPF_INSTALL("IoCellFlush", InstallIoCellFlush(beforeGameCode));
     // FlowOverlapsOnce (otflows; public tree flowport): a pre-placed actor's overlap updates inside the level flow's adoption
     // run once per component at its end (the adoption's entry and one call in OnComponentCollisionSettingsChanged). Before
     // the lab's stream zones (whose adoption zone then stays off). Start-up install when != 0 (lab: always), then live.
@@ -1765,6 +1878,13 @@ void Init(const char* loadedVia, bool proxyOk, LoadStage requested)
     // request (identical; the idea is Epic's, UE 5.6.0); after LumenCardsNarrow (shares its lists' reset hook; without it, a
     // reset-only patch at the same site); start-up install when != 0, then live 0 / 1 / 2.
     if (OPF_INSTALL("LumenScanCull", InstallLumenScanCull(beforeGameCode, cfg.lumenScanCull))) g_lumenScanHooked = true;
+    // LumenRemoveFast: Consolidate hybrid sort, PrimitiveGroupUpload loop, capacity retention, Loop A presize,
+    // and Loop B pure-store fast path; installed after LumenCardsNarrow / LumenScanCull so their discovery sees clean bytes.
+    if (OPF_INSTALL("LumenRemoveFast", InstallLumenRemoveFast(beforeGameCode)))
+        SetLumenRemoveFastKeep(cfg.lumenKeepArrayCapacity);
+    // LumenAddFast: batched/SIMD/parallel unmerged ISM Add-Pass (exe+0x1F9782C) + FSpanAllocator::Allocate (0x1DF8960);
+    // installed after LumenKeepArrayCapacity and LumenRemoveFast so LumenGrow (0x1F97902) and Consolidate (0x370A500) chain cleanly.
+    OPF_INSTALL("LumenAddFast", InstallLumenAddFast(beforeGameCode));
     // PowerAttackAnimKeep (humananim): the old engine's animation release leaves a power-attack file in its map at count 0
     // when the last holder lets go (8 bytes in the release's tail); start-up install when != 0 (lab: always), then live.
     OPF_INSTALL("PowerAttackAnimKeep", InstallPowerAttackAnimKeep(beforeGameCode, cfg.powerAttackAnimKeep));
@@ -1838,6 +1958,44 @@ void Init(const char* loadedVia, bool proxyOk, LoadStage requested)
     // PairReleaseOnce (game bug fix): RunSession's and the drain's early release of a pairing session's buffer ids go to
     // counting stubs (each id released once, by the destructor); start-up only. Lab: also PairRaceProbe (own key).
     OPF_INSTALL("PairReleaseOnce", InstallPairRace(beforeGameCode, cfg.pairReleaseOnce, g_iniPath.c_str()));
+    // FlowSessionGuard: lock-protected null-safe FindSession/IsSessionOpen/CancelOneCommand/
+    // DrainAndDestroy and NameMap (+0x10) cross-thread serialization; installed after NpcCreationPacing & PairReleaseOnce.
+    OPF_INSTALL("FlowSessionGuard", InstallFlowSessionGuard(beforeGameCode));
+    // PreloadCompleteFast: eliminates dead Loop 2 StaticFindObject re-scan, duplicate TSoftObjectPtr::Get,
+    // temp FGCObject GC-lock probe churn, and triple TMap lookup in UVAltarPreloadSubsystem::OnPreloadComplete.
+    OPF_INSTALL("PreloadCompleteFast", InstallPreloadCompleteFast(beforeGameCode));
+    // VtGatherParallel: parallelizes VT feedback analysis & page-request gathering, fixes UE 5.3's
+    // GatherRequests WaitUntilTasksComplete ActualRenderingThread bug (exe+0x24A0F6D -> AnyThread 0xFF), and promotes
+    // GatherRequests feedback sub-tasks to AnyHiPriThreadHiPriTask (0x6FF).
+    OPF_INSTALL("VtGatherParallel", InstallVtGatherParallel(beforeGameCode));
+    // NavLayersFast: bit-exact O(N) replacement for O(N^4) Phase 3 + O(N^2) Phase 4
+    // region merging & compaction in Recast rcBuildHeightfieldLayers (exe+0x4181873..0x4181B4E).
+    OPF_INSTALL("NavLayersFast", InstallNavLayersFast(beforeGameCode));
+    // PairingSyncFast: user-space atomic semaphore (WaitOnAddress) for Altar's 4
+    // intra-process pairing semaphores + dead FThreadManager::GetThreadName FString alloc/free removal.
+    OPF_INSTALL("PairingSyncFast", InstallPairingSyncFast(beforeGameCode));
+    // TickQueuePrefetch: read-only 2-stage software prefetch of FTickFunction* and
+    // InternalData* before FTickTaskLevel::QueueAllTicks (exe+0x37CCDA8 -> 0x37C7610).
+    OPF_INSTALL("TickQueuePrefetch", InstallTickQueuePrefetch(beforeGameCode));
+    // ChaosPushKeep: bounded capacity retention for pooled Chaos push arrays
+    // (0x177FB50 +0x00..+0x70, 0x1A365E0 +0x130/+0x140) with regrowth-init safety, MemoryRelief drain & idle decay.
+    OPF_INSTALL("ChaosPushKeep", InstallChaosPushKeep(beforeGameCode));
+    // PsoFirstBindWarm: single BELOW_NORMAL worker thread pre-materializes newly
+    // created D3D12 PSOs on one private native scratch command list (never submitted), eliminating first-bind stalls.
+    OPF_INSTALL("PsoFirstBindWarm", InstallPsoFirstBindWarm(beforeGameCode));
+    // EngineThreadCaches: enable stock FMallocBinned2::SetupTLSCachesOnCurrentThread on
+    // OblivionThread, FD3D12Thread (RHISubmissionThread + RHIInterruptThread), and all 14 UE 5.3 Reserve Workers.
+    OPF_INSTALL("EngineThreadCaches", InstallEngineThreadCaches(beforeGameCode));
+    // ControlRigInitFast: O(1) NodeNames hash set in CacheBones_AnyThread,
+    // URigVM::ResolveFunctionsIfRequired memoization, ForceSingleThread in CacheMemoryHandlesIfRequired.
+    OPF_INSTALL("ControlRigInitFast", InstallControlRigInitFast(beforeGameCode));
+    // LoadFast: Save Load & Door Transition optimizations (PSO watchdog release, readiness fade gate,
+    // VRAM-guarded texture retention, stale WP barrier skip, interleaved level-streaming flush).
+    // Installed after StreamBehindLoadingScreen so its kStore/kManager scan sees clean bytes.
+    SetPsoPrecompileLoadingBatch(cfg.psoPrecompileLoadingBatch);
+    if (OPF_INSTALL("LoadFast", InstallLoadFast(beforeGameCode))) {
+        SetLoadFastConfig(cfg.loadFastPsoWatchdog, cfg.loadFastReadinessGate, cfg.loadFastKeepTextures, cfg.loadFastSkipStaleBarrier, cfg.loadFastInterleaveFlush);
+    }
 
     {
         // Start-up cost: the whole Init and its pattern searches (OBSE route: the game's main thread waits for it).
@@ -1929,6 +2087,8 @@ BOOL WINAPI DllMain(HMODULE module, DWORD reason, LPVOID reserved)
     if (reason == DLL_PROCESS_DETACH) {
         // the game's normal end (ExitProcess, reserved != null: every other thread has ended): a crash record still pending
         // (CrashReport), then the log's last lines
+        opf::ShutdownPsoFirstBindWarm(reserved != nullptr);
+        opf::ShutdownEngineThreadCaches(reserved != nullptr);
         opf::CrashReportProcessExit(reserved != nullptr);
         opf::LogProcessExit(reserved != nullptr);
         return TRUE;

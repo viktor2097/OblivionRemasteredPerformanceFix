@@ -19,6 +19,7 @@
 // this build exe+0x4B83E90, found by pattern, its world compare checked) and UControlRig::Execute (exe+0x4AB6250, found by
 // pattern). Entry detours with trampolines (8- and 12-byte prologues); Execute is patched first.
 #include "common.h"
+#include "../core/rollback_safe.h"
 
 #include <atomic>
 #include <cstdio>
@@ -206,6 +207,8 @@ uint8_t* Detour(uint8_t* site, size_t prologue, void* hook, const char* what)
 {
     uint8_t* const region = AllocNearGame(64);
     if (!region) { Log("[rigtrace] %s: no memory near the game's code", what); return nullptr; }
+    const int64_t rel = region - (site + 5);
+    if (rel != static_cast<int32_t>(rel)) { FreeOwnCode(region); Log("[rigtrace] %s: out of reach", what); return nullptr; }
     const uint8_t jmpAbs[6] = {0xFF, 0x25, 0, 0, 0, 0};
     memcpy(region, jmpAbs, sizeof jmpAbs);
     memcpy(region + sizeof jmpAbs, &hook, sizeof hook);
@@ -214,23 +217,11 @@ uint8_t* Detour(uint8_t* site, size_t prologue, void* hook, const char* what)
     memcpy(tramp + prologue, jmpAbs, sizeof jmpAbs);
     uint8_t* const back = site + prologue;
     memcpy(tramp + prologue + sizeof jmpAbs, &back, sizeof back);
-    DWORD old;
-    if (!VirtualProtect(region, 64, PAGE_EXECUTE_READ, &old)) {
-        FreeOwnCode(region);
+    if (!rollback::SealExecMemoryOrFree(region, 64, "rigtrace")) {
         Log("[rigtrace] %s: could not make the trampoline executable", what);
         return nullptr;
     }
-    FlushInstructionCache(GetCurrentProcess(), region, 64);
-    const int64_t rel = region - (site + 5);
-    if (rel != static_cast<int32_t>(rel)) { FreeOwnCode(region); Log("[rigtrace] %s: out of reach", what); return nullptr; }
     return tramp;
-}
-bool Patch(uint8_t* site, uint8_t* region)
-{
-    uint8_t bytes[5] = {0xE9};
-    const int32_t rel32 = static_cast<int32_t>(region - (site + 5));
-    memcpy(bytes + 1, &rel32, 4);
-    return WriteCode(site, bytes);
 }
 
 uint64_t g_statFrame = 0;  // the periodic stats line's window
@@ -280,12 +271,33 @@ bool InstallRigTraceReuse(bool beforeGameCode, const wchar_t* iniPath)
         Log("[rigtrace] RigTraceReuse not installed");
         return false;
     }
+    uint8_t* const execRegion = execTramp - 16;
+    uint8_t* const unitRegion = unitTramp - 16;
     g_unit = reinterpret_cast<UnitFn>(unitTramp);
     g_exec = reinterpret_cast<ExecFn>(execTramp);
+    auto makeJmp = [](uint8_t* at, const uint8_t* to) {
+        uint8_t bytes[5] = {0xE9};
+        const int32_t rel32 = static_cast<int32_t>(to - (at + 5));
+        memcpy(bytes + 1, &rel32, 4);
+        return rollback::PatchSite::MakeCode(at, bytes, sizeof bytes);
+    };
     // Execute first, so a unit call made later always runs inside a counted execution (Execute's hook alone only counts
     // generations and calls the game's function)
-    if (!Patch(exec, execTramp - 16)) { Log("[rigtrace] could not patch UControlRig::Execute: RigTraceReuse not installed"); return false; }
-    if (!Patch(site, unitTramp - 16)) { Log("[rigtrace] could not patch the unit: RigTraceReuse not installed"); return false; }
+    const rollback::PatchSite patchSites[2] = {
+        makeJmp(exec, execRegion),
+        makeJmp(site, unitRegion),
+    };
+    const rollback::RollbackOutcome ro = rollback::ApplyPatchTransaction(
+        patchSites, execRegion, {}, /*liveExposed=*/!beforeGameCode, "rigtrace", {}, unitRegion);
+    if (!ro.applied) {
+        if (ro.canClearOriginals) {
+            g_unit = nullptr;
+            g_exec = nullptr;
+        }
+        Log("[rigtrace] could not patch %s: RigTraceReuse not installed",
+            ro.failedSite == 0 ? "UControlRig::Execute" : "the unit");
+        return false;
+    }
     g_installed = true;
     Log("[rigtrace] sphere-trace rig unit exe+0x%X and UControlRig::Execute exe+0x%X hooked (RigTraceReuse installed, live)",
         static_cast<unsigned>(site - game.base), static_cast<unsigned>(exec - game.base));

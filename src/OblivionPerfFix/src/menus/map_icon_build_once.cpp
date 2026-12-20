@@ -88,6 +88,7 @@
 // switch takes effect at the next interface update). When the fourth build's sites are not found, only the block's builds
 // take part (one log line); a phase-b site that cannot be written is rolled back alone (phase a stays).
 #include "common.h"
+#include "rollback_safe.h"
 
 #include <intrin.h>
 #include <map>
@@ -1126,6 +1127,144 @@ const char* FindFourth(const GameModule& game, MapIconBuildOnceSites* out)
     return nullptr;
 }
 
+bool CommitMapIconBuildOncePatch(const MapIconBuildOnceSites& s, const rollback::RollbackOps& ops = {},
+                                 rollback::RollbackOutcome* outBaseRo = nullptr,
+                                 rollback::RollbackOutcome* outPhaseBRo = nullptr,
+                                 const char** errOut = nullptr, const char** fourthWhyOut = nullptr)
+{
+    // memory: +0 tear thunk (64), +64 UI trampoline (7 + 14), +96 jmp [rip] stubs, 16 each: UiHook, ShowHook, PageHook,
+    // AllHook, BuildHook, InstHook, PostHook; phase b: +208 float setter trampoline (6 + 14), +240 string setter trampoline,
+    // +272 stubs UpdHook, SetFHook, SetSHook
+    constexpr size_t kSize = 96 + 16 * 7 + 64 + 16 * 3;
+    uint8_t* const t = AllocNearGame(kSize);
+    if (!t) {
+        if (errOut) *errOut = "no free memory near the game's code";
+        return false;
+    }
+    const auto freeFn = ops.freeCode ? ops.freeCode : &FreeOwnCode;
+    BuildTearThunk(t, reinterpret_cast<const void*>(&Decide), s.resume);
+    uint8_t* const tramp = t + 64;
+    memcpy(tramp, s.ui, 7);
+    const uint8_t jmpAbs[6] = {0xFF, 0x25, 0, 0, 0, 0};
+    memcpy(tramp + 7, jmpAbs, 6);
+    uint8_t* const back = s.ui + 7;
+    memcpy(tramp + 13, &back, 8);
+    void* const hooks[7] = {reinterpret_cast<void*>(&UiHook),    reinterpret_cast<void*>(&ShowHook), reinterpret_cast<void*>(&PageHook),
+                            reinterpret_cast<void*>(&AllHook),   reinterpret_cast<void*>(&BuildHook), reinterpret_cast<void*>(&InstHook),
+                            reinterpret_cast<void*>(&PostHook)};
+    for (int i = 0; i < 7; ++i) {
+        memcpy(t + 96 + 16 * i, jmpAbs, 6);
+        memcpy(t + 96 + 16 * i + 6, &hooks[i], 8);
+    }
+    bool fourth = s.fourth;  // false again if a phase-b site cannot be written
+    if (fourth) {
+        uint8_t* const fn[2] = {s.setF, s.setS};
+        for (int i = 0; i < 2; ++i) {  // the setters' first 6 bytes (push rbx; sub rsp,imm8: no rip-relative operand), then back
+            uint8_t* const tr = t + 208 + 32 * i;
+            memcpy(tr, fn[i], 6);
+            memcpy(tr + 6, jmpAbs, 6);
+            uint8_t* const ret = fn[i] + 6;
+            memcpy(tr + 12, &ret, 8);
+        }
+        void* const hooksB[3] = {reinterpret_cast<void*>(&UpdHook), reinterpret_cast<void*>(&SetFHook), reinterpret_cast<void*>(&SetSHook)};
+        for (int i = 0; i < 3; ++i) {
+            memcpy(t + 272 + 16 * i, jmpAbs, 6);
+            memcpy(t + 272 + 16 * i + 6, &hooksB[i], 8);
+        }
+    }
+
+    auto makeRelSite = [](rollback::PatchSite& dst, uint8_t* at, uint8_t* to, uint8_t op, size_t len) -> bool {
+        const int64_t d = to - (at + 5);
+        const int32_t r = static_cast<int32_t>(d);
+        if (d != r) return false;
+        uint8_t bytes[7]{};
+        bytes[0] = op;
+        memcpy(bytes + 1, &r, 4);
+        if (len == 7) bytes[5] = 0x66, bytes[6] = 0x90;  // nop
+        if (len == 6) bytes[5] = 0x90;
+        dst = rollback::PatchSite::MakeCode(at, bytes, len);
+        return dst.snapshotOk;
+    };
+
+    // Order: the call sites inside the build and the block first (inert until a window opens), the teardown thunk, the
+    // window's entry last.
+    rollback::PatchSite baseSites[13];
+    size_t nBase = 0;
+    bool ok = true;
+    for (int i = 0; i < 4; ++i) ok = ok && makeRelSite(baseSites[nBase++], s.inst[i], t + 96 + 16 * 5, 0xE8, 5);
+    ok = ok && makeRelSite(baseSites[nBase++], s.post, t + 96 + 16 * 6, 0xE8, 5);
+    ok = ok && makeRelSite(baseSites[nBase++], s.buildPage, t + 96 + 16 * 4, 0xE8, 5);
+    ok = ok && makeRelSite(baseSites[nBase++], s.buildCur, t + 96 + 16 * 4, 0xE8, 5);
+    ok = ok && makeRelSite(baseSites[nBase++], s.show, t + 96 + 16 * 1, 0xE8, 5);
+    ok = ok && makeRelSite(baseSites[nBase++], s.page2, t + 96 + 16 * 2, 0xE8, 5);
+    ok = ok && makeRelSite(baseSites[nBase++], s.page4, t + 96 + 16 * 2, 0xE8, 5);
+    ok = ok && makeRelSite(baseSites[nBase++], s.all, t + 96 + 16 * 3, 0xE8, 5);
+    ok = ok && makeRelSite(baseSites[nBase++], s.tear, t, 0xE8, 7);
+    ok = ok && makeRelSite(baseSites[nBase++], s.ui, t + 96, 0xE9, 7);
+
+    rollback::PatchSite phaseBSites[3];
+    size_t nPhaseB = 0;
+    if (fourth) {  // phase b, written after the rest: the fourth build's call, then the setters' entries (inert until one of our builds runs)
+        ok = ok && makeRelSite(phaseBSites[nPhaseB++], s.updBuild, t + 272, 0xE8, 5);
+        ok = ok && makeRelSite(phaseBSites[nPhaseB++], s.setF, t + 272 + 16, 0xE9, 6);
+        ok = ok && makeRelSite(phaseBSites[nPhaseB++], s.setS, t + 272 + 32, 0xE9, 6);
+    }
+    if (!ok || nBase != 13 || (fourth && nPhaseB != 3)) {
+        (void)freeFn(t);
+        if (errOut) *errOut = "thunk out of reach";
+        return false;
+    }
+
+    if (!rollback::SealExecMemoryOrFree(t, kSize, "mapbuild", ops)) {
+        if (errOut) *errOut = "thunk protection";
+        return false;
+    }
+
+    g_uiTramp = reinterpret_cast<Fn4>(tramp);
+    g_showFn = reinterpret_cast<Fn4>(s.showFn);
+    g_pageFn = reinterpret_cast<Fn4>(s.pageFn);
+    g_allFn = reinterpret_cast<Fn4>(s.allFn);
+    g_buildFn = reinterpret_cast<Fn4>(s.build);
+    g_instFn = reinterpret_cast<Fn4>(s.instFn);
+    g_postFn = reinterpret_cast<PostFn>(s.postFn);
+
+    const rollback::RollbackOutcome roBase = rollback::ApplyPatchTransaction(
+        std::span<const rollback::PatchSite>(baseSites, nBase), t, {}, /*liveExposed=*/false, "mapbuild", ops);
+    if (outBaseRo) *outBaseRo = roBase;
+    if (!roBase.applied) {
+        if (roBase.canClearOriginals) {
+            g_uiTramp = g_showFn = g_pageFn = g_allFn = g_buildFn = g_instFn = nullptr;
+            g_postFn = nullptr;
+        }
+        if (errOut) *errOut = "could not write a call site (another mod's hook there?)";
+        return false;
+    }
+
+    if (fourth) {
+        g_setF = reinterpret_cast<SetFFn>(t + 208);
+        g_setS = reinterpret_cast<SetSFn>(t + 240);
+        g_buildLo = s.build;
+        g_buildHi = s.buildEnd;
+        // Phase-b transaction passes codeBase=nullptr so a phase-b failure NEVER frees `t`, which base sites still use.
+        const rollback::RollbackOutcome roB = rollback::ApplyPatchTransaction(
+            std::span<const rollback::PatchSite>(phaseBSites, nPhaseB), /*codeBase=*/nullptr, {}, /*liveExposed=*/false, "mapbuild-b", ops);
+        if (outPhaseBRo) *outPhaseBRo = roB;
+        if (!roB.applied) {
+            if (roB.canClearOriginals) {
+                g_setF = nullptr;
+                g_setS = nullptr;
+                g_buildLo = g_buildHi = nullptr;
+            }
+            fourth = false;
+            if (fourthWhyOut) *fourthWhyOut = "could not write its call site or a setter's entry (another mod's hook there?)";
+        }
+    }
+
+    g_mem = t;
+    g_fourthOn = fourth;
+    return true;
+}
+
 }  // namespace
 
 bool MapIconBuildOnceFind(const GameModule& game, MapIconBuildOnceSites* out)
@@ -1211,122 +1350,16 @@ bool InstallMapIconBuildOnce(bool beforeGameCode)
     MapIconBuildOnceSites s;
     if (!MapIconBuildOnceFind(game, &s))
         return Fail("the old engine's map marker build / interface update not found by their byte patterns (another game version?)");
-    // memory: +0 tear thunk (64), +64 UI trampoline (7 + 14), +96 jmp [rip] stubs, 16 each: UiHook, ShowHook, PageHook,
-    // AllHook, BuildHook, InstHook, PostHook; phase b: +208 float setter trampoline (6 + 14), +240 string setter trampoline,
-    // +272 stubs UpdHook, SetFHook, SetSHook
-    constexpr size_t kSize = 96 + 16 * 7 + 64 + 16 * 3;
-    uint8_t* const t = AllocNearGame(kSize);
-    if (!t) return Fail("no free memory near the game's code");
-    BuildTearThunk(t, reinterpret_cast<const void*>(&Decide), s.resume);
-    uint8_t* const tramp = t + 64;
-    memcpy(tramp, s.ui, 7);
-    const uint8_t jmpAbs[6] = {0xFF, 0x25, 0, 0, 0, 0};
-    memcpy(tramp + 7, jmpAbs, 6);
-    uint8_t* const back = s.ui + 7;
-    memcpy(tramp + 13, &back, 8);
-    void* const hooks[7] = {reinterpret_cast<void*>(&UiHook),    reinterpret_cast<void*>(&ShowHook), reinterpret_cast<void*>(&PageHook),
-                            reinterpret_cast<void*>(&AllHook),   reinterpret_cast<void*>(&BuildHook), reinterpret_cast<void*>(&InstHook),
-                            reinterpret_cast<void*>(&PostHook)};
-    for (int i = 0; i < 7; ++i) {
-        memcpy(t + 96 + 16 * i, jmpAbs, 6);
-        memcpy(t + 96 + 16 * i + 6, &hooks[i], 8);
-    }
-    bool fourth = s.fourth;  // false again if a phase-b site cannot be written
-    if (fourth) {
-        uint8_t* const fn[2] = {s.setF, s.setS};
-        for (int i = 0; i < 2; ++i) {  // the setters' first 6 bytes (push rbx; sub rsp,imm8: no rip-relative operand), then back
-            uint8_t* const tr = t + 208 + 32 * i;
-            memcpy(tr, fn[i], 6);
-            memcpy(tr + 6, jmpAbs, 6);
-            uint8_t* const ret = fn[i] + 6;
-            memcpy(tr + 12, &ret, 8);
-        }
-        void* const hooksB[3] = {reinterpret_cast<void*>(&UpdHook), reinterpret_cast<void*>(&SetFHook), reinterpret_cast<void*>(&SetSHook)};
-        for (int i = 0; i < 3; ++i) {
-            memcpy(t + 272 + 16 * i, jmpAbs, 6);
-            memcpy(t + 272 + 16 * i + 6, &hooksB[i], 8);
-        }
-    }
-    DWORD old;
-    if (!VirtualProtect(t, kSize, PAGE_EXECUTE_READ, &old)) {
-        FreeOwnCode(t);
-        return Fail("thunk protection");
-    }
-    FlushInstructionCache(GetCurrentProcess(), t, kSize);
-    g_uiTramp = reinterpret_cast<Fn4>(tramp);
-    g_showFn = reinterpret_cast<Fn4>(s.showFn);
-    g_pageFn = reinterpret_cast<Fn4>(s.pageFn);
-    g_allFn = reinterpret_cast<Fn4>(s.allFn);
-    g_buildFn = reinterpret_cast<Fn4>(s.build);
-    g_instFn = reinterpret_cast<Fn4>(s.instFn);
-    g_postFn = reinterpret_cast<PostFn>(s.postFn);
-    if (fourth) {
-        g_setF = reinterpret_cast<SetFFn>(t + 208);
-        g_setS = reinterpret_cast<SetSFn>(t + 240);
-        g_buildLo = s.build;
-        g_buildHi = s.buildEnd;
-    }
     g_rec.reserve(1024);
     g_recPrev.reserve(1024);
-    struct Site {
-        uint8_t* at;
-        uint8_t bytes[7];
-        size_t len;
-    } sites[17]{};
-    auto rel = [&](Site& x, uint8_t* at, uint8_t* to, uint8_t op, size_t len) {
-        x.at = at;
-        x.len = len;
-        const int64_t d = to - (at + 5);
-        if (d != static_cast<int32_t>(d)) return false;
-        x.bytes[0] = op;
-        const int32_t r = static_cast<int32_t>(d);
-        memcpy(x.bytes + 1, &r, 4);
-        if (len == 7) x.bytes[5] = 0x66, x.bytes[6] = 0x90;  // nop
-        if (len == 6) x.bytes[5] = 0x90;
-        return true;
-    };
-    // Order: the call sites inside the build and the block first (inert until a window opens), the teardown thunk, the
-    // window's entry last.
-    bool ok = true;
-    int ns = 0;
-    for (int i = 0; i < 4; ++i) ok = ok && rel(sites[ns++], s.inst[i], t + 96 + 16 * 5, 0xE8, 5);
-    ok = ok && rel(sites[ns++], s.post, t + 96 + 16 * 6, 0xE8, 5);
-    ok = ok && rel(sites[ns++], s.buildPage, t + 96 + 16 * 4, 0xE8, 5);
-    ok = ok && rel(sites[ns++], s.buildCur, t + 96 + 16 * 4, 0xE8, 5);
-    ok = ok && rel(sites[ns++], s.show, t + 96 + 16 * 1, 0xE8, 5);
-    ok = ok && rel(sites[ns++], s.page2, t + 96 + 16 * 2, 0xE8, 5);
-    ok = ok && rel(sites[ns++], s.page4, t + 96 + 16 * 2, 0xE8, 5);
-    ok = ok && rel(sites[ns++], s.all, t + 96 + 16 * 3, 0xE8, 5);
-    ok = ok && rel(sites[ns++], s.tear, t, 0xE8, 7);
-    ok = ok && rel(sites[ns++], s.ui, t + 96, 0xE9, 7);
-    const int nBase = ns;
-    if (fourth) {  // phase b, written after the rest: the fourth build's call, then the setters' entries (inert until one of our builds runs)
-        ok = ok && rel(sites[ns++], s.updBuild, t + 272, 0xE8, 5);
-        ok = ok && rel(sites[ns++], s.setF, t + 272 + 16, 0xE9, 6);
-        ok = ok && rel(sites[ns++], s.setS, t + 272 + 32, 0xE9, 6);
+    const char* err = nullptr;
+    const char* fourthWhy = s.fourthWhy;
+    if (!CommitMapIconBuildOncePatch(s, {}, nullptr, nullptr, &err, &fourthWhy)) {
+        return Fail(err ? err : "could not write a call site (another mod's hook there?)");
     }
-    if (!ok || ns != (fourth ? 16 : 13)) {
-        FreeOwnCode(t);
-        return Fail("thunk out of reach");
-    }
-    uint8_t saved[17][7];
-    for (int i = 0; i < ns; ++i) {
-        memcpy(saved[i], sites[i].at, sites[i].len);
-        if (!WriteCode(sites[i].at, std::span<const uint8_t>(sites[i].bytes, sites[i].len))) {
-            if (i >= nBase) {  // a phase-b site: only phase b goes back to the game's bytes; the block's builds keep theirs
-                for (int j = nBase; j < i; ++j) WriteCode(sites[j].at, std::span<const uint8_t>(saved[j], sites[j].len));
-                fourth = false;
-                s.fourthWhy = "could not write its call site or a setter's entry (another mod's hook there?)";
-                break;
-            }
-            for (int j = 0; j < i; ++j) WriteCode(sites[j].at, std::span<const uint8_t>(saved[j], sites[j].len));
-            FreeOwnCode(t);  // start-up: nothing runs it, every site holds the game's bytes again
-            return Fail("could not write a call site (another mod's hook there?)");
-        }
-    }
-    g_mem = t;
+    const bool fourth = g_fourthOn;
+    s.fourthWhy = fourthWhy;
     g_installed = true;
-    g_fourthOn = fourth;
     Log("[mapbuild] installed: map marker build exe+0x%llX (teardown exe+0x%llX, template calls exe+0x%llX..0x%llX), kept within one "
         "interface update exe+0x%llX for its open block (exe+0x%llX / 0x%llX / 0x%llX / 0x%llX)",
         static_cast<unsigned long long>(s.build - game.base), static_cast<unsigned long long>(s.tear - game.base),
@@ -2387,9 +2420,10 @@ int MapIconBuildOnceTestThunk()
     const int32_t rel = static_cast<int32_t>(mem - (caller + 0x1A));
     memcpy(caller + 0x16, &rel, 4);
     if (BuildTearThunk(mem, reinterpret_cast<const void*>(&TestDecide), caller + 0x24) != 0x40) fail |= 1;
-    DWORD old;
-    VirtualProtect(mem, 4096, PAGE_EXECUTE_READ, &old);
-    FlushInstructionCache(GetCurrentProcess(), mem, 4096);
+    if (!rollback::SealExecMemory(mem, 4096)) {
+        VirtualFree(mem, 0, MEM_RELEASE);
+        return 0x40000000;
+    }
     using Caller = uint64_t (*)(uint8_t* parent, uint8_t* menu, uint8_t* out);
     const auto run = reinterpret_cast<Caller>(caller);
     alignas(16) uint8_t parent[0x80] = {};
@@ -2406,6 +2440,297 @@ int MapIconBuildOnceTestThunk()
     t_decide = 1;
     if (run(parent, menu, &out) != 0 || out != 2) fail |= 8;  // keep: resumed past the teardown with rbx = 0
     VirtualFree(mem, 0, MEM_RELEASE);
+    return fail;
+}
+
+const char* MapIconBuildOnceTestRollback()
+{
+    const Fn4 savedUiTramp = g_uiTramp, savedShowFn = g_showFn, savedPageFn = g_pageFn, savedAllFn = g_allFn,
+              savedBuildFn = g_buildFn, savedInstFn = g_instFn;
+    const PostFn savedPostFn = g_postFn;
+    const SetFFn savedSetF = g_setF;
+    const SetSFn savedSetS = g_setS;
+    const uint8_t* const savedBuildLo = g_buildLo;
+    const uint8_t* const savedBuildHi = g_buildHi;
+    uint8_t* const savedMem = g_mem;
+    const bool savedFourthOn = g_fourthOn;
+
+    struct Mock {
+        bool failProtect = false;
+        bool failFlush = false;
+        int failWriteAt = 0;       // 1-based forward write call that fails (writes bytes, returns false)
+        size_t partialBytes = 0;   // 0 = complete write before returning false
+        bool failAllRestore = false;
+        const void* failRestoreAddr = nullptr;
+        bool inReverse = false;
+        int writeCalls = 0;
+        int freeCalls = 0;
+        int tornCalls = 0;
+    };
+    static Mock* s_mock = nullptr;
+    auto protFn = +[](void* a, size_t sz, DWORD prot, DWORD* old) -> BOOL {
+        if (s_mock && s_mock->failProtect) return FALSE;
+        return VirtualProtect(a, sz, prot, old);
+    };
+    auto flushFn = +[](HANDLE h, const void* a, size_t sz) -> BOOL {
+        if (s_mock && s_mock->failFlush) return FALSE;
+        return FlushInstructionCache(h, a, sz);
+    };
+    auto freeFn = +[](void* base) -> BOOL {
+        if (s_mock) ++s_mock->freeCalls;
+        return FreeOwnCode(base);
+    };
+    auto tornFn = +[](const char*, const void*, size_t, void*) {
+        if (s_mock) ++s_mock->tornCalls;
+    };
+    auto writeFn = +[](void* at, std::span<const uint8_t> bytes) -> bool {
+        const int call = s_mock ? ++s_mock->writeCalls : 0;
+        if (s_mock && !s_mock->inReverse && s_mock->failWriteAt > 0 && call == s_mock->failWriteAt) {
+            const size_t n = (s_mock->partialBytes > 0 && s_mock->partialBytes < bytes.size()) ? s_mock->partialBytes : bytes.size();
+            memcpy(at, bytes.data(), n);
+            s_mock->inReverse = true;
+            return false;
+        }
+        if (s_mock && s_mock->inReverse) {
+            if (s_mock->failAllRestore) return false;
+            if (s_mock->failRestoreAddr && at == s_mock->failRestoreAddr) return false;
+        }
+        memcpy(at, bytes.data(), bytes.size());
+        return true;
+    };
+
+    uint8_t* const fakeExe = AllocNearGame(4096);
+    if (!fakeExe) return "mapbuild rollback: alloc failed";
+
+    MapIconBuildOnceSites s{};
+    for (int i = 0; i < 4; ++i) s.inst[i] = fakeExe + static_cast<size_t>(i) * 0x10;
+    s.post = fakeExe + 0x40;
+    s.buildPage = fakeExe + 0x50;
+    s.buildCur = fakeExe + 0x60;
+    s.show = fakeExe + 0x70;
+    s.page2 = fakeExe + 0x80;
+    s.page4 = fakeExe + 0x90;
+    s.all = fakeExe + 0xA0;
+    s.tear = fakeExe + 0xB0;
+    s.ui = fakeExe + 0xC0;
+    s.updBuild = fakeExe + 0xE0;
+    s.setF = fakeExe + 0xF0;
+    s.setS = fakeExe + 0x100;
+    s.showFn = fakeExe + 0x200;
+    s.pageFn = fakeExe + 0x210;
+    s.allFn = fakeExe + 0x220;
+    s.build = fakeExe + 0x230;
+    s.buildEnd = fakeExe + 0x280;
+    s.instFn = fakeExe + 0x290;
+    s.postFn = fakeExe + 0x2A0;
+    s.resume = fakeExe + 0x2B0;
+    s.upd = fakeExe + 0x2C0;
+    s.fourth = true;
+
+    struct SiteRef {
+        uint8_t* at;
+        size_t len;
+        uint8_t orig[7];
+    };
+    const SiteRef baseRefs[13] = {
+        {s.inst[0], 5, {0xE8, 0x01, 0x00, 0x00, 0x00}},
+        {s.inst[1], 5, {0xE8, 0x02, 0x00, 0x00, 0x00}},
+        {s.inst[2], 5, {0xE8, 0x03, 0x00, 0x00, 0x00}},
+        {s.inst[3], 5, {0xE8, 0x04, 0x00, 0x00, 0x00}},
+        {s.post, 5, {0xE8, 0x05, 0x00, 0x00, 0x00}},
+        {s.buildPage, 5, {0xE8, 0x06, 0x00, 0x00, 0x00}},
+        {s.buildCur, 5, {0xE8, 0x07, 0x00, 0x00, 0x00}},
+        {s.show, 5, {0xE8, 0x08, 0x00, 0x00, 0x00}},
+        {s.page2, 5, {0xE8, 0x09, 0x00, 0x00, 0x00}},
+        {s.page4, 5, {0xE8, 0x0A, 0x00, 0x00, 0x00}},
+        {s.all, 5, {0xE8, 0x0B, 0x00, 0x00, 0x00}},
+        {s.tear, 7, {0x48, 0x8B, 0x58, 0x68, 0x48, 0x85, 0xDB}},
+        {s.ui, 7, {0x48, 0x8B, 0xC4, 0x48, 0x89, 0x58, 0x10}},
+    };
+    const SiteRef phaseBRefs[3] = {
+        {s.updBuild, 5, {0xE8, 0x0C, 0x00, 0x00, 0x00}},
+        {s.setF, 6, {0x40, 0x53, 0x48, 0x83, 0xEC, 0x30}},
+        {s.setS, 6, {0x40, 0x53, 0x48, 0x83, 0xEC, 0x20}},
+    };
+
+    auto resetAll = [&]() {
+        for (const SiteRef& r : baseRefs) memcpy(r.at, r.orig, r.len);
+        for (const SiteRef& r : phaseBRefs) memcpy(r.at, r.orig, r.len);
+        g_uiTramp = g_showFn = g_pageFn = g_allFn = g_buildFn = g_instFn = nullptr;
+        g_postFn = nullptr;
+        g_setF = nullptr;
+        g_setS = nullptr;
+        g_buildLo = g_buildHi = nullptr;
+        g_mem = nullptr;
+        g_fourthOn = false;
+    };
+    auto baseAllStock = [&]() {
+        for (const SiteRef& r : baseRefs)
+            if (memcmp(r.at, r.orig, r.len) != 0) return false;
+        return true;
+    };
+    auto baseAllPatched = [&]() {
+        for (const SiteRef& r : baseRefs)
+            if (memcmp(r.at, r.orig, r.len) == 0) return false;
+        return true;
+    };
+    auto phaseBAllStock = [&]() {
+        for (const SiteRef& r : phaseBRefs)
+            if (memcmp(r.at, r.orig, r.len) != 0) return false;
+        return true;
+    };
+
+    const char* fail = nullptr;
+
+    // 0. RX VirtualProtect / FlushInstructionCache failure aborts before any EXE write and frees t
+    for (int mode = 0; mode < 2 && !fail; ++mode) {
+        resetAll();
+        Mock m{};
+        m.failProtect = (mode == 0);
+        m.failFlush = (mode == 1);
+        s_mock = &m;
+        rollback::RollbackOps ops{};
+        ops.protectMem = protFn;
+        ops.flushCache = flushFn;
+        ops.freeCode = freeFn;
+        ops.writeCode = writeFn;
+        ops.onTornInstruction = tornFn;
+        const bool ok = CommitMapIconBuildOncePatch(s, ops);
+        s_mock = nullptr;
+        if (ok || m.writeCalls != 0 || m.freeCalls != 1 || g_uiTramp != nullptr || g_mem != nullptr ||
+            !baseAllStock() || !phaseBAllStock()) {
+            fail = "mapbuild rollback: sealing failure must abort before write, free t, and leave globals null";
+        }
+    }
+
+    // 1. Base-site failure at index k=5 with complete write at index k + failed post-write protect, clean reverse repair -> restores k and 0..k-1, frees t
+    if (!fail) {
+        resetAll();
+        Mock m{};
+        m.failWriteAt = 6;  // 0-based index 5 (s.buildPage)
+        m.partialBytes = 0;
+        s_mock = &m;
+        rollback::RollbackOps ops{};
+        ops.freeCode = freeFn;
+        ops.writeCode = writeFn;
+        ops.onTornInstruction = tornFn;
+        rollback::RollbackOutcome roBase{};
+        const bool ok = CommitMapIconBuildOncePatch(s, ops, &roBase);
+        s_mock = nullptr;
+        if (ok || roBase.failedSite != 5 || roBase.attemptedSites != 6 || !roBase.allRestored ||
+            !roBase.codeFreed || !roBase.canClearOriginals || roBase.tornInstruction || m.freeCalls != 1 ||
+            m.tornCalls != 0 || g_uiTramp != nullptr || g_mem != nullptr || !baseAllStock() || !phaseBAllStock()) {
+            fail = "mapbuild rollback: base failure at index k with clean repair must roll back k and 0..k-1 and free t";
+        }
+    }
+
+    // 2. Base-site failure at index k=5 with complete write + failed reverse write on index 2 -> retains t and base originals
+    if (!fail) {
+        resetAll();
+        Mock m{};
+        m.failWriteAt = 6;  // 0-based index 5 (s.buildPage)
+        m.partialBytes = 0;
+        m.failRestoreAddr = s.inst[2];
+        s_mock = &m;
+        rollback::RollbackOps ops{};
+        ops.freeCode = freeFn;
+        ops.writeCode = writeFn;
+        ops.onTornInstruction = tornFn;
+        rollback::RollbackOutcome roBase{};
+        const bool ok = CommitMapIconBuildOncePatch(s, ops, &roBase);
+        s_mock = nullptr;
+        if (ok || roBase.failedSite != 5 || roBase.attemptedSites != 6 || roBase.allRestored ||
+            roBase.unrestoredSites != 1 || roBase.codeFreed || roBase.canClearOriginals || roBase.tornInstruction ||
+            m.freeCalls != 0 || m.tornCalls != 0 || g_uiTramp == nullptr || g_instFn == nullptr ||
+            memcmp(baseRefs[5].at, baseRefs[5].orig, baseRefs[5].len) != 0 ||
+            memcmp(baseRefs[2].at, baseRefs[2].orig, baseRefs[2].len) == 0 || !phaseBAllStock()) {
+            fail = "mapbuild rollback: base failure with earlier reverse-write failure must retain t and base originals";
+        }
+        if (g_uiTramp) FreeOwnCode(reinterpret_cast<uint8_t*>(g_uiTramp) - 64);
+    }
+
+    // 3. Base-site partial tear + failed repair -> triggers onTornInstruction and retains t
+    if (!fail) {
+        resetAll();
+        Mock m{};
+        m.failWriteAt = 6;
+        m.partialBytes = 2;
+        m.failAllRestore = true;
+        s_mock = &m;
+        rollback::RollbackOps ops{};
+        ops.freeCode = freeFn;
+        ops.writeCode = writeFn;
+        ops.onTornInstruction = tornFn;
+        rollback::RollbackOutcome roBase{};
+        const bool ok = CommitMapIconBuildOncePatch(s, ops, &roBase);
+        s_mock = nullptr;
+        if (ok || roBase.allRestored || !roBase.tornInstruction || m.tornCalls != 1 || m.freeCalls != 0 ||
+            g_uiTramp == nullptr) {
+            fail = "mapbuild rollback: partial base write with failed repair must invoke onTornInstruction and retain t";
+        }
+        if (g_uiTramp) FreeOwnCode(reinterpret_cast<uint8_t*>(g_uiTramp) - 64);
+    }
+
+    // 4. Phase-b failure at phase-b index 1 (s.setF) with complete write -> rolls back ONLY phase-b sites and NEVER frees t
+    if (!fail) {
+        resetAll();
+        Mock m{};
+        m.failWriteAt = 15;  // 13 base writes + 1st phase-b write (updBuild) succeed; 2nd phase-b write (setF) fails after writing
+        m.partialBytes = 0;
+        s_mock = &m;
+        rollback::RollbackOps ops{};
+        ops.freeCode = freeFn;
+        ops.writeCode = writeFn;
+        ops.onTornInstruction = tornFn;
+        rollback::RollbackOutcome roBase{}, roB{};
+        const bool ok = CommitMapIconBuildOncePatch(s, ops, &roBase, &roB);
+        s_mock = nullptr;
+        if (!ok || !roBase.applied || roB.applied || roB.failedSite != 1 || !roB.allRestored || roB.codeFreed ||
+            !roB.canClearOriginals || g_fourthOn || m.freeCalls != 0 || m.tornCalls != 0 ||
+            g_mem == nullptr || g_uiTramp == nullptr || g_setF != nullptr || g_setS != nullptr ||
+            !baseAllPatched() || !phaseBAllStock()) {
+            fail = "mapbuild rollback: phase-b failure must roll back only phase-b sites, keep base active, and never free t";
+        }
+        if (g_mem) FreeOwnCode(g_mem);
+    }
+
+    // 5. Phase-b failure with failed phase-b reverse restore -> preserves g_setF/g_setS, keeps base active, never frees t
+    if (!fail) {
+        resetAll();
+        Mock m{};
+        m.failWriteAt = 15;
+        m.partialBytes = 0;
+        m.failAllRestore = true;
+        s_mock = &m;
+        rollback::RollbackOps ops{};
+        ops.freeCode = freeFn;
+        ops.writeCode = writeFn;
+        ops.onTornInstruction = tornFn;
+        rollback::RollbackOutcome roBase{}, roB{};
+        const bool ok = CommitMapIconBuildOncePatch(s, ops, &roBase, &roB);
+        s_mock = nullptr;
+        if (!ok || !roBase.applied || roB.applied || roB.allRestored || roB.canClearOriginals || g_fourthOn ||
+            m.freeCalls != 0 || m.tornCalls != 0 || g_mem == nullptr || g_setF == nullptr || g_setS == nullptr ||
+            !baseAllPatched()) {
+            fail = "mapbuild rollback: unrestored phase-b failure must keep setter originals intact and never free t";
+        }
+        if (g_mem) FreeOwnCode(g_mem);
+    }
+
+    FreeOwnCode(fakeExe);
+    g_uiTramp = savedUiTramp;
+    g_showFn = savedShowFn;
+    g_pageFn = savedPageFn;
+    g_allFn = savedAllFn;
+    g_buildFn = savedBuildFn;
+    g_instFn = savedInstFn;
+    g_postFn = savedPostFn;
+    g_setF = savedSetF;
+    g_setS = savedSetS;
+    g_buildLo = savedBuildLo;
+    g_buildHi = savedBuildHi;
+    g_mem = savedMem;
+    g_fourthOn = savedFourthOn;
     return fail;
 }
 

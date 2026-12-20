@@ -33,6 +33,7 @@
 // code page is read-execute; its flags dword sits on a separate read-write page (no writable and executable memory).
 // Any mismatch: not installed, one log line.
 #include "common.h"
+#include "../core/rollback_safe.h"
 
 #include <intrin.h>
 
@@ -122,16 +123,6 @@ void WINAPI SleepHook(DWORD ms)
     s.ticks.fetch_add(Qpc() - t0, std::memory_order_relaxed);
 }
 
-bool Redirect(uint8_t* site, uint8_t opcode, const uint8_t* to, size_t len)
-{
-    const int64_t d = to - (site + 5);
-    if (d != static_cast<int32_t>(d)) return false;
-    uint8_t b[6] = {opcode, 0, 0, 0, 0, 0x90};
-    const int32_t r = static_cast<int32_t>(d);
-    memcpy(b + 1, &r, 4);
-    return WriteCode(site, std::span<const uint8_t>(b, len));
-}
-
 // Everything checked, nothing written. Returns false with a reason.
 bool Discover(const GameModule& game, OtFrameTrimDiscovery* d, const char** why)
 {
@@ -172,24 +163,34 @@ bool Discover(const GameModule& game, OtFrameTrimDiscovery* d, const char** why)
     return true;
 }
 
-bool Install(const GameModule& game, OtFrameTrimDiscovery& d, const char** why)
+bool Install(const GameModule& game, OtFrameTrimDiscovery& d, const char** why, bool liveExposed = false)
 {
     if (!Discover(game, &d, why)) return false;
     // Two pages near the game: page 0 code (jmp [rip] to SleepHook at +0, the timer thunk at +32), made read-execute; page 1
     // the thunk's flags dword (read-write).
     uint8_t* const mem = AllocNearGame(2 * kPage);
     if (!mem) { *why = "no memory near the game's code"; return false; }
+    uint8_t* const th = mem + 32;
+    const int64_t dSleep = mem - (d.consumer + kConsSleep + 5);
+    const int64_t dTimer = th - (d.timer + 5);
+    if (dSleep != static_cast<int32_t>(dSleep) || dTimer != static_cast<int32_t>(dTimer)) {
+        FreeOwnCode(mem);
+        *why = "could not patch (out of reach)";
+        return false;
+    }
     const uint8_t jmpAbs[6] = {0xFF, 0x25, 0, 0, 0, 0};
     const void* const hook = reinterpret_cast<void*>(&SleepHook);
     memcpy(mem, jmpAbs, 6);
     memcpy(mem + 6, &hook, 8);
-    uint8_t* const th = mem + 32;
     auto* const flags = reinterpret_cast<volatile LONG*>(mem + kPage);
     *flags = 0;
     size_t k = 0;
+    bool ripOk = true;
     auto b = [&](std::initializer_list<uint8_t> v) { for (const uint8_t x : v) th[k++] = x; };
     auto rip = [&](const volatile void* target, size_t tail) {  // disp32 at k; the instruction ends 4 + tail bytes later
-        const int32_t r = static_cast<int32_t>(reinterpret_cast<const volatile uint8_t*>(target) - (th + k + 4 + tail));
+        const int64_t delta = reinterpret_cast<const volatile uint8_t*>(target) - (th + k + 4 + tail);
+        if (delta != static_cast<int32_t>(delta)) { ripOk = false; return; }
+        const int32_t r = static_cast<int32_t>(delta);
         memcpy(th + k, &r, 4);
         k += 4;
     };
@@ -199,17 +200,40 @@ bool Install(const GameModule& game, OtFrameTrimDiscovery& d, const char** why)
     b({0x48, 0x83, 0xEC, 0x28, 0x48, 0x8D, 0x4C, 0x24, 0x30, 0xFF, 0x15});  // stock: sub rsp,28h; lea rcx,[rsp+30h]; call [QPC]
     rip(RipTarget(d.timer + 9, 2, 6), 0);
     b({0x8B, 0x44, 0x24, 0x30, 0x48, 0x83, 0xC4, 0x28, 0xC3});    // mov eax,[rsp+30h]; add rsp,28h; ret
-    DWORD old;
-    if (!VirtualProtect(mem, kPage, PAGE_EXECUTE_READ, &old)) { *why = "could not make the thunk executable"; return false; }
-    FlushInstructionCache(GetCurrentProcess(), mem, kPage);
+    if (!ripOk) {
+        FreeOwnCode(mem);
+        *why = "could not patch (out of reach)";
+        return false;
+    }
+    if (!rollback::SealExecMemoryOrFree(mem, kPage, "otframe")) {
+        *why = "could not make the thunk executable";
+        return false;
+    }
     g_sleepSlot = d.sleepSlot;
     g_pathObj = d.pathObj;
     g_timerFlags = flags;
     LARGE_INTEGER f;
     QueryPerformanceFrequency(&f);
     g_freq = static_cast<uint64_t>(f.QuadPart);
-    if (!Redirect(d.consumer + kConsSleep, 0xE8, mem, 6) || !Redirect(d.timer, 0xE9, th, 5)) {
-        *why = "could not patch (out of reach or write failed)";
+    uint8_t bSleep[6] = {0xE8, 0, 0, 0, 0, 0x90};
+    const int32_t rSleep = static_cast<int32_t>(dSleep);
+    memcpy(bSleep + 1, &rSleep, 4);
+    uint8_t bTimer[5] = {0xE9, 0, 0, 0, 0};
+    const int32_t rTimer = static_cast<int32_t>(dTimer);
+    memcpy(bTimer + 1, &rTimer, 4);
+    const rollback::PatchSite patchSites[2] = {
+        rollback::PatchSite::MakeCode(d.consumer + kConsSleep, bSleep, sizeof bSleep),
+        rollback::PatchSite::MakeCode(d.timer, bTimer, sizeof bTimer),
+    };
+    const rollback::RollbackOutcome ro = rollback::ApplyPatchTransaction(
+        patchSites, mem, {}, liveExposed, "otframe");
+    if (!ro.applied) {
+        if (ro.canClearOriginals) {
+            g_sleepSlot = nullptr;
+            g_pathObj = nullptr;
+            g_timerFlags = nullptr;
+        }
+        *why = "could not patch (write failed)";
         return false;
     }
     g_installed = true;
@@ -254,7 +278,7 @@ bool InstallOtFrameTrim(bool beforeGameCode, int mode)
     if (!beforeGameCode) { Log("[otframe] OtFrameTrim: start-up only (loaded late here), not installed"); return false; }
     const char* why = "";
     OtFrameTrimDiscovery d{};
-    if (!Install(Game(), d, &why)) {
+    if (!Install(Game(), d, &why, /*liveExposed=*/!beforeGameCode)) {
         Log("[otframe] OtFrameTrim: %s, not installed", why);
         return false;
     }

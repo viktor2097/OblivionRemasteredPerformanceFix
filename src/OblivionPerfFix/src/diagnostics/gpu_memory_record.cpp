@@ -40,6 +40,7 @@
 //
 // Not covered: memory the driver or the runtime allocates for itself (no D3D12 object) and swap-chain buffers (made by DXGI).
 #include "common.h"
+#include "rollback_safe.h"
 
 #include <d3d12.h>
 #include <dxgi1_4.h>
@@ -414,7 +415,9 @@ HRESULT STDMETHODCALLTYPE SetNameHook(ID3D12Object* obj, LPCWSTR name)
 bool Patch(void** vt, int slot, void* hook)
 {
     if (vt[slot] == hook) return true;
-    return WritePointer(&vt[slot], hook);
+    const rollback::PatchSite site = rollback::PatchSite::MakePointer(&vt[slot], hook);
+    return rollback::ApplyPatchTransaction(
+        std::span<const rollback::PatchSite>(&site, 1), nullptr, {}, /*liveExposed=*/true, "gpumem").applied;
 }
 
 // a heap's or resource's class: Release and SetName go through the record (once per vtable)
@@ -716,7 +719,10 @@ HRESULT WINAPI DelayCreateDevice(IUnknown* adapter, D3D_FEATURE_LEVEL fl, REFIID
     // the stock delay-load helper resolved the import and wrote the real function into the slot: keep it, and the hook
     if (g_delaySlot && *g_delaySlot != reinterpret_cast<void*>(&DelayCreateDevice) && InD3d12(*g_delaySlot)) {
         g_delayOrig.store(reinterpret_cast<CreateDeviceFn>(*g_delaySlot), std::memory_order_release);
-        WritePointer(g_delaySlot, reinterpret_cast<void*>(&DelayCreateDevice));
+        const rollback::PatchSite site = rollback::PatchSite::MakePointer(
+            g_delaySlot, reinterpret_cast<void*>(&DelayCreateDevice));
+        (void)rollback::ApplyPatchTransaction(
+            std::span<const rollback::PatchSite>(&site, 1), nullptr, {}, /*liveExposed=*/true, "gpumem-delay");
     }
     AttachResult(hr, ppv, 1);
     return hr;
@@ -1224,15 +1230,26 @@ bool InstallGpuMemoryRecord(const wchar_t* iniPath)
     const GameModule& game = Game();
     int routes = 0;
     if (game.base) {
+        const bool liveExposed = CurrentLoadStage() == LoadStage::Late;
         if (void** slot = FindDelaySlot(game.base, "d3d12.dll", 101, "D3D12CreateDevice")) {
             g_delaySlot = slot;
             g_delayOrig.store(reinterpret_cast<CreateDeviceFn>(*slot));
-            if (WritePointer(slot, reinterpret_cast<void*>(&DelayCreateDevice))) ++routes;
-            else g_delaySlot = nullptr;
+            const rollback::PatchSite delaySite = rollback::PatchSite::MakePointer(
+                slot, reinterpret_cast<void*>(&DelayCreateDevice));
+            const rollback::RollbackOutcome ro = rollback::ApplyPatchTransaction(
+                std::span<const rollback::PatchSite>(&delaySite, 1), nullptr, {}, liveExposed, "gpumem-delay");
+            if (ro.applied) ++routes;
+            else if (ro.canClearOriginals) g_delaySlot = nullptr;
         }
         if (void** slot = FindImportSlot(game.base, "KERNEL32.dll", "GetProcAddress")) {
             g_realGpa = reinterpret_cast<GpaFn>(*slot);
-            if (g_realGpa && WritePointer(slot, reinterpret_cast<void*>(&GpaHook))) ++routes;
+            if (g_realGpa) {
+                const rollback::PatchSite gpaSite = rollback::PatchSite::MakePointer(
+                    slot, reinterpret_cast<void*>(&GpaHook));
+                const rollback::RollbackOutcome ro = rollback::ApplyPatchTransaction(
+                    std::span<const rollback::PatchSite>(&gpaSite, 1), nullptr, {}, liveExposed, "gpumem-gpa");
+                if (ro.applied) ++routes;
+            }
         }
     }
     Log("[gpumem] GpuMemoryRecord on: %s; table of %u entries (%.1f MB), the first %u kept for the session",

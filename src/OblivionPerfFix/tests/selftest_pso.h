@@ -483,6 +483,50 @@ static void Run(const GameModule& game)
     running(false);
     tick();
     PsoPrecompileWatchDriver();
+
+    // NVIDIA warm-cache false-trip fix: 4 "D3D Background Thread"s deserializing warm cached PSOs at 61-200% of one core
+    // must NOT trip the cold-cache guard; real cold caches still trip via sustained saturation (>= 300% for 4 s) or queue >= 1000;
+    // AMD retains the exact 50%/2 s guard.
+    {
+        fresh();
+        PsoPrecompileTestGpuVendor(0x10DE, 4);
+        const double warmSamples[] = {0.71, 0.74, 1.29, 1.55, 2.00, 2.90};
+        for (double c : warmSamples) {
+            PsoPrecompileTestDriverBusy(c);
+            tick();
+        }
+        Check(lastMode == 1 && !now().cold,
+              "NVIDIA warm cache (4 driver threads at 71-290%): cold-cache guard does NOT false-trip, Fast pace stays");
+        for (int i = 0; i < 3; ++i) {
+            PsoPrecompileTestDriverBusy(3.1);
+            tick();
+        }
+        Check(lastMode == 1 && !now().cold,
+              "NVIDIA sustained saturation (3 s at 310%): still Fast until 4 consecutive seconds");
+        PsoPrecompileTestDriverBusy(3.1);
+        tick();
+        Check(lastMode == 0 && now().cold && strstr(now().coldWhy, "driver threads") == now().coldWhy,
+              "NVIDIA sustained saturation (4 s at 310%): trips driver-thread cold-cache guard");
+
+        fresh();
+        PsoPrecompileTestGpuVendor(0x10DE, 4);
+        fakeActive = 1500;
+        tick();
+        Check(lastMode == 0 && now().cold && strstr(now().coldWhy, "queue") == now().coldWhy,
+              "NVIDIA cold cache queue backup (>= 1000): still trips queue cold-cache guard immediately");
+
+        fresh();
+        PsoPrecompileTestGpuVendor(0x1002, 4);
+        PsoPrecompileTestDriverBusy(0.6);
+        tick();
+        Check(lastMode == 1 && !now().cold, "AMD driver threads busy 1 s (60%): still Fast");
+        PsoPrecompileTestDriverBusy(0.6);
+        tick();
+        Check(lastMode == 0 && now().cold && strstr(now().coldWhy, "driver threads") == now().coldWhy,
+              "AMD driver threads busy 2 s (60%): still trips driver-thread guard unchanged");
+        PsoPrecompileTestGpuVendor(-1, -1);
+    }
+
     PsoPrecompileTestStatics(info.batchSize, info.batchTime, info.active);
 
     *info.singleton = nullptr;

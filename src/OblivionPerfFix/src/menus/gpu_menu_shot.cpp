@@ -65,6 +65,7 @@
 // heap), a 1x1 trigger staging texture; modes 2/3 also a 31.6 MB read-back buffer (system memory). SaveThumbnailAsync's
 // read-back for the caches is a full-size staging texture per screenshot, released after its delivery (as for saves).
 #include "common.h"
+#include "rollback_safe.h"
 
 #include <d3d12.h>
 #include <dxgi1_4.h>
@@ -1923,9 +1924,7 @@ uint8_t* MakeThunk(void* target)
     const uint8_t jmpAbs[6] = {0xFF, 0x25, 0, 0, 0, 0};
     memcpy(region, jmpAbs, sizeof jmpAbs);
     memcpy(region + sizeof jmpAbs, &target, sizeof target);
-    DWORD old;
-    VirtualProtect(region, 16, PAGE_EXECUTE_READ, &old);
-    FlushInstructionCache(GetCurrentProcess(), region, 16);
+    if (!rollback::SealExecMemoryOrFree(region, 16, "gpushot")) return nullptr;
     return region;
 }
 
@@ -2057,25 +2056,32 @@ bool InstallGpuMenuShot()
     uint8_t* const thunk = MakeThunk(reinterpret_cast<void*>(&CreateTexHook));
     if (!thunk) { Log("[gpushot] no memory near the game's code: GpuMenuShot unavailable"); return false; }
     const int64_t rel = thunk - (g_sites.createTexCall + 5);
-    if (rel != static_cast<int32_t>(rel)) { Log("[gpushot] thunk out of reach: GpuMenuShot unavailable"); return false; }
+    if (rel != static_cast<int32_t>(rel)) { FreeOwnCode(thunk); Log("[gpushot] thunk out of reach: GpuMenuShot unavailable"); return false; }
     for (int k = 0; k < kJobs; ++k) g_markers[k] = {nullptr, 0, 0};
     // The vtable slot: what is in it at the moment of the write is what we chain to, and it must be the engine's function
     // (another hook there: decline). One atomic compare-exchange of the aligned 8-byte slot.
     {
         void* const current = *g_sites.copySlot;
         if (current != g_sites.copyTexture) {
+            FreeOwnCode(thunk);
             Log("[gpushot] the context vtable's RHICopyTexture slot holds %p, not the engine's function (another hook?): GpuMenuShot unavailable", current);
             return false;
         }
         g_origCopy = reinterpret_cast<CopyTextureFn>(current);
         DWORD old = 0;
-        if (!VirtualProtect(g_sites.copySlot, 8, PAGE_READWRITE, &old)) { Log("[gpushot] vtable slot not writable: GpuMenuShot unavailable"); return false; }
+        if (!VirtualProtect(g_sites.copySlot, 8, PAGE_READWRITE, &old)) { FreeOwnCode(thunk); Log("[gpushot] vtable slot not writable: GpuMenuShot unavailable"); return false; }
         void* const was = InterlockedCompareExchangePointer(g_sites.copySlot, reinterpret_cast<void*>(&CopyTextureHook), current);
-        VirtualProtect(g_sites.copySlot, 8, old, &old);
-        if (was != current) { Log("[gpushot] the vtable slot changed during the write: GpuMenuShot unavailable"); return false; }
+        const BOOL protRestoreOk = VirtualProtect(g_sites.copySlot, 8, old, &old);
+        if (was != current) { FreeOwnCode(thunk); Log("[gpushot] the vtable slot changed during the write: GpuMenuShot unavailable"); return false; }
+        if (protRestoreOk == FALSE) {
+            FreeOwnCode(thunk);
+            Log("[gpushot] vtable slot protection could not be restored: GpuMenuShot unavailable (the vtable slot passes through)");
+            return false;
+        }
     }
     const int32_t rel32 = static_cast<int32_t>(rel);
-    if (!WriteCode(g_sites.createTexCall + 1, std::span<const uint8_t>(reinterpret_cast<const uint8_t*>(&rel32), 4))) {
+    const rollback::PatchSite texSite = rollback::PatchSite::MakeCode(g_sites.createTexCall + 1, &rel32, 4);
+    if (!rollback::ApplyPatchTransaction(std::span<const rollback::PatchSite>(&texSite, 1), thunk, {}, /*liveExposed=*/true, "gpushot").applied) {
         Log("[gpushot] the handler's texture call could not be redirected: GpuMenuShot unavailable (the vtable slot passes through)");
         return false;
     }

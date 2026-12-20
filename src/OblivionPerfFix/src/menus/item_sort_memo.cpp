@@ -32,6 +32,7 @@
 // refuses with a log line: the call sites cannot be written atomically), then live (a switch takes effect at the next
 // list build).
 #include "common.h"
+#include "rollback_safe.h"
 
 #include <atomic>
 #include <cstring>
@@ -210,41 +211,36 @@ bool InstallItemSortMemo(bool beforeGameCode)
     // One jump thunk near the game's code: jmp [rip+0]; dq target (14 bytes).
     uint8_t* const thunks = AllocNearGame(16);
     if (!thunks) return Fail("no free memory near the game's code");
+    // The two condition calls (the window's begin and end are in place: a build only uses the memory after its begin).
+    uint8_t* const sites[2] = {s.healthNew, s.healthList};
+    rollback::PatchSite patchSites[2]{};
+    for (int i = 0; i < 2; ++i) {
+        const int64_t rel = thunks - (sites[i] + 5);
+        if (rel != static_cast<int32_t>(rel)) {
+            FreeOwnCode(thunks);
+            return Fail("thunk out of reach");
+        }
+        uint8_t patch[5]{0xE8};
+        const int32_t rel32 = static_cast<int32_t>(rel);
+        memcpy(patch + 1, &rel32, 4);
+        patchSites[i] = rollback::PatchSite::MakeCode(sites[i], patch, 5);
+    }
     const uint8_t jmp[6] = {0xFF, 0x25, 0, 0, 0, 0};
     void* const target = reinterpret_cast<void*>(&HealthHook);
     memcpy(thunks, jmp, sizeof jmp);
     memcpy(thunks + 6, &target, sizeof target);
-    DWORD old;
-    if (!VirtualProtect(thunks, 16, PAGE_EXECUTE_READ, &old)) {
-        FreeOwnCode(thunks);
+    if (!rollback::SealExecMemoryOrFree(thunks, 16, "sortmemo")) {
         return Fail("thunk protection");
     }
-    FlushInstructionCache(GetCurrentProcess(), thunks, 16);
     g_health = reinterpret_cast<HealthFn>(s.health);
-    // The two condition calls (the window's begin and end are in place: a build only uses the memory after its begin).
-    uint8_t* const sites[2] = {s.healthNew, s.healthList};
-    for (int i = 0; i < 2; ++i) {
-        const int64_t rel = thunks - (sites[i] + 5);
-        bool ok = rel == static_cast<int32_t>(rel);
-        if (ok) {
-            uint8_t patch[5]{0xE8};
-            const int32_t rel32 = static_cast<int32_t>(rel);
-            memcpy(patch + 1, &rel32, 4);
-            ok = WriteCode(sites[i], patch);
-        }
-        if (!ok) {
-            for (int j = 0; j < i; ++j) {  // the sites written so far back to the game's condition function
-                uint8_t back[5]{0xE8};
-                const int32_t r = static_cast<int32_t>(s.health - (sites[j] + 5));
-                memcpy(back + 1, &r, 4);
-                WriteCode(sites[j], back);
-            }
-            FreeOwnCode(thunks);  // start-up: nothing runs it, every site points at the game again
-            g_health = nullptr;
-            return Fail("could not write a call site");
-        }
-        g_sites[i] = sites[i];
+    const rollback::RollbackOutcome outcome = rollback::ApplyPatchTransaction(
+        patchSites, thunks, {}, /*liveExposed=*/!beforeGameCode, "sortmemo");
+    if (!outcome.applied) {
+        if (outcome.canClearOriginals) g_health = nullptr;
+        return Fail("could not write a call site");
     }
+    g_sites[0] = sites[0];
+    g_sites[1] = sites[1];
     g_thunks = thunks;
     g_installed = true;
     Log("[sortmemo] installed: container item list build exe+0x%llX, condition exe+0x%llX remembered per entry for one build "

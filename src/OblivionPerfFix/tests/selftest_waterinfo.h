@@ -12,10 +12,24 @@ namespace wtr {
 inline void WaterInfoSelfTest(const opf::GameModule& game)
 {
     using namespace opf;
-    (void)game;
+    Check(!InstallVtPrimitiveScan(false, 1) && !InstallVtPrimitiveScan(true, 0), "virtual texture mesh flags: no late or unrequested install");
+    Check(TestVtPrimitiveScan(), "virtual texture mesh flags: SSE2 vs scalar, alignment and bounds");
+    Check(!InstallVtPageLookup(false, 1) && !InstallVtPageLookup(true, 0), "virtual texture bookkeeping: no late or unrequested install");
+    Check(TestVtPageLookup(), "virtual texture bookkeeping: native set slots, page unlink and repeated toggles");
+    Check(!InstallWaterCaptureNoDecals(false) && !SetWaterCaptureNoDecals(true),
+          "water decals: no late installation or write before opt-in");
     Check(WaterInfoTestMismatch(), "water info: a mismatching entry or a missing site writes nothing and stays off");
     Check(!InstallWaterCapture(false, true), "water info: refuses to install after game code started");
     if (!Installed(InstallWaterCapture(true, true), "water info: installs before game code (sites found through their callers)")) return;
+    if (Installed(InstallWaterCaptureNoDecals(true), "water decals: verifies the three callers and the Decals bit")) {
+        const auto* mask = game.base + 0x42c50ca;
+        Check(!memcmp(mask, "\xf5\x0b\xfe\xfc", 4) && SetWaterCaptureNoDecals(true),
+              "water decals: clears only bit 10 in the water helper");
+        Check(!InstallWaterCaptureNoDecals(true) && SetWaterCaptureNoDecals(false) &&
+              !memcmp(mask, "\xf5\x0f\xfe\xfc", 4) && SetWaterCaptureNoDecals(true) &&
+              SetWaterCaptureNoDecals(false) && !memcmp(mask, "\xf5\x0f\xfe\xfc", 4),
+              "water decals: refuses reinstallation and restores exact stock instruction");
+    }
     Check(WaterInfoTestPatched(), "water info: render-thread entry detoured (lab: and the game-thread one), FSR3 FX slot, EndFlushResourcesRHI, WaitOcclusionTests and FEnableWaterInfoMeshesScoped hooked");
     const char* why = WaterInfoTestHooks();
     Check(why == nullptr, why ? why : "water info: hooks forward outside the water-info render, skip inside it with the keys on, flags cleared after");

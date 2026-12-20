@@ -28,6 +28,7 @@
 // copies and frees otherwise). The sites are rel32 call retargets to two stubs next to the exe (`jmp [rip] hook`); the
 // hooks switch live (0 = they call the game's constructor, the game's behaviour).
 #include "common.h"
+#include "rollback_safe.h"
 
 
 #include <atomic>
@@ -204,12 +205,15 @@ uint8_t* FindIn(uint8_t* from, size_t len, const Pattern& p)
     return hit;
 }
 
-bool Retarget(uint8_t* call, const uint8_t* to)
+bool Retarget(uint8_t* call, const uint8_t* to, bool liveExposed)
 {
     const int64_t rel = to - (call + 5);
     if (rel != static_cast<int32_t>(rel)) return false;
     const int32_t rel32 = static_cast<int32_t>(rel);
-    return WriteCode(call + 1, std::span<const uint8_t>(reinterpret_cast<const uint8_t*>(&rel32), 4));
+    const rollback::PatchSite site = rollback::PatchSite::MakeCode(call + 1, &rel32, sizeof rel32);
+    return rollback::ApplyPatchTransaction(
+               std::span<const rollback::PatchSite>(&site, 1), nullptr, {}, liveExposed, "slotclick")
+        .applied;
 }
 
 bool Reach(const uint8_t* from, const uint8_t* to)
@@ -344,22 +348,26 @@ bool InstallSlotClickPayloadCopy(bool beforeGameCode)
     if (!region) return Fail("no free memory near the game's code");
     uint8_t* const moveStub = region;
     uint8_t* const emptyStub = region + 16;
-    EmitJump(moveStub, reinterpret_cast<const void*>(&SlotClickMoveHook));
-    EmitJump(emptyStub, reinterpret_cast<const void*>(&SlotClickEmptyHook));
-    DWORD old;
-    VirtualProtect(region, 4096, PAGE_EXECUTE_READ, &old);
-    FlushInstructionCache(GetCurrentProcess(), region, 4096);
     if (!Reach(c1, moveStub) || !Reach(c2, moveStub) || !Reach(c3, moveStub) || !Reach(c4, emptyStub)) {
-        VirtualFree(region, 0, MEM_RELEASE);
+        FreeOwnCode(region);
         return Fail("stubs out of reach");
     }
+    EmitJump(moveStub, reinterpret_cast<const void*>(&SlotClickMoveHook));
+    EmitJump(emptyStub, reinterpret_cast<const void*>(&SlotClickEmptyHook));
+    if (!rollback::SealExecMemoryOrFree(region, 4096, "slotclick"))
+        return Fail("could not make stubs executable");
     g_ctor = reinterpret_cast<CtorFn>(ctor);
-    if (!Retarget(c1, moveStub)) {
-        VirtualFree(region, 0, MEM_RELEASE);  // nothing points into it yet
+    const int32_t c1Rel = static_cast<int32_t>(moveStub - (c1 + 5));
+    const rollback::PatchSite c1Site = rollback::PatchSite::MakeCode(c1 + 1, &c1Rel, 4);
+    const rollback::RollbackOutcome c1Outcome = rollback::ApplyPatchTransaction(
+        std::span<const rollback::PatchSite>(&c1Site, 1), region, {}, /*liveExposed=*/!beforeGameCode, "slotclick");
+    if (!c1Outcome.applied) {
+        if (c1Outcome.canClearOriginals) g_ctor = nullptr;
         return Fail("could not patch the handler's copy");
     }
     // after the first write the others are needed for nothing: a failed later write leaves that site the game's copy
-    const bool ok2 = Retarget(c2, moveStub), ok3 = Retarget(c3, moveStub), ok4 = Retarget(c4, emptyStub);
+    const bool ok2 = Retarget(c2, moveStub, !beforeGameCode), ok3 = Retarget(c3, moveStub, !beforeGameCode),
+               ok4 = Retarget(c4, emptyStub, !beforeGameCode);
     uint8_t* const other = f.other;
     g_sites.copyCtor = ctor;
     g_sites.otherCopyCtor = other;

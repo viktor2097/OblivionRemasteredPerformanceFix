@@ -60,6 +60,7 @@
 // On AMD and Intel nothing changes.
 // Lab builds: FrameRateLimitAtStart=2 only logs what it would do.
 #include "common.h"
+#include "../core/rollback_safe.h"
 
 #include <cstring>
 #include <intrin.h>
@@ -280,26 +281,18 @@ void AbsJump(uint8_t* at, const void* target)
     memcpy(at + sizeof jmp, &target, sizeof target);
 }
 
-bool PatchEntry(uint8_t* fn, uint8_t* stub, bool beforeGameCode)
+rollback::RollbackOutcome PatchEntry(uint8_t* fn, uint8_t* stub, bool beforeGameCode, void* codeBase)
 {
     const int64_t rel = stub - (fn + 5);
-    if (rel != static_cast<int32_t>(rel)) return false;
+    if (rel != static_cast<int32_t>(rel)) {
+        rollback::RollbackOutcome out{};
+        rollback::SafeDeregisterAndFree(codeBase, /*allRestored=*/true, /*liveExposed=*/false, {}, &out, {}, "fpscap");
+        return out;
+    }
     uint8_t insn[5] = {0xE9};
     const int32_t rel32 = static_cast<int32_t>(rel);
     memcpy(insn + 1, &rel32, sizeof rel32);
-    if ((reinterpret_cast<uintptr_t>(fn) & 7) == 0) {
-        auto* q = reinterpret_cast<volatile LONG64*>(fn);
-        DWORD old;
-        if (!CodeSiteProtect(fn, 8, &old)) return false;
-        const LONG64 before = *q;
-        LONG64 after = before;
-        memcpy(&after, insn, sizeof insn);
-        const bool ok = InterlockedCompareExchange64(q, after, before) == before;
-        VirtualProtect(fn, 8, old, &old);
-        FlushInstructionCache(GetCurrentProcess(), fn, 8);
-        return ok;
-    }
-    return beforeGameCode && WriteCode(fn, insn);
+    return rollback::CommitSingleSiteAtomic(fn, kFirstInsns, insn, sizeof insn, beforeGameCode, codeBase, {}, "fpscap");
 }
 
 }  // namespace
@@ -409,17 +402,24 @@ bool InstallFrameCapStart(bool beforeGameCode, int mode)
         Log("[fpscap] no free memory near the game's code: fix not installed");
         return false;
     }
+    const int64_t rel = region - (g_switch + 5);
+    if (rel != static_cast<int32_t>(rel)) {
+        FreeOwnCode(region);
+        Log("[fpscap] stub out of rel32 reach: fix not installed");
+        return false;
+    }
     AbsJump(region, reinterpret_cast<const void*>(&SwitchHook));
     memcpy(region + 0x20, kFirstInsns, sizeof kFirstInsns);
     AbsJump(region + 0x20 + sizeof kFirstInsns, g_switch + sizeof kFirstInsns);
-    DWORD old;
-    VirtualProtect(region, 0x40, PAGE_EXECUTE_READ, &old);
-    FlushInstructionCache(GetCurrentProcess(), region, 0x40);
+    if (!rollback::SealExecMemoryOrFree(region, 0x40, "fpscap")) {
+        return false;
+    }
     g_orig = reinterpret_cast<SwitchFn>(region + 0x20);
     g_freeze = FindFreezeSubsystem();
     g_mode = mode;
-    if (!PatchEntry(g_switch, region, beforeGameCode)) {
-        g_orig = nullptr;
+    const rollback::RollbackOutcome outcome = PatchEntry(g_switch, region, beforeGameCode, region);
+    if (!outcome.applied) {
+        if (outcome.canClearOriginals) g_orig = nullptr;
         Log("[fpscap] could not patch the frame generation switch at exe+0x%llX: fix not installed",
             static_cast<unsigned long long>(g_switch - Game().base));
         return false;

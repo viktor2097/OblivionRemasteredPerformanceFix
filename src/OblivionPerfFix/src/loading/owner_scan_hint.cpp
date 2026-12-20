@@ -29,6 +29,7 @@
 // installed 1 -> 0 live goes back to the game's walk. Lab: 2 = compare (the game's walk runs and its answer is used; the
 // hint's answer is compared; mismatches counted and logged), with the calls timed.
 #include "common.h"
+#include "../core/rollback_safe.h"
 
 #include <atomic>
 #include <intrin.h>
@@ -157,29 +158,33 @@ bool Patch(const Found& f, const char** why)
 {
     uint8_t* const region = AllocNearGame(64);
     if (!region) { *why = "no memory near the game's code"; return false; }
+    uint8_t* const stub = region + 32;
+    const int64_t rel = stub - (f.fn + 5);
+    if (rel != static_cast<int32_t>(rel)) { FreeOwnCode(region); *why = "out of reach"; return false; }
     memcpy(region, f.fn, kPrologue);
     const uint8_t jmpAbs[6] = {0xFF, 0x25, 0, 0, 0, 0};
     memcpy(region + kPrologue, jmpAbs, sizeof jmpAbs);
     uint8_t* const back = f.fn + kPrologue;
     memcpy(region + kPrologue + sizeof jmpAbs, &back, sizeof back);
-    uint8_t* const stub = region + 32;
     memcpy(stub, jmpAbs, sizeof jmpAbs);
     void* const hook = reinterpret_cast<void*>(&ScanHook);
     memcpy(stub + sizeof jmpAbs, &hook, sizeof hook);
-    DWORD old;
-    if (!VirtualProtect(region, 64, PAGE_EXECUTE_READ, &old)) {
-        FreeOwnCode(region);
+    if (!rollback::SealExecMemoryOrFree(region, 64, "ownerhint")) {
         *why = "could not make the stubs executable";
         return false;
     }
-    FlushInstructionCache(GetCurrentProcess(), region, 64);
-    const int64_t rel = stub - (f.fn + 5);
-    if (rel != static_cast<int32_t>(rel)) { FreeOwnCode(region); *why = "out of reach"; return false; }
     g_orig = reinterpret_cast<ScanFn>(region);
     uint8_t bytes[5] = {0xE9};
     const int32_t rel32 = static_cast<int32_t>(rel);
     memcpy(bytes + 1, &rel32, 4);
-    if (!WriteCode(f.fn, bytes)) { *why = "could not write the entry"; return false; }
+    const rollback::PatchSite site = rollback::PatchSite::MakeCode(f.fn, bytes, sizeof bytes);
+    const rollback::RollbackOutcome ro = rollback::ApplyPatchTransaction(
+        std::span<const rollback::PatchSite>(&site, 1), region, {}, /*liveExposed=*/false, "ownerhint");
+    if (!ro.applied) {
+        if (ro.canClearOriginals) g_orig = nullptr;
+        *why = "could not write the entry";
+        return false;
+    }
     return true;
 }
 

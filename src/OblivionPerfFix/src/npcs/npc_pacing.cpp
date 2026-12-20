@@ -72,6 +72,7 @@
 // Every site is found by byte pattern or as the only .rdata slot holding a matched function; offsets are read from
 // the matched code where they vary; the fix stays off with a log line if anything does not match.
 #include "common.h"
+#include "rollback_safe.h"
 
 #include <algorithm>
 #include <atomic>
@@ -263,6 +264,68 @@ constexpr char kFadeTick[] =
 constexpr size_t kFadeStateAt = 15, kFadeValueAt = 49, kFadeOwnerAt = 94, kFadeClassCallAt = 107, kFadeCompAt = 153,
                  kFadeFloorAt = 170;
 
+// Parallel animation evaluation deferral patterns (build 19115871 addresses in comments).
+// USkeletalMeshComponent::HandleExistingParallelEvaluationTask (exe+0x307BC40):
+//   cmp qword [rcx+0DC0h],0; ... call FTaskGraphInterface::Get; mov r8d,1; lea rdx,[rbx+0DC0h]; call WaitUntilTaskCompletes;
+//   call [rax+0BD0h] (CompleteParallelAnimationEvaluation)
+constexpr char kHandleAnimTask[] =
+    "48 89 5C 24 08 48 89 74 24 10 57 48 83 EC 20 48 83 B9 ?? ?? 00 00 00 41 0F B6 F0 48 8B D9 74 ?? 84 D2 74 ?? "
+    "E8 ?? ?? ?? ?? 41 B8 01 00 00 00 48 8D 93 ?? ?? 00 00 48 8B C8 E8 ?? ?? ?? ?? 48 8B 03 40 0F B6 D6 48 8B CB FF 90 ?? ?? 00 00";
+constexpr size_t kHandleAnimOff1 = 0x12, kHandleTaskGraphCall = 0x24, kHandleAnimOff2 = 0x32, kHandleWaitCall = 0x39,
+                 kHandleCompleteSlot = 0x4A;
+// USkeletalMeshComponent::InitAnim (exe+0x307BF10, wait block at exe+0x307C001): cross-checks +0xDC0, Get, Wait, +0xBD0
+constexpr char kInitAnimTaskWait[] =
+    "4C 89 7C 24 20 48 39 AF ?? ?? 00 00 74 ?? E8 ?? ?? ?? ?? 41 B8 01 00 00 00 48 8D 97 ?? ?? 00 00 48 8B C8 E8 ?? ?? ?? ?? "
+    "48 8B 07 B2 01 48 8B CF FF 90 ?? ?? 00 00";
+constexpr size_t kInitAnimOff1 = 0x08, kInitTaskGraphCall = 0x0E, kInitAnimOff2 = 0x1C, kInitWaitCall = 0x23,
+                 kInitCompleteSlot = 0x32;
+// UAnimInstance::PerformLinkedLayerOverlayOperation (exe+0x2E32530, wait block at exe+0x2E325DA):
+//   IsA(Outer, USkeletalMeshComponent::StaticClass() exe+0x3078300) && IsInGameThread() -> HandleExistingParallelEvaluationTask
+constexpr char kOverlayAnimWait[] =
+    "49 8B 5E 20 48 85 DB 74 ?? E8 ?? ?? ?? ?? 48 8B 53 10 4C 8D 40 30 48 63 40 38 3B 42 38 7F ?? 48 8B C8 48 8B 42 30 "
+    "4C 39 04 C8 75 ?? E8 ?? ?? ?? ?? 84 C0 74 ?? 49 8B 46 20 41 B0 01 48 85 C0 49 8B CC 41 0F B6 D0 48 0F 45 C8 E8";
+constexpr size_t kOverlaySkelClassCall = 0x09, kOverlayHandleCall = 0x4A;
+// AVPairedCharacter ctor (exe+0x4847DA0): registers HeadMesh [+0xEF8] and BodyMesh [+0x748] on AppearancePairingComponent [+0xF58]
+// preceded at -0x20 by call UVCharacterAppearancePairingComponent::StaticClass() (exe+0x4626C10); mov r9,rax
+constexpr char kPairedCharMeshes[] =
+    "48 8B 97 ?? ?? 00 00 45 33 C0 48 8B C8 48 89 87 ?? ?? 00 00 E8 ?? ?? ?? ?? 48 8B 97 ?? ?? 00 00 45 33 C0 48 8B 8F ?? ?? 00 00 E8";
+constexpr size_t kPairedAppearClassBack = 0x20, kPairedHeadMeshOff = 0x03, kPairedAppearComp1 = 0x10, kPairedRegHeadCall = 0x14,
+                 kPairedBodyMeshOff = 0x1C, kPairedAppearComp2 = 0x26, kRegHeadWeakOff = 0x14, kRegHeadClassCall = 0x2D;
+// Stage B head mesh apply (exe+0x48B98C0): lea r14,[rcx+0E4h]; ... call FWeakObjectPtr::Get (exe+0x1126290)
+constexpr char kStageBHeadMesh[] =
+    "40 55 53 57 41 56 41 57 48 8D 6C 24 C9 48 81 EC A0 00 00 00 4C 8D B1 ?? ?? 00 00 48 8B D9 49 8B CE 49 8B F8 4C 8B FA E8";
+constexpr size_t kStageBHeadWeakOff = 0x17, kStageBWeakGetCall = 0x27;
+// Stage B (exe+0x48B98C0) post-SetSkeletalMesh block at +0x72 (exe+0x48B9946):
+//   HeadMesh->GetPostProcessInstance() (+0x940 via exe+0x3078020) != nullptr ->
+//   PostProcessAnimInstance->BlueprintLinkedAnimationLayersInitialized() (call exe+0x2E17930 at exe+0x48B996E).
+// Directly after SetSkeletalMesh(mesh, true) dispatched a fresh parallel eval task into [HeadMesh+0xDC0],
+// this immediate redundant re-call blocks GT inside PerformLinkedLayerOverlayOperation -> HandleExistingParallelEvaluationTask.
+constexpr char kStageBPostProcBlock[] =
+    "49 8B CE E8 ?? ?? ?? ?? 48 8B C8 E8 ?? ?? ?? ?? 48 85 C0 74 18 "
+    "49 8B CE E8 ?? ?? ?? ?? 48 8B C8 E8 ?? ?? ?? ?? 48 8B C8 E8 ?? ?? ?? ??";
+constexpr size_t kStageBBlkWeak1 = 3, kStageBBlkGetPost1 = 11, kStageBBlkWeak2 = 24, kStageBBlkGetPost2 = 32,
+                 kStageBBlkLayersCall = 40;
+// UAnimInstance::BlueprintLinkedAnimationLayersInitialized (exe+0x2E17930) wrapper verification
+constexpr char kLayersWrapperBody[] =
+    "48 89 5C 24 08 57 48 83 EC 20 48 8B 01 48 8B F9 48 8B 15 ?? ?? ?? ?? 48 8B 98 68 02 00 00 E8 ?? ?? ?? ?? "
+    "45 33 C0 48 8B D0 48 8B CF 48 8B C3";
+constexpr size_t kLayersWrapFnameAt = 16, kLayersWrapFindFnAt = 30;
+// UAnimInstance::InitializeAnimation tail (exe+0x2E2FEA1): references the exact same FName global (exe+0x9244FF0)
+// and FindFunctionChecked (exe+0x10EFEF0), confirming InitAnim already ran this event before dispatching the parallel task.
+constexpr char kInitAnimLayersTail[] =
+    "48 8B CF 48 8B 15 ?? ?? ?? ?? 48 8B 98 68 02 00 00 E8 ?? ?? ?? ?? 45 33 C0 48 8B D0 48 8B CF 48 8B C3 "
+    "48 8B 5C 24 48 48 8B 74 24 50 48 83 C4 30 5F 48 FF E0";
+constexpr size_t kInitTailFnameAt = 3, kInitTailFindFnAt = 17;
+constexpr size_t kRegHeadWeakSetCall = 0x18;  // regHead (exe+0x48AD800)+0x18: call FWeakObjectPtr::operator= (exe+0x1125C20)
+// UObjectBase::ObjectFlags (+0x08) & InternalIndex (+0x0C):
+// Shipping PE verified: ConditionalBeginDestroy (exe+0x108CF93) sets 0x00008000u (RF_BeginDestroyed),
+// FinishDestroy (exe+0x108CFD3) sets 0x00010000u (RF_FinishDestroyed); also retain 0x60000000u usability bits.
+constexpr uint32_t kObjFlagsOff = 0x08;
+constexpr uint32_t kObjInternalIndexOff = 0x0C;
+constexpr uint32_t kRfBeginDestroyed = 0x00008000u;
+constexpr uint32_t kRfFinishDestroyed = 0x00010000u;
+constexpr uint32_t kRfDestroyed = 0x60000000u | kRfBeginDestroyed | kRfFinishDestroyed;
+
 // ---- types ----
 using RunSessionFn = uint8_t (*)(void* manager, int32_t key);
 using HandlerEndFn = void (*)(void* manager, void* tag, uint64_t a3, uint64_t a4);
@@ -275,6 +338,8 @@ using ExecFn = void (*)(void* inst);
 using DtorFn = void* (*)(void* inst, uint32_t flags);
 using CopyCtorFn = void* (*)(void* dst, const void* src);
 using WeakGetFn = void* (*)(const void* weak);
+using WeakSetFn = void (*)(void* weak, const void* obj);
+using StageBLayersFn = void (*)(uint8_t* postProc);
 using GetWorldFn = void* (*)(void* engine, void* possible);
 using GetPcFn = void* (*)(void* context, int32_t index);
 using GetPawnFn = void* (*)(void* pc);
@@ -306,6 +371,8 @@ struct Entry {
     bool distant;
     bool fadeHeld;    // PacingFadeAware: waits because its actor is still invisible in its spawn fade-in
     uint64_t gateFrom;  // PacingBaseGate: the frame the gate first held it where the budget alone would have run it (0 = never)
+    bool animDeferred;  // deferred because the character's mesh had an in-flight parallel anim evaluation task
+    uint64_t animDeferSlot;  // (frame << 1) | post of last deferral count (prevents double-counting in one replay)
 };
 constexpr size_t kFifoCap = 1024;
 
@@ -318,6 +385,7 @@ struct Stats {
     std::atomic<uint64_t> flowLongWaits{};  // (c) waits past kMaxFlowWait while the queue progressed
     std::atomic<uint64_t> leanDrains{}, leanKept{};  // PacingLeanFlowDrain: bound drains of the main queue only, delegates kept
     std::atomic<uint64_t> flowLoadHeld{}, flowLagHeld{};  // PacingFlowProgress: held frames past 3 for a create's loads / with older OT frames owed
+    std::atomic<uint64_t> flowPaceDefers{}, flowPaceSlices{};  // cell level flows deferred off NPC/flow frames or 3ms-sliced natively
     std::atomic<uint64_t> guard[5]{};  // frames not deferring: session, travel, menu/loading, ring, player
     // PacingBaseGate (per stats interval): units held, how long, how they were released; frames with a fit release and
     // how far their real busy time ended from the prediction
@@ -327,6 +395,12 @@ struct Stats {
     // show), released by a key-0 unit queued behind them; the oldest age (frames since queued) a held unit ran at
     std::atomic<uint64_t> gateCalm{}, gateTurned{}, gateKey0{}, gateAgeMax{}, gateFit{}, gateAgeMaxUs{};
     std::atomic<uint64_t> gateFloorTicks{}, gateFloorActors{}, gateFloorMax{};  // gate2 fade hold: ticks held, actors, longest (frames)
+    std::atomic<uint64_t> animBusyDeferred{}, animBusyFallbackBound{};  // queue-level deferral counters
+    std::atomic<uint64_t> animBusyChecked{}, animBusyHits{};            // queue-level check & hit diagnostics
+    std::atomic<uint64_t> animSlotDirect{}, animSlotBody{}, animSlotHead{}, animSlotWeakHead{};
+    // Stage-B (exe+0x48B996E) post-SetSkeletalMesh BlueprintLinkedAnimationLayersInitialized deferral counters
+    std::atomic<uint64_t> stageBChecked{}, stageBDeferred{}, stageBSelected{}, stageBExecuted{}, stageBFlushed{},
+        stageBSkippedAtDispatch{}, stageBRequeued{}, stageBStale{}, stageBFallback{};
 };
 
 void AtomicMax(std::atomic<uint64_t>& a, uint64_t v)
@@ -353,6 +427,9 @@ struct State {
     uint8_t* postTickReturn = nullptr;
     uint8_t* flowReturn[2] = {};   // the flow runner's RunSession calls (none found: flows drain the queue as before)
     ChooseWriterFn chooseWriter = nullptr;
+    uint8_t* flowTimeLimitFlag = nullptr;  // Altar's native FlowSession::RunOneCommand 3 ms time-slice flag (exe+0x92CE740)
+    uint8_t* flowSetFlagFn = nullptr;      // PairingManager::SetFlowTimeBudgetEnabled (vt+0x98)
+    uint8_t* flowRunOneCmdFn = nullptr;    // FlowSession::RunOneCommand (exe+0x4590E60)
     uint8_t** tes = nullptr;
     RunSessionFn origRun = nullptr;
     HandlerEndFn origEnd = nullptr;
@@ -460,6 +537,13 @@ struct State {
     bool endHeld = false;     // the last frame's reverse end command was held: no new OT frame can be posted (S stays)
     int heldFrames = 0;       // frames in a row whose end command was held
     int flowLogs = 0;
+    // Cell level-flow anti-stacking + native 3 ms time-slicing state (game thread)
+    uint64_t flowFrameUs = 0;
+    bool flowDeferredThisFrame = false;
+    bool flowSlicedThisFrame = false;
+    int flowDeferStreak = 0;
+    int flowSliceStreak = 0;
+    bool testFlowSlice = false;
     // frame slack (from the frame-rate cap's sleep)
     uint64_t lastPaceEnd = 0;
     double busyUs = 0;        // decaying max of the GT's busy time per frame without our units
@@ -470,6 +554,43 @@ struct State {
     StaticClassFn fadeClass = nullptr;
     uint32_t fadeState = 0, fadeValue = 0, fadeOwner = 0, fadeComp = 0, fadeFloor = 0;
     bool fadeFound = false;
+    // Parallel anim-eval task check + Stage-B deferral (discovered dynamically & cross-checked from PE)
+    bool animBusyFound = false;
+    uint32_t animTaskOff = 0;         // USkeletalMeshComponent::ParallelAnimationEvaluationTask (+0xDC0)
+    uint32_t bodyMeshOff = 0;         // AVPairedCharacter::MainSkeletalMeshComponent UPROPERTY TObjectPtr (+0x748)
+    uint32_t headMeshOff = 0;         // AVPairedCharacter::HumanoidHeadComponent UPROPERTY TObjectPtr (+0xEF8)
+    uint32_t appearCompOff = 0;       // AVPairedCharacter::CharacterAppearancePairingComponent UPROPERTY TObjectPtr (+0xF58)
+    uint32_t appearHeadWeakOff = 0;   // UVCharacterAppearancePairingComponent head mesh FWeakObjectPtr (+0xE4)
+    uint32_t postProcAnimOff = 0;     // USkeletalMeshComponent::PostProcessAnimInstance UPROPERTY TObjectPtr (+0x940)
+    uint8_t* handleAnimTaskFn = nullptr;
+    uint8_t* initAnimWaitAt = nullptr;
+    uint8_t* overlayAnimWaitAt = nullptr;
+    uint8_t* pairedCharCtorAt = nullptr;
+    uint8_t* stageBHeadAt = nullptr;
+    uint8_t* stageBLayersCallSite = nullptr;  // exe+0x48B996E: call BlueprintLinkedAnimationLayersInitialized (exe+0x2E17930)
+    uint8_t* getPostProcFn = nullptr;         // exe+0x3078020: mov rax,[rcx+0x940]; ret
+    uint8_t* initAnimLayersTailAt = nullptr;  // exe+0x2E2FEA1: InitializeAnimation tail cross-check
+    StageBLayersFn stageBLayersOrig = nullptr;
+    WeakSetFn weakSet = nullptr;              // exe+0x1125C20: FWeakObjectPtr::operator=(UObject*)
+    // Native GUObjectArray runtime globals extracted from FWeakObjectPtr::Get (exe+0x1126290) & cross-checked with weakSet
+    uint8_t* const* const* uobjObjects = nullptr;  // &GUObjectArray.ObjObjects.Objects (exe+0x9112A70)
+    const int32_t* uobjNumElements = nullptr;      // &GUObjectArray.ObjObjects.NumElements (exe+0x9112A84)
+    uint32_t uobjUnusableMask = 0;                 // FUObjectItem::Flags unusable mask (0x30200000u)
+    bool stageBFound = false;
+    bool stageBHookTried = false;
+    bool stageBHooked = false;
+    static constexpr size_t kStageBPendingCap = 256;
+    static constexpr uint64_t kStageBMaxDelayFrames = 2;
+    struct StageBPending {
+        uint64_t postProcWeak = 0;  // FWeakObjectPtr<UAnimInstance>
+        uint64_t meshWeak = 0;      // FWeakObjectPtr<USkeletalMeshComponent>
+        uint64_t sinceFrame = 0;
+    };
+    StageBPending stageBPending[kStageBPendingCap] = {};
+    size_t stageBPendingN = 0;
+    StaticClassFn skeletalMeshClass = nullptr;  // USkeletalMeshComponent::StaticClass() (exe+0x3078300)
+    StaticClassFn appearCompClass = nullptr;    // UVCharacterAppearancePairingComponent::StaticClass() (exe+0x4626C10)
+    bool (*testAnimBusy)(int type, const uint8_t* inst, uintptr_t key) = nullptr;  // self-test override
     bool lastFadeHeld = false;           // set by ResolveDelegate
     std::atomic<uint64_t> fadeHeldUnits{0}, fadeReleased{0};  // per stats interval: units held as fade-hidden, heads released
                                                               // by the re-check (game thread; read and reset by the monitor)
@@ -662,8 +783,40 @@ bool FindPairing(const GameModule& game)
             g.flowReturn[0] = calls[0] + kFlowRunReturn;
             g.flowReturn[1] = calls[1] + kFlowRunReturn;
             g.chooseWriter = reinterpret_cast<ChooseWriterFn>(writer);
-            Log("[pacing] level flows: runner exe+0x%X, RunSession calls return to exe+0x%X / exe+0x%X, writer session exe+0x%X",
-                rva(runner), rva(g.flowReturn[0]), rva(g.flowReturn[1]), rva(writer));
+            // Discover Altar's native FlowSession::RunOneCommand 3 ms time-slice flag by cross-checking
+            // PairingManager vtable +0x98 (SetFlowTimeBudgetEnabled) against FlowSession::RunOneCommand's flag test.
+            g.flowTimeLimitFlag = nullptr;
+            g.flowSetFlagFn = nullptr;
+            g.flowRunOneCmdFn = nullptr;
+            void** const setSlot = g.runSessionSlot + ((0x98 - 0x70) / sizeof(void*));
+            if (game.rdata.Contains(setSlot)) {
+                auto* const setFn = static_cast<uint8_t*>(*setSlot);
+                static constexpr char kSetFlowFlag[] = "88 15 ?? ?? ?? ?? C3";
+                static constexpr char kFlowRunOne[] = "40 53 48 83 EC 30 80 3D ?? ?? ?? ?? 00 48 8B D9 74";
+                if (game.text.Contains(setFn) && MatchesAt(setFn, ParsePattern(kSetFlowFlag))) {
+                    uint8_t* const flagA = RipTarget(setFn, 2, 6);
+                    if (game.data.Contains(flagA)) {
+                        const auto roHits = FindAll(game.text, ParsePattern(kFlowRunOne));
+                        uint8_t* matchedRo = nullptr;
+                        int matchedN = 0;
+                        for (uint8_t* h : roHits) {
+                            if (RipTarget(h + 6, 2, 7) == flagA) {
+                                matchedRo = h;
+                                ++matchedN;
+                            }
+                        }
+                        if (matchedN == 1) {
+                            g.flowTimeLimitFlag = flagA;
+                            g.flowSetFlagFn = setFn;
+                            g.flowRunOneCmdFn = matchedRo;
+                        }
+                    }
+                }
+            }
+            Log("[pacing] level flows: runner exe+0x%X, RunSession calls return to exe+0x%X / exe+0x%X, writer session exe+0x%X, "
+                "native 3ms slice flag %s (exe+0x%X)",
+                rva(runner), rva(g.flowReturn[0]), rva(g.flowReturn[1]), rva(writer),
+                g.flowTimeLimitFlag ? "found" : "off", g.flowTimeLimitFlag ? rva(g.flowTimeLimitFlag) : 0u);
         } else Log("[pacing] level flow runner not recognised (%d calls): flows drain the queue as before", n);
     } else Log("[pacing] level flow runner not found: flows drain the queue as before");
     Log("[pacing] pairing: RunSession exe+0x%X (slot exe+0x%X), Handler_End exe+0x%X, session vtable exe+0x%X, "
@@ -846,6 +999,177 @@ bool FindFade(const GameModule& game)
     return true;
 }
 
+// Dynamically discover and cross-check ParallelAnimationEvaluationTask (+0xDC0), AVPairedCharacter mesh offsets,
+// GUObjectArray / FWeakObjectPtr::operator= lifetime validator, and Stage-B PostProcessAnimInstance layers call site (exe+0x48B996E).
+// Fail-closed: if any pattern or cross-check disagrees, anim-eval deferral stays off and the rest of pacing works identically.
+bool FindAnimEvalBusy(const GameModule& game)
+{
+    g.animBusyFound = false;
+    g.stageBFound = false;
+    g.animTaskOff = g.bodyMeshOff = g.headMeshOff = g.appearCompOff = g.appearHeadWeakOff = g.postProcAnimOff = 0;
+    g.handleAnimTaskFn = g.initAnimWaitAt = g.overlayAnimWaitAt = g.pairedCharCtorAt = g.stageBHeadAt = nullptr;
+    g.stageBLayersCallSite = g.getPostProcFn = g.initAnimLayersTailAt = nullptr;
+    g.stageBLayersOrig = nullptr;
+    g.weakSet = nullptr;
+    g.uobjObjects = nullptr;
+    g.uobjNumElements = nullptr;
+    g.uobjUnusableMask = 0;
+    g.skeletalMeshClass = g.appearCompClass = nullptr;
+    if (!g.fadeFound || !g.fadeClass || !g.weakGet) {
+        Log("[pacing] anim-eval deferral: requires fade class and weak-pointer Get: off");
+        return false;
+    }
+    const auto hHits = FindAll(game.text, ParsePattern(kHandleAnimTask));
+    const auto iHits = FindAll(game.text, ParsePattern(kInitAnimTaskWait));
+    const auto oHits = FindAll(game.text, ParsePattern(kOverlayAnimWait));
+    const auto pHits = FindAll(game.text, ParsePattern(kPairedCharMeshes));
+    const auto sHits = FindAll(game.text, ParsePattern(kStageBHeadMesh));
+    if (hHits.size() != 1 || iHits.size() != 1 || oHits.size() != 1 || pHits.size() != 1 || sHits.size() != 1) {
+        Log("[pacing] anim-eval deferral patterns not unique (%zu/%zu/%zu/%zu/%zu): off",
+            hHits.size(), iHits.size(), oHits.size(), pHits.size(), sHits.size());
+        return false;
+    }
+    uint8_t* const h = hHits[0];
+    uint8_t* const ia = iHits[0];
+    uint8_t* const ov = oHits[0];
+    uint8_t* const pc = pHits[0];
+    uint8_t* const sb = sHits[0];
+    const uint32_t animOff = Disp32(h + kHandleAnimOff1);
+    const uint32_t animOff2 = Disp32(h + kHandleAnimOff2);
+    const uint32_t initOff1 = Disp32(ia + kInitAnimOff1);
+    const uint32_t initOff2 = Disp32(ia + kInitAnimOff2);
+    const uint32_t compSlot = Disp32(h + kHandleCompleteSlot);
+    uint8_t* const tgGet = RipTarget(h + kHandleTaskGraphCall, 1, 5);
+    uint8_t* const waitFn = RipTarget(h + kHandleWaitCall, 1, 5);
+    uint8_t* const skelCls = RipTarget(ov + kOverlaySkelClassCall, 1, 5);
+    if (animOff < 0x400 || animOff >= 0x1000 || (animOff % 8) != 0 || animOff != animOff2 || animOff != initOff1 || animOff != initOff2 ||
+        RipTarget(ia + kInitTaskGraphCall, 1, 5) != tgGet || RipTarget(ia + kInitWaitCall, 1, 5) != waitFn ||
+        Disp32(ia + kInitCompleteSlot) != compSlot || RipTarget(ov + kOverlayHandleCall, 1, 5) != h ||
+        !game.text.Contains(skelCls)) {
+        Log("[pacing] anim-eval deferral: task offset or cross-check mismatch: off");
+        return false;
+    }
+    const uint32_t headOff = Disp32(pc + kPairedHeadMeshOff);
+    const uint32_t appearOff = Disp32(pc + kPairedAppearComp1);
+    const uint32_t bodyOff = Disp32(pc + kPairedBodyMeshOff);
+    const uint32_t appearOff2 = Disp32(pc + kPairedAppearComp2);
+    uint8_t* const regHead = RipTarget(pc + kPairedRegHeadCall, 1, 5);
+    uint8_t* const appearClsCall = pc - kPairedAppearClassBack;
+    if (appearOff != appearOff2 || headOff < 0x100 || headOff >= 0x1000 || (headOff % 8) != 0 || bodyOff < 0x100 || bodyOff >= 0x1000 ||
+        (bodyOff % 8) != 0 || appearOff < 0x100 || appearOff >= 0x1000 || (appearOff % 8) != 0 || !game.text.Contains(regHead) ||
+        !game.text.Contains(regHead + 0x40) || !game.text.Contains(appearClsCall) || appearClsCall[0] != 0xE8 ||
+        appearClsCall[5] != 0x4C || appearClsCall[6] != 0x8B || appearClsCall[7] != 0xC8) {
+        Log("[pacing] anim-eval deferral: AVPairedCharacter mesh layout not recognised: off");
+        return false;
+    }
+    uint8_t* const appearCls = RipTarget(appearClsCall, 1, 5);
+    const uint32_t headWeakOff = Disp32(sb + kStageBHeadWeakOff);
+    if (!game.text.Contains(appearCls) || headWeakOff < 0x40 || headWeakOff >= 0x400 || (headWeakOff % 4) != 0 ||
+        regHead[kRegHeadWeakOff - 3] != 0x48 || regHead[kRegHeadWeakOff - 2] != 0x81 || regHead[kRegHeadWeakOff - 1] != 0xC1 ||
+        Disp32(regHead + kRegHeadWeakOff) != headWeakOff || regHead[kRegHeadClassCall] != 0xE8 ||
+        RipTarget(regHead + kRegHeadClassCall, 1, 5) != reinterpret_cast<uint8_t*>(g.fadeClass) ||
+        RipTarget(sb + kStageBWeakGetCall, 1, 5) != reinterpret_cast<uint8_t*>(g.weakGet)) {
+        Log("[pacing] anim-eval deferral: Stage B / RegisterHeadMesh cross-check failed: off");
+        return false;
+    }
+    // Cross-check FWeakObjectPtr::operator= (regHead+0x18 -> exe+0x1125C20) and GUObjectArray layout inside FWeakObjectPtr::Get
+    // (g.weakGet exe+0x1126290) so every traversed UObject pointer is validated against the engine's live GUObjectArray.
+    uint8_t* const wg = reinterpret_cast<uint8_t*>(g.weakGet);
+    if (!game.text.Contains(wg) || !game.text.Contains(wg + 0x50) || regHead[kRegHeadWeakSetCall] != 0xE8) {
+        Log("[pacing] anim-eval deferral: weak-pointer Get/Set bounds invalid: off");
+        return false;
+    }
+    uint8_t* const weakSet = RipTarget(regHead + kRegHeadWeakSetCall, 1, 5);
+    if (!game.text.Contains(weakSet) || !game.text.Contains(weakSet + 0x30) ||
+        weakSet[0x0E] != 0x8B || weakSet[0x0F] != 0x52 || weakSet[0x10] != static_cast<uint8_t>(kObjInternalIndexOff) ||
+        weakSet[0x13] != 0x48 || weakSet[0x14] != 0x8D || weakSet[0x15] != 0x0D || weakSet[0x1A] != 0xE8 ||
+        wg[0x0F] != 0x3B || wg[0x10] != 0x05 || wg[0x24] != 0x48 || wg[0x25] != 0x8B || wg[0x26] != 0x05 ||
+        wg[0x3E] != 0x41 || wg[0x3F] != 0x8B || wg[0x40] != 0x40 || wg[0x41] != 0x08 || wg[0x42] != 0xA9) {
+        Log("[pacing] anim-eval deferral: GUObjectArray / FWeakObjectPtr layout not recognised: off");
+        return false;
+    }
+    uint8_t* const uobjArray = RipTarget(weakSet + 0x13, 3, 7);
+    uint8_t* const allocSer = RipTarget(weakSet + 0x1A, 1, 5);
+    uint8_t* const uobjNum = RipTarget(wg + 0x0F, 2, 6);
+    uint8_t* const uobjObjs = RipTarget(wg + 0x24, 3, 7);
+    const uint32_t unusableMask = Disp32(wg + 0x43);
+    if (!game.data.Contains(uobjArray) || !game.data.Contains(uobjObjs) || !game.data.Contains(uobjNum) ||
+        uobjObjs != uobjArray + 0x10 || uobjNum != uobjArray + 0x24 || unusableMask != 0x30200000u ||
+        !game.text.Contains(allocSer) || !game.text.Contains(allocSer + 0x20) ||
+        allocSer[0x06] != 0x3B || allocSer[0x07] != 0x51 || allocSer[0x08] != 0x24 ||
+        allocSer[0x0B] != 0x4C || allocSer[0x0C] != 0x8B || allocSer[0x0D] != 0x41 || allocSer[0x0E] != 0x10) {
+        Log("[pacing] anim-eval deferral: GUObjectArray cross-check failed: off");
+        return false;
+    }
+    // Discover Stage-B post-SetSkeletalMesh BlueprintLinkedAnimationLayersInitialized call site (exe+0x48B996E)
+    // and cross-check GetPostProcessInstance (+0x940) and UAnimInstance::InitializeAnimation tail (exe+0x2E2FEA1).
+    uint8_t* const blk = game.text.Contains(sb + 0xD0) ? FindNear(sb + 0x50, 0x80, kStageBPostProcBlock) : nullptr;
+    uint8_t* callSite = nullptr;
+    uint8_t* getPostProc = nullptr;
+    uint8_t* layersFn = nullptr;
+    uint8_t* initTail = nullptr;
+    uint32_t postProcOff = 0;
+    if (blk && RipTarget(blk + kStageBBlkWeak1, 1, 5) == wg && RipTarget(blk + kStageBBlkWeak2, 1, 5) == wg) {
+        uint8_t* const gp1 = RipTarget(blk + kStageBBlkGetPost1, 1, 5);
+        uint8_t* const gp2 = RipTarget(blk + kStageBBlkGetPost2, 1, 5);
+        uint8_t* const cs = blk + kStageBBlkLayersCall;
+        uint8_t* const lf = RipTarget(cs, 1, 5);
+        if (gp1 == gp2 && game.text.Contains(gp1) && game.text.Contains(gp1 + 8) &&
+            gp1[0] == 0x48 && gp1[1] == 0x8B && gp1[2] == 0x81 && gp1[7] == 0xC3 &&
+            game.text.Contains(lf) && game.text.Contains(lf + 0x38) &&
+            MatchesAt(lf, ParsePattern(kLayersWrapperBody))) {
+            const uint32_t ppOff = Disp32(gp1 + 3);
+            uint8_t* const fnameGlob = RipTarget(lf + kLayersWrapFnameAt, 3, 7);
+            uint8_t* const findFn = RipTarget(lf + kLayersWrapFindFnAt, 1, 5);
+            const auto tailHits = FindAll(game.text, ParsePattern(kInitAnimLayersTail));
+            if (ppOff >= 0x400 && ppOff < 0x1000 && (ppOff % 8) == 0 && game.data.Contains(fnameGlob) &&
+                game.text.Contains(findFn) && tailHits.size() == 1 &&
+                RipTarget(tailHits[0] + kInitTailFnameAt, 3, 7) == fnameGlob &&
+                RipTarget(tailHits[0] + kInitTailFindFnAt, 1, 5) == findFn) {
+                callSite = cs;
+                getPostProc = gp1;
+                layersFn = lf;
+                initTail = tailHits[0];
+                postProcOff = ppOff;
+            }
+        }
+    }
+    g.animTaskOff = animOff;
+    g.bodyMeshOff = bodyOff;
+    g.headMeshOff = headOff;
+    g.appearCompOff = appearOff;
+    g.appearHeadWeakOff = headWeakOff;
+    g.handleAnimTaskFn = h;
+    g.initAnimWaitAt = ia;
+    g.overlayAnimWaitAt = ov;
+    g.pairedCharCtorAt = pc;
+    g.stageBHeadAt = sb;
+    g.weakSet = reinterpret_cast<WeakSetFn>(weakSet);
+    g.uobjObjects = reinterpret_cast<uint8_t* const* const*>(uobjObjs);
+    g.uobjNumElements = reinterpret_cast<const int32_t*>(uobjNum);
+    g.uobjUnusableMask = unusableMask;
+    g.skeletalMeshClass = reinterpret_cast<StaticClassFn>(skelCls);
+    g.appearCompClass = reinterpret_cast<StaticClassFn>(appearCls);
+    if (callSite) {
+        g.stageBLayersCallSite = callSite;
+        g.getPostProcFn = getPostProc;
+        g.stageBLayersOrig = reinterpret_cast<StageBLayersFn>(layersFn);
+        g.initAnimLayersTailAt = initTail;
+        g.postProcAnimOff = postProcOff;
+        g.stageBFound = true;
+    }
+    g.animBusyFound = true;
+    auto rva = [&](const void* p) { return p ? static_cast<unsigned>(static_cast<const uint8_t*>(p) - game.base) : 0u; };
+    Log("[pacing] anim-eval deferral: HandleTask exe+0x%X, InitAnim exe+0x%X, Overlay exe+0x%X, task +0x%X, "
+        "USkeletalMeshComponent exe+0x%X, body +0x%X, head +0x%X, appearComp +0x%X (exe+0x%X, headWeak +0x%X), "
+        "weakSet exe+0x%X, GUObjectArray objs exe+0x%X num exe+0x%X mask 0x%X, "
+        "stageB %s(call exe+0x%X -> exe+0x%X, postProc +0x%X via exe+0x%X, initTail exe+0x%X)",
+        rva(h), rva(ia), rva(ov), animOff, rva(skelCls), bodyOff, headOff, appearOff, rva(appearCls), headWeakOff,
+        rva(weakSet), rva(uobjObjs), rva(uobjNum), unusableMask, g.stageBFound ? "ok" : "miss",
+        rva(callSite), rva(layersFn), postProcOff, rva(getPostProc), rva(initTail));
+    return true;
+}
+
 // occlvis (2026-10-23): what drew an actor. UE 5.3 FPrimitiveSceneInfo::UpdateComponentLastRenderTime sets the
 // component's LastRenderTime and the owner actor's (what WasRecentlyRendered reads) from three places: the views'
 // visibility after frustum and occlusion culling (SceneVisibility.cpp ~1812, also LastRenderTimeOnScreen), every
@@ -877,6 +1201,316 @@ inline bool PlausiblePtr(const uint8_t* p)
 {
     const uintptr_t v = reinterpret_cast<uintptr_t>(p);
     return v >= 0x10000 && v < 0x7FFFFFFF0000ull && (v & 7) == 0;
+}
+
+bool OnGameThread();
+
+// SEH-free pointer, UObject flags, GUObjectArray, and FStructBaseChain class validation for parallel anim-eval checks.
+// Lifetime guarantee on GT outside GC:
+//  - Entry root comes either from native FWeakObjectPtr::Get (exe+0x1126290) or Stage B (exe+0x48B996E) right after
+//    exe+0x48B995E FWeakObjectPtr::Get + HeadMesh->PostProcessAnimInstance (+0x940, UPROPERTY TObjectPtr at exe+0x75FD580).
+//  - Traversed links are all UE 5.3 GC-tracked UPROPERTY TObjectPtr / engine object references verified in shipping PE reflection:
+//    ClassPrivate (+0x10), OuterPrivate (+0x20), OwnerPrivate (+0xA8), MainSkeletalMeshComponent (+0x748, exe+0x7CF8D00),
+//    HumanoidHeadComponent (+0xEF8, exe+0x7CE96D0), CharacterAppearancePairingComponent (+0xF58, exe+0x7CE99D0),
+//    PostProcessAnimInstance (+0x940, exe+0x75FD580), and AppearanceComp->WeakHead (+0xE4 via native FWeakObjectPtr::Get).
+//  - Every UObject pointer is additionally checked against native ObjectFlags (0x60018000u: RF_BeginDestroyed | RF_FinishDestroyed
+//    | usability bits) and native GUObjectArray (Item->Object == obj && (Item->Flags & 0x30200000u) == 0) before subfield reads.
+inline bool ObjLiveInArray(const uint8_t* obj)
+{
+    if (!g.uobjObjects || !g.uobjNumElements) return true;
+    const int32_t idx = *reinterpret_cast<const int32_t*>(obj + kObjInternalIndexOff);
+    const int32_t num = *g.uobjNumElements;
+    if (idx < 0 || idx >= num) return false;
+    uint8_t* const* const chunks = *g.uobjObjects;
+    if (!PlausiblePtr(reinterpret_cast<const uint8_t*>(chunks))) return false;
+    const uint8_t* const chunk = chunks[static_cast<uint32_t>(idx) >> 16];
+    if (!PlausiblePtr(chunk)) return false;
+    const uint8_t* const item = chunk + static_cast<size_t>(idx & 0xFFFFu) * 24u;
+    if (*reinterpret_cast<const uint8_t* const*>(item) != obj) return false;
+    const uint32_t itemFlags = *reinterpret_cast<const uint32_t*>(item + 8);
+    return (itemFlags & g.uobjUnusableMask) == 0;
+}
+
+inline bool ObjAlive(const uint8_t* obj)
+{
+    if (!PlausiblePtr(obj)) return false;
+    if ((*reinterpret_cast<const uint32_t*>(obj + kObjFlagsOff) & kRfDestroyed) != 0) return false;
+    if (g.uobjObjects && g.uobjNumElements && !ObjLiveInArray(obj)) return false;
+    return true;
+}
+
+inline bool SafeIsA(const uint8_t* obj, const uint8_t* cls)
+{
+    if (!ObjAlive(obj) || !PlausiblePtr(cls)) return false;
+    const uint8_t* const oc = *reinterpret_cast<const uint8_t* const*>(obj + kObjClassPtr);
+    if (!ObjAlive(oc)) return false;
+    const int32_t idx = *reinterpret_cast<const int32_t*>(cls + 0x38);
+    const int32_t depth = *reinterpret_cast<const int32_t*>(oc + 0x38);
+    if (idx < 0 || idx > depth || idx >= 64) return false;
+    const uint8_t* const* const chain = *reinterpret_cast<const uint8_t* const* const*>(oc + 0x30);
+    if (!PlausiblePtr(reinterpret_cast<const uint8_t*>(chain))) return false;
+    return chain[idx] == cls + 0x30;
+}
+
+inline bool MeshAnimTaskBusy(const uint8_t* mesh, const uint8_t* expectedOwner, const uint8_t* skelCls)
+{
+    if (!ObjAlive(mesh) || !SafeIsA(mesh, skelCls)) return false;
+    if (expectedOwner) {
+        const uint8_t* const outer = *reinterpret_cast<const uint8_t* const*>(mesh + kUObjectOuter);
+        const uint8_t* const owner = g.fadeOwner ? *reinterpret_cast<const uint8_t* const*>(mesh + g.fadeOwner) : nullptr;
+        if (outer != expectedOwner && owner != expectedOwner) return false;
+    }
+    // Exact UE 5.3 check (0x307BC4F / 0x307C006): FGraphEventRef ParallelAnimationEvaluationTask != nullptr (GT-owned field)
+    return *reinterpret_cast<const volatile uintptr_t*>(mesh + g.animTaskOff) != 0;
+}
+
+bool CheckObjAnimBusy(const uint8_t* obj, const uint8_t* skelCls, const uint8_t* charCls, const uint8_t* appearCls)
+{
+    if (!ObjAlive(obj)) return false;
+    if (SafeIsA(obj, skelCls) && MeshAnimTaskBusy(obj, nullptr, skelCls)) {
+        s.animSlotDirect.fetch_add(1, std::memory_order_relaxed);
+        return true;
+    }
+    const uint8_t* cur = obj;
+    for (int hop = 0; cur && hop < 4; ++hop) {
+        if (!ObjAlive(cur)) break;
+        if (SafeIsA(cur, charCls)) {
+            const uint8_t* const body = *reinterpret_cast<const uint8_t* const*>(cur + g.bodyMeshOff);
+            if (MeshAnimTaskBusy(body, cur, skelCls)) {
+                s.animSlotBody.fetch_add(1, std::memory_order_relaxed);
+                return true;
+            }
+            const uint8_t* const head = *reinterpret_cast<const uint8_t* const*>(cur + g.headMeshOff);
+            if (MeshAnimTaskBusy(head, cur, skelCls)) {
+                s.animSlotHead.fetch_add(1, std::memory_order_relaxed);
+                return true;
+            }
+            const uint8_t* const comp = *reinterpret_cast<const uint8_t* const*>(cur + g.appearCompOff);
+            if (ObjAlive(comp) && appearCls && SafeIsA(comp, appearCls)) {
+                const uint8_t* const cOuter = *reinterpret_cast<const uint8_t* const*>(comp + kUObjectOuter);
+                const uint8_t* const cOwner = g.fadeOwner ? *reinterpret_cast<const uint8_t* const*>(comp + g.fadeOwner) : nullptr;
+                if (cOuter == cur || cOwner == cur) {
+                    const uint8_t* const weakHead = static_cast<const uint8_t*>(g.weakGet(comp + g.appearHeadWeakOff));
+                    if (weakHead && weakHead != head && MeshAnimTaskBusy(weakHead, cur, skelCls)) {
+                        s.animSlotWeakHead.fetch_add(1, std::memory_order_relaxed);
+                        return true;
+                    }
+                }
+            }
+            return false;
+        }
+        cur = *reinterpret_cast<const uint8_t* const*>(cur + kUObjectOuter);
+    }
+    return false;
+}
+
+// Stage-B (exe+0x48B996E) post-SetSkeletalMesh BlueprintLinkedAnimationLayersInitialized hook.
+// Inside Stage B (exe+0x48B98C0), SetSkeletalMesh(mesh, true) (exe+0x48B993F) calls InitAnim(true), which already runs
+// PostProcessAnimInstance->BlueprintLinkedAnimationLayersInitialized() (exe+0x2E2FEA4) and then dispatches a fresh parallel
+// evaluation task into [HeadMesh+0xDC0]. Ten instructions later, exe+0x48B996E redundantly calls exe+0x2E17930 on that same
+// PostProcessAnimInstance while [HeadMesh+0xDC0] is still in flight, stalling GT in HandleExistingParallelEvaluationTask.
+// When [HeadMesh+0xDC0] != 0 on GT during play, we defer the call via native FWeakObjectPtrs and flush it once [HeadMesh+0xDC0]
+// clears (same-frame post-tick or next-frame pre-tick after SendAllEndOfFrameUpdates), bounded <= 2 frames, 100% stock semantics.
+void StageBPostProcLayersHook(uint8_t* postProc)
+{
+    if (!g.stageBLayersOrig) return;
+    if (!postProc || !OnGameThread() || !g.enabled.load(std::memory_order_relaxed) || !g.allowDefer || !g.animBusyFound ||
+        !g.stageBFound || !g.weakGet || !g.weakSet || !g.skeletalMeshClass) {
+        g.stageBLayersOrig(postProc);
+        return;
+    }
+    s.stageBChecked.fetch_add(1, std::memory_order_relaxed);
+    const uint8_t* const skelCls = g.skeletalMeshClass();
+    if (!PlausiblePtr(skelCls) || !ObjAlive(postProc)) {
+        g.stageBLayersOrig(postProc);
+        return;
+    }
+    const uint8_t* const mesh = *reinterpret_cast<const uint8_t* const*>(postProc + kUObjectOuter);
+    if (!ObjAlive(mesh) || !SafeIsA(mesh, skelCls) ||
+        *reinterpret_cast<const uint8_t* const*>(mesh + g.postProcAnimOff) != postProc) {
+        g.stageBLayersOrig(postProc);
+        return;
+    }
+    if (*reinterpret_cast<const volatile uintptr_t*>(mesh + g.animTaskOff) == 0) {
+        g.stageBLayersOrig(postProc);
+        return;
+    }
+    uint64_t ppWeak = 0, mWeak = 0;
+    g.weakSet(&ppWeak, postProc);
+    g.weakSet(&mWeak, mesh);
+    if (!ppWeak || !mWeak) {
+        s.stageBFallback.fetch_add(1, std::memory_order_relaxed);
+        g.stageBLayersOrig(postProc);
+        return;
+    }
+    for (size_t i = 0; i < g.stageBPendingN; ++i) {
+        if (g.stageBPending[i].postProcWeak == ppWeak && g.stageBPending[i].meshWeak == mWeak) return;
+    }
+    if (g.stageBPendingN >= State::kStageBPendingCap) {
+        s.stageBFallback.fetch_add(1, std::memory_order_relaxed);
+        g.stageBLayersOrig(postProc);
+        return;
+    }
+    g.stageBPending[g.stageBPendingN++] = State::StageBPending{ppWeak, mWeak, g.frame};
+    s.stageBDeferred.fetch_add(1, std::memory_order_relaxed);
+}
+
+void FlushDeferredStageBLayers(bool force)
+{
+    if (!g.stageBPendingN || !OnGameThread()) return;
+    if (!g.stageBLayersOrig || !g.weakGet || !g.skeletalMeshClass) {
+        g.stageBPendingN = 0;
+        return;
+    }
+    const uint8_t* const skelCls = g.skeletalMeshClass();
+    if (!PlausiblePtr(skelCls)) {
+        if (force) g.stageBPendingN = 0;
+        return;
+    }
+    // NEVER stage raw UObject pointers across Blueprint callbacks; carry weak-object identities and
+    // re-resolve/re-validate BOTH postProc and mesh immediately before each individual invocation.
+    struct StageBDispatch {
+        uint64_t postProcWeak = 0;
+        uint64_t meshWeak = 0;
+        uint64_t sinceFrame = 0;
+        bool forced = false;
+    };
+    StageBDispatch toRun[State::kStageBPendingCap];
+    size_t nRun = 0;
+    size_t kept = 0;
+    const size_t n = g.stageBPendingN;
+    for (size_t i = 0; i < n; ++i) {
+        const State::StageBPending e = g.stageBPending[i];
+        uint8_t* const postProc = static_cast<uint8_t*>(g.weakGet(&e.postProcWeak));
+        const uint8_t* const mesh = static_cast<const uint8_t*>(g.weakGet(&e.meshWeak));
+        if (!ObjAlive(postProc) || !ObjAlive(mesh) || !SafeIsA(mesh, skelCls) ||
+            *reinterpret_cast<const uint8_t* const*>(postProc + kUObjectOuter) != mesh ||
+            *reinterpret_cast<const uint8_t* const*>(mesh + g.postProcAnimOff) != postProc) {
+            s.stageBStale.fetch_add(1, std::memory_order_relaxed);
+            continue;
+        }
+        const bool busy = *reinterpret_cast<const volatile uintptr_t*>(mesh + g.animTaskOff) != 0;
+        const uint64_t age = g.frame >= e.sinceFrame ? g.frame - e.sinceFrame : 0;
+        if (!busy) {
+            toRun[nRun++] = StageBDispatch{e.postProcWeak, e.meshWeak, e.sinceFrame, false};
+            s.stageBSelected.fetch_add(1, std::memory_order_relaxed);
+        } else if (force || age >= State::kStageBMaxDelayFrames) {
+            toRun[nRun++] = StageBDispatch{e.postProcWeak, e.meshWeak, e.sinceFrame, true};
+            s.stageBSelected.fetch_add(1, std::memory_order_relaxed);
+        } else {
+            g.stageBPending[kept++] = e;
+        }
+    }
+    // Compact pending list BEFORE invoking any Blueprint callbacks (re-entrancy safe).
+    g.stageBPendingN = kept;
+    for (size_t i = 0; i < nRun; ++i) {
+        const StageBDispatch& d = toRun[i];
+        if (!g.stageBLayersOrig || !g.weakGet || !g.skeletalMeshClass) {
+            s.stageBSkippedAtDispatch.fetch_add(1, std::memory_order_relaxed);
+            s.stageBStale.fetch_add(1, std::memory_order_relaxed);
+            continue;
+        }
+        const uint8_t* const dispSkelCls = g.skeletalMeshClass();
+        if (!PlausiblePtr(dispSkelCls)) {
+            s.stageBSkippedAtDispatch.fetch_add(1, std::memory_order_relaxed);
+            s.stageBStale.fetch_add(1, std::memory_order_relaxed);
+            continue;
+        }
+        uint8_t* const postProc = static_cast<uint8_t*>(g.weakGet(&d.postProcWeak));
+        const uint8_t* const mesh = static_cast<const uint8_t*>(g.weakGet(&d.meshWeak));
+        if (!ObjAlive(postProc) || !ObjAlive(mesh) || !SafeIsA(mesh, dispSkelCls) ||
+            *reinterpret_cast<const uint8_t* const*>(postProc + kUObjectOuter) != mesh ||
+            *reinterpret_cast<const uint8_t* const*>(mesh + g.postProcAnimOff) != postProc) {
+            s.stageBSkippedAtDispatch.fetch_add(1, std::memory_order_relaxed);
+            s.stageBStale.fetch_add(1, std::memory_order_relaxed);
+            continue;
+        }
+        const bool busy = *reinterpret_cast<const volatile uintptr_t*>(mesh + g.animTaskOff) != 0;
+        if (busy && !force && !d.forced) {
+            const uint64_t age = g.frame >= d.sinceFrame ? g.frame - d.sinceFrame : 0;
+            if (age < State::kStageBMaxDelayFrames) {
+                bool alreadyQueued = false;
+                for (size_t j = 0; j < g.stageBPendingN; ++j) {
+                    if (g.stageBPending[j].postProcWeak == d.postProcWeak && g.stageBPending[j].meshWeak == d.meshWeak) {
+                        if (d.sinceFrame < g.stageBPending[j].sinceFrame) g.stageBPending[j].sinceFrame = d.sinceFrame;
+                        alreadyQueued = true;
+                        break;
+                    }
+                }
+                if (alreadyQueued) {
+                    s.stageBRequeued.fetch_add(1, std::memory_order_relaxed);
+                    s.stageBSkippedAtDispatch.fetch_add(1, std::memory_order_relaxed);
+                    continue;
+                }
+                if (g.stageBPendingN < State::kStageBPendingCap) {
+                    g.stageBPending[g.stageBPendingN++] = State::StageBPending{d.postProcWeak, d.meshWeak, d.sinceFrame};
+                    s.stageBRequeued.fetch_add(1, std::memory_order_relaxed);
+                    s.stageBSkippedAtDispatch.fetch_add(1, std::memory_order_relaxed);
+                    continue;
+                }
+                // Pending queue full: fall through and execute as fallback so the callback is never dropped.
+            }
+        }
+        s.stageBExecuted.fetch_add(1, std::memory_order_relaxed);
+        if (!d.forced && !busy) {
+            s.stageBFlushed.fetch_add(1, std::memory_order_relaxed);
+        } else {
+            s.stageBFallback.fetch_add(1, std::memory_order_relaxed);
+        }
+        g.stageBLayersOrig(postProc);
+    }
+}
+
+bool InstallStageBAnimDefer(bool beforeGameCode)
+{
+    if (g.stageBHooked) return true;
+    if (!g.installed || g.stageBHookTried) return false;
+    g.stageBHookTried = true;
+    if (!g.animBusyFound || !g.stageBFound || !g.stageBLayersCallSite || !g.stageBLayersOrig) return false;
+    if (!beforeGameCode) {
+        Log("[npcpacing] Stage B anim-eval deferral: start-up install only, not installed");
+        return false;
+    }
+    uint8_t* const site = g.stageBLayersCallSite;
+    if (site[0] != 0xE8 || RipTarget(site, 1, 5) != reinterpret_cast<uint8_t*>(g.stageBLayersOrig)) {
+        Log("[npcpacing] Stage B anim-eval deferral: call site bytes changed, not installed");
+        return false;
+    }
+    uint8_t* const stub = AllocNearGame(16);
+    if (!stub) {
+        Log("[npcpacing] Stage B anim-eval deferral: no memory near game code, not installed");
+        return false;
+    }
+    const int64_t rel64 = stub - (site + 5);
+    if (rel64 != static_cast<int32_t>(rel64)) {
+        FreeOwnCode(stub);
+        Log("[npcpacing] Stage B anim-eval deferral: stub out of rel32 range, not installed");
+        return false;
+    }
+    uint8_t code[14] = {0xFF, 0x25, 0, 0, 0, 0};  // jmp [rip+0]; dq StageBPostProcLayersHook
+    const uint64_t hook = reinterpret_cast<uint64_t>(&StageBPostProcLayersHook);
+    memcpy(code + 6, &hook, 8);
+    memcpy(stub, code, sizeof code);
+    if (!rollback::SealExecMemoryOrFree(stub, 16, "npcpacing")) {
+        return false;
+    }
+    const int32_t rel = static_cast<int32_t>(rel64);
+    uint8_t insn[5] = {0xE8};
+    memcpy(insn + 1, &rel, 4);
+    const rollback::PatchSite patchSite = rollback::PatchSite::MakeCode(site, insn, sizeof insn);
+    const rollback::RollbackOutcome ro =
+        rollback::ApplyPatchTransaction(std::span<const rollback::PatchSite>(&patchSite, 1), stub, rollback::UnwindReg{},
+                                        /*liveExposed=*/false, "npcpacing");
+    if (!ro.applied) {
+        Log("[npcpacing] Stage B anim-eval deferral: code write failed, not installed");
+        return false;
+    }
+    g.stageBHooked = true;
+    const GameModule& game = Game();
+    Log("[npcpacing] Stage B anim-eval deferral hook installed: call exe+0x%X -> exe+0x%X (postProc +0x%X, task +0x%X)",
+        static_cast<unsigned>(site - game.base),
+        static_cast<unsigned>(reinterpret_cast<uint8_t*>(g.stageBLayersOrig) - game.base), g.postProcAnimOff, g.animTaskOff);
+    return true;
 }
 
 int ClassIsActor(const uint8_t* obj)
@@ -1573,11 +2207,12 @@ void GateClassify(GateClasses& gc)
         for (size_t j = 0; j < gc.n; ++j)
             if (gc.c[j] == kGateHeld && keys[j] == keys[i]) gc.c[j] = kGateRuns;
     }
-    // a key-0 unit (its actor not found) may belong to any queued actor: everything before it runs first (gatefix L2)
+    // a key-0 unit (its actor not found) may belong to any queued actor: everything before it runs first (gatefix L2).
+    // Scan the entire queue (not just kGateScan = 256) so key-0 barriers past index 256 are never missed.
     size_t last0 = 0;
-    for (size_t i = 0; i < gc.n; ++i)
-        if (!keys[i]) last0 = i + 1;
-    for (size_t i = 0; i + 1 < last0; ++i)
+    for (size_t i = 0; i < g.count; ++i)
+        if (!g.fifo[(g.head + i) % kFifoCap].key) last0 = i + 1;
+    for (size_t i = 0; i < gc.n && i + 1 < last0; ++i)
         if (gc.c[i] == kGateHeld) gc.c[i] = kGateKey0;
     // PacingGateShownHoldMs (hold2): a gated unit of a character whose own spawn fade value (the game's, not the shown
     // level) is within the soft window above PacingGateShownHoldEnd is soft-due, at or below it due now (all)
@@ -1885,6 +2520,25 @@ void GateToFront(size_t i)
     memcpy(static_cast<void*>(&g.fifo[g.head]), tmp, sizeof(Entry));
 }
 
+// Room for a held unit of this type now (post-actor tick only): read-only check without mutating frame state.
+bool GateRoomPeek(int type, bool* calm)
+{
+    *calm = false;
+    const bool heavy = GateSize(type) >= 4000;
+    if (g.gateHeavyFrame == g.frame && heavy) return false;
+    if (OverBudget(type)) return false;
+    const uint64_t now = NowUs();
+    if (now >= g.lastPaceEnd) {
+        const uint64_t pred = (now - g.lastPaceEnd) + GateRest() + GateSize(type);
+        if (pred <= static_cast<uint64_t>(g.gateUs.load(std::memory_order_relaxed))) return true;
+    }
+    const int calmUs = g.gateCalmUs.load(std::memory_order_relaxed);
+    if (calmUs <= 0 || g.gateHeavyFrame == g.frame) return false;
+    if (now < g.lastPaceEnd || (now - g.lastPaceEnd) + GateRest() >= static_cast<uint64_t>(calmUs)) return false;
+    *calm = true;
+    return true;
+}
+
 // Room for a held unit of this type now (post-actor tick only): it fits the target, or (one a frame) the frame is calm.
 // At most one unit of 4 ms or more a frame runs for room. *calm: it runs as the frame's calm run.
 bool GateRoom(int type, bool* calm)
@@ -1996,12 +2650,14 @@ void RunEntry()
 
 void ReplayAll()
 {
+    FlushDeferredStageBLayers(true);
     g.gateHoldN = 0;  // gate2 fade hold: nothing waits any more
     if (g.count) {
         s.drains.fetch_add(1, std::memory_order_relaxed);
         g.frameFlags |= 1;
     }
     while (g.count) RunEntry();
+    FlushDeferredStageBLayers(true);
 }
 
 // PacingHairActor's fade rate (worker gatefix, 2026-11-12 evening): a queued unit whose character's spawn fade-in has left its
@@ -2078,14 +2734,87 @@ bool TodayRuns(const Entry& e, uint64_t age, bool forced)
     return release;
 }
 
+bool EntryAnimEvalBusy(const Entry& e)
+{
+    if (g.testAnimBusy) return g.testAnimBusy(e.type, e.inst, e.key);
+    if (!g.animBusyFound || !g.weakGet || !g.skeletalMeshClass || !g.fadeClass) return false;
+    s.animBusyChecked.fetch_add(1, std::memory_order_relaxed);
+    const uint8_t* const skelCls = g.skeletalMeshClass();
+    const uint8_t* const charCls = g.fadeClass();
+    const uint8_t* const appearCls = g.appearCompClass ? g.appearCompClass() : nullptr;
+    if (!PlausiblePtr(skelCls) || !PlausiblePtr(charCls)) return false;
+    const uint8_t* const obj = static_cast<const uint8_t*>(g.weakGet(OwnerWeakOf(e.type, e.inst)));
+    if (obj && CheckObjAnimBusy(obj, skelCls, charCls, appearCls)) {
+        s.animBusyHits.fetch_add(1, std::memory_order_relaxed);
+        return true;
+    }
+    if (e.type == kAppearance) {
+        const uint8_t* const capObj = static_cast<const uint8_t*>(g.weakGet(e.inst + kCaptureOffset));
+        if (capObj && capObj != obj && CheckObjAnimBusy(capObj, skelCls, charCls, appearCls)) {
+            s.animBusyHits.fetch_add(1, std::memory_order_relaxed);
+            return true;
+        }
+    }
+    return false;
+}
+
+// Earliest entry in [0, idx) that blocks `idx` from running out of order (scans entire FIFO, including > kGateScan):
+//  - a key-0 entry never overtakes anything before it (blocked by index 0 when idx > 0);
+//  - a keyed entry never overtakes an earlier key-0 barrier or an earlier entry for the same actor key.
+// Returns `idx` itself when not blocked.
+size_t FirstOrderBlocker(size_t idx)
+{
+    if (idx == 0) return 0;
+    const uintptr_t k = g.fifo[(g.head + idx) % kFifoCap].key;
+    if (!k) return 0;
+    for (size_t j = 0; j < idx; ++j) {
+        const uintptr_t jk = g.fifo[(g.head + j) % kFifoCap].key;
+        if (!jk || jk == k) return j;
+    }
+    return idx;
+}
+
+bool OrderBlocked(size_t idx) { return FirstOrderBlocker(idx) != idx; }
+
+// Resolves any mandatory/deadline/bound candidate `idx` down to the earliest unblocked predecessor that MUST run first,
+// guaranteeing that neither a key-0 barrier nor per-actor FIFO order can ever be overtaken across any gate or non-gate path.
+size_t ResolveOrderToRun(size_t idx)
+{
+    size_t cur = idx;
+    while (cur > 0) {
+        const size_t blk = FirstOrderBlocker(cur);
+        if (blk == cur) break;
+        cur = blk;
+    }
+    return cur;
+}
+
+void NoteAnimDeferred(Entry& e, bool post)
+{
+    e.animDeferred = true;
+    const uint64_t slot = (g.frame << 1) | (post ? 1ull : 0ull);
+    if (e.animDeferSlot != slot) {
+        e.animDeferSlot = slot;
+        s.animBusyDeferred.fetch_add(1, std::memory_order_relaxed);
+    }
+}
+
+bool HasAnimDeferred()
+{
+    for (size_t i = 0; i < g.count; ++i)
+        if (g.fifo[(g.head + i) % kFifoCap].animDeferred) return true;
+    return false;
+}
+
 void GateReplay(bool post);
 
 void ReplayBudget(bool post)
 {
+    const uint64_t maxLag = static_cast<uint64_t>(g.maxLag.load(std::memory_order_relaxed));
     const bool gateOn = GateActive();  // PacingBaseGate: decided per unit below (gate2), PacingHairActor's fade rate included
     if (!gateOn && g.hairActor.load(std::memory_order_relaxed)) {
         // PacingHairActor: a fading character's queued units are done before it shows (see FadeRateNeed), counted over the
-        // frame's replays; FIFO order unchanged
+        // frame's replays; FIFO order unchanged (skip anim-busy actors within existing bound, try ready actors first)
         if (g.fadeRateFrame != g.frame) {
             g.fadeRateFrame = g.frame;
             g.fadeRateDone = 0;
@@ -2093,29 +2822,68 @@ void ReplayBudget(bool post)
         }
         const uint64_t need = g.count ? FadeRateNeed() : 0;
         while (g.count && g.fadeRateDone < need) {
-            // the frame's time cap (estimates; the first unit always runs)
-            const uint64_t next = GateSize(g.fifo[g.head].type);
-            if (g.fadeRateDone && g.fadeRateUs + next > kFadeRateMaxUs) break;
+            size_t pick = g.count;
+            for (size_t i = 0; i < g.count; ++i) {
+                if (OrderBlocked(i)) continue;
+                Entry& e = g.fifo[(g.head + i) % kFifoCap];
+                const uint64_t next = GateSize(e.type);
+                if (g.fadeRateDone && g.fadeRateUs + next > kFadeRateMaxUs) {
+                    if (i == 0) break;
+                    continue;
+                }
+                const uint64_t age = g.frame - e.since;
+                const bool forced = age > 2 * maxLag;
+                if (EntryAnimEvalBusy(e)) {
+                    if (!forced) {
+                        NoteAnimDeferred(e, post);
+                        if (!e.key) break;
+                        continue;
+                    }
+                    s.animBusyFallbackBound.fetch_add(1, std::memory_order_relaxed);
+                }
+                pick = i;
+                break;
+            }
+            if (pick >= g.count) break;
+            const uint64_t next = GateSize(g.fifo[(g.head + pick) % kFifoCap].type);
             g.fadeRateUs += next;
             ++g.fadeRateDone;
             s.fadeRate.fetch_add(1, std::memory_order_relaxed);
+            GateToFront(pick);
             RunEntry();
         }
     }
-    const uint64_t maxLag = static_cast<uint64_t>(g.maxLag.load(std::memory_order_relaxed));
     if (gateOn) {
         GateReplay(post);
         return;
     }
     while (g.count) {
-        Entry& e = Front();
-        const uint64_t age = g.frame - e.since;
-        const bool forced = age > 2 * maxLag;
-        if (!TodayRuns(e, age, forced)) break;
-        if (forced) {
+        size_t pick = g.count;
+        bool pickForced = false;
+        for (size_t i = 0; i < g.count; ++i) {
+            if (OrderBlocked(i)) continue;
+            Entry& e = g.fifo[(g.head + i) % kFifoCap];
+            const uint64_t age = g.frame - e.since;
+            const bool forced = age > 2 * maxLag;
+            if (!TodayRuns(e, age, forced)) break;
+            if (EntryAnimEvalBusy(e)) {
+                if (!forced) {
+                    NoteAnimDeferred(e, post);
+                    if (!e.key) break;
+                    continue;
+                }
+                s.animBusyFallbackBound.fetch_add(1, std::memory_order_relaxed);
+            }
+            pick = i;
+            pickForced = forced;
+            break;
+        }
+        if (pick >= g.count) break;
+        if (pickForced) {
             s.forced.fetch_add(1, std::memory_order_relaxed);
             g.frameFlags |= 2;
         }
+        GateToFront(pick);
         RunEntry();
     }
 }
@@ -2133,8 +2901,10 @@ void GateReplay(bool post)
         g.gateLateDone = 0;
     }
     GateClasses gc;
-    // runs the queue's entry i now (it moves to the head first); why: the lab unit line's release reason
+    // runs the queue's entry i now (it moves to the head first); why: the lab unit line's release reason.
+    // Always enforces ResolveOrderToRun(i) as a hard invariant so no path can ever overtake a key-0 barrier or same-key entry.
     auto runAt = [&](size_t i, char why) {
+        i = ResolveOrderToRun(i);
         const Entry& q = g.fifo[(g.head + i) % kFifoCap];
         if (q.gateFrom && (why == 'u' || why == 'r')) s.gateTurned.fetch_add(1, std::memory_order_relaxed);
         if (why == 'k') {
@@ -2167,16 +2937,34 @@ void GateReplay(bool post)
         const uint64_t need = g.count ? FadeRateNeed(&gc) : 0;
         while (g.count && g.fadeRateDone < need) {
             GateClassify(gc);
-            size_t i = 0;
-            while (i < gc.n && GateWaits(gc, i)) ++i;
-            if (i >= gc.n) break;
-            // the frame's time cap (estimates; the first unit always runs)
-            const uint64_t next = GateSize(g.fifo[(g.head + i) % kFifoCap].type);
-            if (g.fadeRateDone && g.fadeRateUs + next > kFadeRateMaxUs) break;
+            size_t pick = gc.n;
+            for (size_t i = 0; i < gc.n; ++i) {
+                if (GateWaits(gc, i) || OrderBlocked(i)) continue;
+                Entry& e = g.fifo[(g.head + i) % kFifoCap];
+                const uint64_t next = GateSize(e.type);
+                if (g.fadeRateDone && g.fadeRateUs + next > kFadeRateMaxUs) {
+                    if (pick == gc.n) break;
+                    continue;
+                }
+                const uint64_t age = g.frame - e.since;
+                const bool forced = age > 2 * maxLag;
+                if (EntryAnimEvalBusy(e)) {
+                    if (!forced) {
+                        NoteAnimDeferred(e, post);
+                        if (!e.key) break;
+                        continue;
+                    }
+                    s.animBusyFallbackBound.fetch_add(1, std::memory_order_relaxed);
+                }
+                pick = i;
+                break;
+            }
+            if (pick >= gc.n) break;
+            const uint64_t next = GateSize(g.fifo[(g.head + pick) % kFifoCap].type);
             g.fadeRateUs += next;
             ++g.fadeRateDone;
             s.fadeRate.fetch_add(1, std::memory_order_relaxed);
-            runAt(i, gc.c[i] == kGateKey0 ? 'k' : 'r');
+            runAt(pick, gc.c[pick] == kGateKey0 ? 'k' : 'r');
         }
     }
     // PacingGateShownHoldMs (hold2): units due before their character's own fade ends run first, ahead of other actors'
@@ -2196,54 +2984,88 @@ void GateReplay(bool post)
             // fix102 (rev102a S1): the frame's rate is the highest the spread asked for in this frame: recomputed on the
             // shortened queue after each run it shrinks, and against the frame's running count only about half ran
             g_dueRate = std::max(g_dueRate, gc.rate);
+            // Hard deadline kGateDueNow runs immediately, NEVER overtaking an earlier key-0 barrier or same-key predecessor
+            // (ResolveOrderToRun runs the earliest blocking predecessor first); soft-due kGateDue skips anim-busy & blocked entries.
             size_t i = gc.n;
             for (size_t k = 0; k < gc.n; ++k) {
-                const bool ok = gc.c[k] == kGateDueNow || (gc.c[k] == kGateDue && g_dueRan < g_dueRate);
-                if (ok && (i == gc.n || gc.t[k] < gc.t[i])) i = k;
+                if (gc.c[k] != kGateDueNow) continue;
+                if (i == gc.n || gc.t[k] < gc.t[i]) i = k;
+            }
+            if (i < gc.n) {
+                const size_t target = ResolveOrderToRun(i);
+                if (EntryAnimEvalBusy(g.fifo[(g.head + target) % kFifoCap]))
+                    s.animBusyFallbackBound.fetch_add(1, std::memory_order_relaxed);
+                const bool targetDueNow = target < gc.n && gc.c[target] == kGateDueNow;
+                if (targetDueNow) ShownHoldCountDue(true);
+                ++ranDue;
+                runAt(target, targetDueNow ? 'D' : (target < gc.n && gc.c[target] == kGateKey0 ? 'k' : 'u'));
+                continue;
+            }
+            if (g_dueRan < g_dueRate) {
+                for (size_t k = 0; k < gc.n; ++k) {
+                    if (gc.c[k] != kGateDue || OrderBlocked(k)) continue;
+                    Entry& e = g.fifo[(g.head + k) % kFifoCap];
+                    if (EntryAnimEvalBusy(e)) {
+                        NoteAnimDeferred(e, post);
+                        continue;
+                    }
+                    if (i == gc.n || gc.t[k] < gc.t[i]) i = k;
+                }
             }
             if (i >= gc.n) break;
-            const bool now = gc.c[i] == kGateDueNow;
-            if (!now) ++g_dueRan;
-            ShownHoldCountDue(now);
+            ++g_dueRan;
+            ShownHoldCountDue(false);
             ++ranDue;
-            runAt(i, now ? 'D' : 'd');
+            runAt(i, 'd');
         }
         ShownHoldCountDueReplay(ranDue);
     }
     bool todayHeld = false;  // a unit not held by the gate waits for today's budget: so do those behind it
     for (int guard = 0; g.count && guard < 4096; ++guard) {
         GateClassify(gc);
-        // 1. the units the gate does not hold: today's rule, in queue order
-        size_t u = 0;
-        while (u < gc.n && GateWaits(gc, u)) ++u;
-        if (!todayHeld && u < gc.n) {
-            const Entry& e = g.fifo[(g.head + u) % kFifoCap];
-            const uint64_t age = g.frame - e.since;
-            const bool forced = age > 2 * maxLag;
-            if (TodayRuns(e, age, forced)) {
-                if (forced) {
+        // 1. the units the gate does not hold: today's rule, in queue order (skip anim-busy actors within bound)
+        if (!todayHeld) {
+            size_t pickU = gc.n;
+            bool pickForced = false;
+            for (size_t u = 0; u < gc.n; ++u) {
+                if (GateWaits(gc, u) || OrderBlocked(u)) continue;
+                Entry& e = g.fifo[(g.head + u) % kFifoCap];
+                const uint64_t age = g.frame - e.since;
+                const bool forced = age > 2 * maxLag;
+                if (!TodayRuns(e, age, forced)) {
+                    todayHeld = true;
+                    break;
+                }
+                if (EntryAnimEvalBusy(e)) {
+                    if (!forced) {
+                        NoteAnimDeferred(e, post);
+                        if (!e.key) break;
+                        continue;
+                    }
+                    s.animBusyFallbackBound.fetch_add(1, std::memory_order_relaxed);
+                }
+                pickU = u;
+                pickForced = forced;
+                break;
+            }
+            if (pickU < gc.n) {
+                if (pickForced) {
                     s.forced.fetch_add(1, std::memory_order_relaxed);
                     g.frameFlags |= 2;
                 }
                 ++g.gateFrameU;
-                runAt(u, gc.c[u] == kGateKey0 ? 'k' : 'u');
+                runAt(pickU, gc.c[pickU] == kGateKey0 ? 'k' : 'u');
                 continue;
             }
-            todayHeld = true;
         }
-        // 2. the held units, oldest first: the bound (gatefix D1's rate rule over the held units' places), then room
-        size_t w[kGateScan];
+        // 2. the held units, oldest first: the bound (gatefix D1's rate rule over the held units' places), then room.
+        // Size w[] to kFifoCap (not kGateScan) so queues > 256 entries track all held/tail entries without truncation.
+        size_t w[kFifoCap];
         size_t nw = 0;
         for (size_t i = 0; i < gc.n; ++i)
             if (GateWaits(gc, i)) w[nw++] = i;
-        for (size_t i = gc.n; i < g.count && nw < kGateScan; ++i) w[nw++] = i;  // beyond the scan: held, for the bound
+        for (size_t i = gc.n; i < g.count && nw < kFifoCap; ++i) w[nw++] = i;  // beyond the scan: held, for the bound
         if (!nw) break;
-        // places counted from the frame's start (units already run for the bound this frame included): recomputing from
-        // the shortened queue after each run would ask one unit too few and let the last one reach bound + 1 (gatefix's
-        // D1 relied on today's forced rule for that one; held units have no other bound)
-        // A unit already past the bound (only after the bound was lowered live) needs one unit this frame: such units
-        // run one per frame, never all at once (rev96e note on a live change). (A bound in time was tried: with frames of
-        // changing length it let a unit pass by a frame or ran two in one frame; the bound stays in frames, rev96e F9.)
         const uint64_t doneB = g.gateLateDone;
         uint64_t need = 0;
         for (size_t j = 0; j < nw; ++j) {
@@ -2256,27 +3078,110 @@ void GateReplay(bool post)
             if (j + doneB + 1 < left) continue;    // still within reach at one unit a frame from the next frame on
             need = std::max<uint64_t>(need, (j + doneB + 1 + left - 1) / left);
         }
-        const Entry& h = g.fifo[(g.head + w[0]) % kFifoCap];
+        Entry& h = g.fifo[(g.head + w[0]) % kFifoCap];
         const uint64_t hAge = g.frame - h.since;
         g.gateFrameOldest = std::max(g.gateFrameOldest, hAge);
         if (g.gateLateDone < need) {
-            ++g.gateLateDone;
-            ++g.gateFrameLate;
-            s.gateLate.fetch_add(1, std::memory_order_relaxed);
-            runAt(w[0], 'b');
-            continue;
-        }
-        bool calm = false;
-        if (post && w[0] < gc.n && GateRoom(h.type, &calm)) {
-            if (calm) {
-                ++g.gateFrameCalm;
-                s.gateCalm.fetch_add(1, std::memory_order_relaxed);
+            size_t runIdx = g.count;
+            bool forcedFallback = false;
+            if (hAge >= bound) {
+                // Hard bound reached on w[0]: resolve to earliest blocking predecessor (e.g. an older busy key-0 barrier
+                // or earlier same-key entry) so FIFO / key-0 order is NEVER violated while strictly advancing the bound.
+                runIdx = ResolveOrderToRun(w[0]);
+                forcedFallback = true;
             } else {
+                for (size_t k = 0; k < nw; ++k) {
+                    if (OrderBlocked(w[k])) continue;
+                    Entry& cand = g.fifo[(g.head + w[k]) % kFifoCap];
+                    if (EntryAnimEvalBusy(cand)) {
+                        NoteAnimDeferred(cand, post);
+                        if (!cand.key) break;
+                        continue;
+                    }
+                    runIdx = w[k];
+                    break;
+                }
+                if (runIdx >= g.count && !post) {
+                    // Already at pre-tick (post-SendAllEndOfFrameUpdates) and every candidate is busy or order-blocked:
+                    // run earliest blocking predecessor of w[0] (never overtaking a key-0 barrier!) to keep bound pace.
+                    runIdx = ResolveOrderToRun(w[0]);
+                    forcedFallback = true;
+                }
+            }
+            if (runIdx < g.count) {
+                if (forcedFallback && EntryAnimEvalBusy(g.fifo[(g.head + runIdx) % kFifoCap]))
+                    s.animBusyFallbackBound.fetch_add(1, std::memory_order_relaxed);
+                ++g.gateLateDone;
+                ++g.gateFrameLate;
+                s.gateLate.fetch_add(1, std::memory_order_relaxed);
+                runAt(runIdx, runIdx == w[0] ? 'b' : (runIdx < gc.n && gc.c[runIdx] == kGateKey0 ? 'k' : 'b'));
+                continue;
+            }
+            // During post-actor tick with hAge < bound and every held unit anim-busy or blocked by an earlier busy key-0:
+            // defer cleanly to next pre-tick slot right after SendAllEndOfFrameUpdates joins the parallel anim tasks.
+            g.gateFrameHolds = std::max(g.gateFrameHolds, static_cast<int>(nw));
+            break;
+        }
+        if (post) {
+            size_t pickR = nw;
+            bool pickCalm = false;
+            bool skippedBusy = false;
+            for (size_t k = 0; k < nw && w[k] < gc.n; ++k) {
+                if (OrderBlocked(w[k])) continue;
+                Entry& cand = g.fifo[(g.head + w[k]) % kFifoCap];
+                bool calm = false;
+                if (!GateRoomPeek(cand.type, &calm)) {
+                    if (!skippedBusy) break;
+                    continue;
+                }
+                if (EntryAnimEvalBusy(cand)) {
+                    NoteAnimDeferred(cand, post);
+                    skippedBusy = true;
+                    if (!cand.key) break;
+                    continue;
+                }
+                if (GateRoom(cand.type, &calm)) {
+                    pickR = k;
+                    pickCalm = calm;
+                    break;
+                }
+            }
+            if (pickR < nw) {
+                if (pickCalm) {
+                    ++g.gateFrameCalm;
+                    s.gateCalm.fetch_add(1, std::memory_order_relaxed);
+                } else {
+                    ++g.gateFrameRuns;
+                    s.gateFit.fetch_add(1, std::memory_order_relaxed);
+                }
+                runAt(w[pickR], pickCalm ? 'c' : 'f');
+                continue;
+            }
+        } else {
+            // Pre-tick slot (OnWorldPreActorTick, right after previous frame's SendAllEndOfFrameUpdates joined
+            // parallel anim evals): replay held units that already earned a slot in HandlerEndHook and were only deferred
+            // for an in-flight anim task, respecting budget & 1 heavy unit per frame.
+            size_t pickPre = nw;
+            for (size_t k = 0; k < nw && w[k] < gc.n; ++k) {
+                if (OrderBlocked(w[k])) continue;
+                Entry& cand = g.fifo[(g.head + w[k]) % kFifoCap];
+                if (!cand.animDeferred) continue;
+                const bool heavy = GateSize(cand.type) >= 4000;
+                if ((heavy && g.gateHeavyFrame == g.frame) || OverBudget(cand.type)) continue;
+                if (EntryAnimEvalBusy(cand)) {
+                    NoteAnimDeferred(cand, post);
+                    continue;
+                }
+                if (heavy) g.gateHeavyFrame = g.frame;
+                pickPre = k;
+                break;
+            }
+            if (pickPre < nw) {
                 ++g.gateFrameRuns;
                 s.gateFit.fetch_add(1, std::memory_order_relaxed);
+                runAt(w[pickPre], 'f');
+                continue;
             }
-            runAt(w[0], calm ? 'c' : 'f');
-            continue;
         }
         g.gateFrameHolds = std::max(g.gateFrameHolds, static_cast<int>(nw));  // the held units this frame
         break;
@@ -2301,6 +3206,8 @@ bool Enqueue(int type, const uint8_t* inst, uintptr_t key, bool distant, bool fa
     e.distant = distant;
     e.fadeHeld = fadeHeld;
     e.gateFrom = 0;
+    e.animDeferred = false;
+    e.animDeferSlot = ~0ull;
     if (fadeHeld) g.fadeHeldUnits.fetch_add(1, std::memory_order_relaxed);
     ++g.count;
     s.deferred[type].fetch_add(1, std::memory_order_relaxed);
@@ -2804,6 +3711,7 @@ void MaxTickRateHook(void* engine)
     g_lastCapSleepUs.store(t1 - t0, std::memory_order_relaxed);  // GpuMenuShotSpare (mapbuild13): a menu frame's room
     g_lastCapEndUs.store(t1, std::memory_order_relaxed);
     if (!OnGameThread()) return;
+    RvtAndRtFastGameThreadTick();  // one-time zero-visual-loss engine defaults on GameThread
     HdrMenuFrameEnd();   // HdrMenuRows / HudAspectRow / DlssRayReconstruction (no-op unless installed)
     HdrGammaFrameEnd();  // HdrGamma22 (no-op unless installed; writes only while on)
     StuckEffectLookFrameEnd();  // StuckEffectLookFix: leftover status-effect looks (no-op unless installed)
@@ -2895,6 +3803,9 @@ uint8_t FrameRun(void* manager)
     g.units = 0;
     g.spentUs = 0;
     g.unitUs = 0;
+    g.flowFrameUs = 0;
+    g.flowDeferredThisFrame = false;
+    g.flowSlicedThisFrame = false;
     g.budgetThisFrame = FrameBudget();
     g.session = g.findSession(static_cast<uint8_t*>(manager) + 0x80, -1);
     const bool enabled = g.enabled.load(std::memory_order_relaxed);
@@ -2909,23 +3820,27 @@ uint8_t FrameRun(void* manager)
         g.periodRing[g.periodNext] = g.frameStartUs - g.frameStart1Us;
         g.periodNext = (g.periodNext + 1) % 8;
     }
+    // Flush deferred Stage-B BlueprintLinkedAnimationLayersInitialized calls right after previous frame's
+    // SendAllEndOfFrameUpdates joined parallel eval tasks (and force-flush if not deferring this frame).
+    FlushDeferredStageBLayers(!g.allowDefer);
     // The older work first; but while a level flow waits (c), the main queue first: the flow and the OT wait for it.
     if (!g.allowDefer) ReplayAll();
-    else if (g.count && g.heldFrames == 0 && FifoAge() >= PairLag()) ReplayBudget(false);
+    else if (g.count && g.heldFrames == 0 && (FifoAge() >= PairLag() || HasAnimDeferred())) ReplayBudget(false);
     g.inMainRun = true;
     MapPopupSpreadPairing(true);  // MapPopupSpread: map icon lists may be kept until this run ends
     uint8_t r = 4;
     bool first = true;
+    uint64_t firstPairUs = 0;
     const uint64_t pair0 = NowUs(), pairUnits0 = g.unitCumUs;
     g.inFrameLoop = true;  // MapOpenSplit may end the run at its open command (as a deferral: no end counted)
     for (;;) {
         g.deferredNow = false;
         const uint64_t t0 = NowUs(), u0 = g.unitUs;
         r = g.origRun(manager, -1);
-        if (!first) {
-            const uint64_t all = NowUs() - t0, unit = g.unitUs - u0;
-            g.spentUs += all > unit ? all - unit : 0;
-        }
+        const uint64_t all = NowUs() - t0, unit = g.unitUs - u0;
+        const uint64_t nonUnit = all > unit ? all - unit : 0;
+        if (first) firstPairUs = nonUnit;
+        else g.spentUs += nonUnit;
         first = false;
         if (g.deferredNow) break;
         ++g.E;
@@ -2943,10 +3858,11 @@ uint8_t FrameRun(void* manager)
     MapPopupSpreadPairing(false);  // MapPopupSpread: kept map icon lists run now
     if (g.deferredNow || g.E < g.S) s.deferFrames.fetch_add(1, std::memory_order_relaxed);
     // ClothBuildDefer (cloth_defer.cpp): the cloth simulation builds that wait, in what the frame's budget has left;
-    // they count as units (the ledger's NPC units; the delegate units after the post-tick no longer run as the frame's
-    // first unit whatever the budget)
+    // include firstPairUs so a heavy OT-wait frame does not stack a 3-5 ms cloth build on top of pair_ms.
     int clothBuilds = 0;
-    const uint64_t clothUs = ClothDeferFrame(g.frame, !g.allowDefer, g.spentUs, g.budgetThisFrame, g.units > 0, &clothBuilds);
+    const uint64_t clothSpentUs = g.spentUs + firstPairUs;
+    const bool clothBusy = g.units > 0 || firstPairUs >= g.budgetThisFrame;
+    const uint64_t clothUs = ClothDeferFrame(g.frame, !g.allowDefer, clothSpentUs, g.budgetThisFrame, clothBusy, &clothBuilds);
     if (clothBuilds) {
         g.spentUs += clothUs;
         g.unitUs += clothUs;
@@ -3019,10 +3935,35 @@ uint8_t RunSessionHook(void* manager, int32_t key)
         // (c) a flow with the main queue complete runs now: the delegates waiting in our queue are Unreal-side load
         // completions, which the main queue's commands overtake every frame as well; they keep their own order.
         if (key != -1 && g.E >= g.S && IsFlow(ret, key) && FlowWaitActive()) {
+            const bool flowSliceOn = g.flowTimeLimitFlag != nullptr && (!g.testAnyCaller || g.testFlowSlice);
+            // (a): never stack a cell level flow (3-6 ms of Adopt/physics init) onto a frame that already
+            // ran a heavy >= 1.5 ms NPC creation unit or >= 2.5 ms of earlier cell flows (bounded <= 3 frames).
+            if (flowSliceOn && (g.unitUs >= 1500 || g.flowFrameUs >= 2500) && g.flowDeferStreak < 3) {
+                g.flowDeferredThisFrame = true;
+                s.flowPaceDefers.fetch_add(1, std::memory_order_relaxed);
+                return kFlowNotFinished;
+            }
+            // (b): enable Altar's own built-in 3 ms FlowSession::RunOneCommand budget around this live-play
+            // call (bounded <= 4 sliced frames so every cell finishes within ~50 ms; off in menus/loading/travel).
+            const bool sliceNow = flowSliceOn && g.flowSliceStreak < 4;
+            uint8_t prevFlag = 0;
+            if (sliceNow) {
+                prevFlag = *g.flowTimeLimitFlag;
+                *g.flowTimeLimitFlag = 1;
+            }
             const uint64_t t0 = NowUs(), units0 = g.unitCumUs;
-            const uint8_t r = g.origRun(manager, key);
+            const uint8_t r = (!g.testAnyCaller && FlowSessionGuardInstalled())
+                                  ? FlowSessionGuardRunPinned(manager, key, g.origRun)
+                                  : g.origRun(manager, key);
+            if (sliceNow) *g.flowTimeLimitFlag = prevFlag;
             const uint64_t all = NowUs() - t0, units = g.unitCumUs - units0;  // HitchLedger
-            g.flowCumUs += all > units ? all - units : 0;
+            const uint64_t flowUs = all > units ? all - units : 0;
+            g.flowCumUs += flowUs;
+            g.flowFrameUs += flowUs;
+            if (sliceNow && r == kFlowNotFinished) {
+                g.flowSlicedThisFrame = true;
+                s.flowPaceSlices.fetch_add(1, std::memory_order_relaxed);
+            }
             return r;
         }
         if (key != -1) {
@@ -3053,6 +3994,8 @@ uint8_t RunSessionHook(void* manager, int32_t key)
             return r;
         }
     }
+    if (key != -1 && key != -2 && !g.testAnyCaller && FlowSessionGuardInstalled())
+        return FlowSessionGuardRunPinned(manager, key, g.origRun);
     return g.origRun(manager, key);
 }
 
@@ -3066,9 +4009,13 @@ void HandlerEndHook(void* manager, void* tag, uint64_t a3, uint64_t a4)
         g.gateS3Us = NowUs();  // PacingBaseGate: the post-actor tick (the rest of the frame is measured from here)
         g.gateS3UnitUs = g.unitUs;
         g.gateS3Frame = g.frame;
-        if (!g.allowDefer || !g.enabled.load(std::memory_order_relaxed)) ReplayAll();
+        const bool drainNow = !g.allowDefer || !g.enabled.load(std::memory_order_relaxed);
+        FlushDeferredStageBLayers(drainNow);
+        if (drainNow) ReplayAll();
         else ReplayBudget(true);
         g.inFrame = false;
+        g.flowDeferStreak = g.flowDeferredThisFrame ? (g.flowDeferStreak + 1) : 0;
+        g.flowSliceStreak = g.flowSlicedThisFrame ? (g.flowSliceStreak + 1) : 0;
         if (g.holdEnd) {
             // (c) a flow waits: so does this frame's end command. The OT keeps running our reverse commands as they come
             // and starts its next frame when the flows have run. The open flag is cleared as Handler_End would.
@@ -3119,6 +4066,7 @@ bool FindNpcPacing()
             static_cast<unsigned>(paces[0] - game.base), g.numMaxTickSlots, g.getMaxTickRateSlot);
     else Log("[pacing] frame-rate cap sleep not found: PacingUseSlack has no effect");
     FindFade(game);  // optional (PacingFadeAware)
+    FindAnimEvalBusy(game);  // optional (parallel anim-eval deferral)
     g.freezeKnown = FindFreezeSubsystem();
     if (!g.freezeKnown) {
         Log("[pacing] menu/loading freeze state not available: fix not available");
@@ -3134,20 +4082,28 @@ bool InstallNpcPacing()
     if (!FindNpcPacing()) return false;
     if (!g.fifo) g.fifo = static_cast<Entry*>(VirtualAlloc(nullptr, sizeof(Entry) * kFifoCap, MEM_COMMIT | MEM_RESERVE, PAGE_READWRITE));
     if (!g.fifo) return false;
-    bool ok = true;
-    ok &= WritePointer(&g.del[0].vtable[kSlotExecuteIfSafe], reinterpret_cast<void*>(kExecIfSafeHooks[0]));
-    ok &= WritePointer(&g.del[1].vtable[kSlotExecuteIfSafe], reinterpret_cast<void*>(kExecIfSafeHooks[1]));
-    ok &= WritePointer(&g.del[2].vtable[kSlotExecuteIfSafe], reinterpret_cast<void*>(kExecIfSafeHooks[2]));
+    std::vector<rollback::PatchSite> slots;
+    slots.reserve(static_cast<size_t>(9 + g.numGenericSlots + g.numMaxTickSlots));
+    slots.push_back(rollback::PatchSite::MakePointer(&g.del[0].vtable[kSlotExecuteIfSafe], reinterpret_cast<void*>(kExecIfSafeHooks[0])));
+    slots.push_back(rollback::PatchSite::MakePointer(&g.del[1].vtable[kSlotExecuteIfSafe], reinterpret_cast<void*>(kExecIfSafeHooks[1])));
+    slots.push_back(rollback::PatchSite::MakePointer(&g.del[2].vtable[kSlotExecuteIfSafe], reinterpret_cast<void*>(kExecIfSafeHooks[2])));
     for (int i = 0; i < kNumDelegates; ++i)
-        ok &= WritePointer(&g.del[i].vtable[kSlotExecute], reinterpret_cast<void*>(kExecuteHooks[i]));
-    ok &= WritePointer(g.createSlot, reinterpret_cast<void*>(&CreateExecHook));
-    for (int i = 0; i < g.numGenericSlots; ++i) ok &= WritePointer(g.genericSlots[i], reinterpret_cast<void*>(&GenericExecHook));
-    ok &= WritePointer(g.handlerEndSlot, reinterpret_cast<void*>(&HandlerEndHook));
-    for (int i = 0; i < g.numMaxTickSlots; ++i) ok &= WritePointer(g.maxTickSlots[i], reinterpret_cast<void*>(&MaxTickRateHook));
-    ok &= WritePointer(g.runSessionSlot, reinterpret_cast<void*>(&RunSessionHook));  // last: everything else is ready
-    if (!ok) Log("[pacing] warning: a vtable write failed");
+        slots.push_back(rollback::PatchSite::MakePointer(&g.del[i].vtable[kSlotExecute], reinterpret_cast<void*>(kExecuteHooks[i])));
+    slots.push_back(rollback::PatchSite::MakePointer(g.createSlot, reinterpret_cast<void*>(&CreateExecHook)));
+    for (int i = 0; i < g.numGenericSlots; ++i)
+        slots.push_back(rollback::PatchSite::MakePointer(g.genericSlots[i], reinterpret_cast<void*>(&GenericExecHook)));
+    slots.push_back(rollback::PatchSite::MakePointer(g.handlerEndSlot, reinterpret_cast<void*>(&HandlerEndHook)));
+    for (int i = 0; i < g.numMaxTickSlots; ++i)
+        slots.push_back(rollback::PatchSite::MakePointer(g.maxTickSlots[i], reinterpret_cast<void*>(&MaxTickRateHook)));
+    slots.push_back(rollback::PatchSite::MakePointer(g.runSessionSlot, reinterpret_cast<void*>(&RunSessionHook)));  // last: everything else is ready
+    const rollback::RollbackOutcome ro = rollback::ApplyPatchTransaction(
+        slots, nullptr, {}, /*liveExposed=*/CurrentLoadStage() == LoadStage::Late, "pacing");
+    if (!ro.applied) {
+        Log("[pacing] warning: vtable transaction failed (site %zu); NPC creation pacing not installed", ro.failedSite);
+        return false;
+    }
     g.installed = true;
-    Log("[pacing] NPC creation pacing installed (%d slots)", 9 + g.numGenericSlots + g.numMaxTickSlots);
+    Log("[pacing] NPC creation pacing installed (%zu slots)", slots.size());
     return true;
 }
 
@@ -3461,6 +4417,7 @@ bool FindFadeUnseen()
 
 bool InstallFadeInUnseen(bool beforeGameCode)
 {
+    InstallStageBAnimDefer(beforeGameCode);  // install Stage-B call-site deferral at start-up (idempotent)
     if (u.installed) return true;
     if (!g.installed) {
         Log("[fadeunseen] FadeInUnseen: needs NpcCreationPacing, not installed");
@@ -3476,17 +4433,26 @@ bool InstallFadeInUnseen(bool beforeGameCode)
         Log("[fadeunseen] no memory near the game's code: FadeInUnseen not installed");
         return false;
     }
+    const int64_t rel64 = stub - (u.jmp + 5);
+    if (rel64 != static_cast<int32_t>(rel64)) {
+        FreeOwnCode(stub);
+        Log("[fadeunseen] stub out of rel32 range: FadeInUnseen not installed");
+        return false;
+    }
     uint8_t code[14] = {0xFF, 0x25, 0, 0, 0, 0};  // jmp [rip+0]; dq FadeTickHook
     const uint64_t hook = reinterpret_cast<uint64_t>(&FadeTickHook);
     memcpy(code + 6, &hook, 8);
     memcpy(stub, code, sizeof code);
-    DWORD old;
-    VirtualProtect(stub, 16, PAGE_EXECUTE_READ, &old);
-    FlushInstructionCache(GetCurrentProcess(), stub, 16);
-    const int32_t rel = static_cast<int32_t>(stub - (u.jmp + 5));
+    if (!rollback::SealExecMemoryOrFree(stub, 16, "fadeunseen")) {
+        return false;
+    }
+    const int32_t rel = static_cast<int32_t>(rel64);
     uint8_t insn[5] = {0xE9};
     memcpy(insn + 1, &rel, 4);
-    if (!WriteCode(u.jmp, insn)) {
+    const rollback::PatchSite patchSite = rollback::PatchSite::MakeCode(u.jmp, insn, sizeof insn);
+    const rollback::RollbackOutcome ro = rollback::ApplyPatchTransaction(
+        std::span<const rollback::PatchSite>(&patchSite, 1), stub, rollback::UnwindReg{}, /*liveExposed=*/false, "fadeunseen");
+    if (!ro.applied) {
         Log("[fadeunseen] code write failed: FadeInUnseen not installed");
         return false;
     }
@@ -3557,6 +4523,30 @@ void LogNpcPacingStats()
     }
     LogFadeInUnseenStats();  // FadeInUnseen
     LogShownHoldStats();  // PacingGateShownHoldMs (hold2; no line while nothing happened)
+    {   // Parallel anim-eval deferral diagnostics (unconditional once per report when discovered or active)
+        const uint64_t sbChk = s.stageBChecked.exchange(0), sbDef = s.stageBDeferred.exchange(0),
+                       sbSel = s.stageBSelected.exchange(0), sbExe = s.stageBExecuted.exchange(0),
+                       sbFlu = s.stageBFlushed.exchange(0), sbSkp = s.stageBSkippedAtDispatch.exchange(0),
+                       sbReq = s.stageBRequeued.exchange(0), sbStl = s.stageBStale.exchange(0),
+                       sbFb = s.stageBFallback.exchange(0);
+        const uint64_t qChk = s.animBusyChecked.exchange(0), qBusy = s.animBusyHits.exchange(0),
+                       abd = s.animBusyDeferred.exchange(0), abf = s.animBusyFallbackBound.exchange(0);
+        const uint64_t slDir = s.animSlotDirect.exchange(0), slBody = s.animSlotBody.exchange(0),
+                       slHead = s.animSlotHead.exchange(0), slWHead = s.animSlotWeakHead.exchange(0);
+        if (g.animBusyFound || sbChk || sbDef || qChk || abd || abf)
+            Log("[npcpacing] anim-eval deferral: stageB(hooked=%d checked=%llu deferred=%llu selected=%llu executed=%llu flushed=%llu "
+                "skippedAtDispatch=%llu requeued=%llu stale=%llu fallback=%llu) "
+                "queue(checked=%llu busy=%llu animBusyDeferred=%llu animBusyFallbackBound=%llu slots=direct:%llu/body:%llu/head:%llu/weakHead:%llu)",
+                g.stageBHooked ? 1 : 0, static_cast<unsigned long long>(sbChk), static_cast<unsigned long long>(sbDef),
+                static_cast<unsigned long long>(sbSel), static_cast<unsigned long long>(sbExe),
+                static_cast<unsigned long long>(sbFlu), static_cast<unsigned long long>(sbSkp),
+                static_cast<unsigned long long>(sbReq), static_cast<unsigned long long>(sbStl),
+                static_cast<unsigned long long>(sbFb),
+                static_cast<unsigned long long>(qChk), static_cast<unsigned long long>(qBusy),
+                static_cast<unsigned long long>(abd), static_cast<unsigned long long>(abf),
+                static_cast<unsigned long long>(slDir), static_cast<unsigned long long>(slBody),
+                static_cast<unsigned long long>(slHead), static_cast<unsigned long long>(slWHead));
+    }
     uint64_t run[kNumTypes], def[kNumTypes], runAll = 0, defAll = 0;
     for (int i = 0; i < kNumTypes; ++i) {
         run[i] = s.run[i].exchange(0);
@@ -3594,6 +4584,12 @@ void LogNpcPacingStats()
         if (ld)
             Log("[pacing] PacingLeanFlowDrain: %llu level flows at their wait bound drained the main queue only; %llu waiting "
                 "delegates stayed queued", static_cast<unsigned long long>(ld), static_cast<unsigned long long>(lk));
+    }
+    {   // Native cell level-flow anti-stacking & 3 ms time-slicing
+        const uint64_t fd = s.flowPaceDefers.exchange(0), fs = s.flowPaceSlices.exchange(0);
+        if (fd || fs)
+            Log("[pacing] cell level-flow pacing: %llu deferred off busy frames, %llu 3ms-sliced natively",
+                static_cast<unsigned long long>(fd), static_cast<unsigned long long>(fs));
     }
     {   // PacingFlowProgress
         const uint64_t fl = s.flowLoadHeld.exchange(0), fg = s.flowLagHeld.exchange(0);
@@ -3786,6 +4782,11 @@ void NpcPacingTestSetup(const NpcPacingTestFakes& f)
     if (f.rootOffset) { g.rootOffset = f.rootOffset; g.locationOffset = f.locationOffset; }
     if (f.hairActorWeak) g.hairActorWeak = f.hairActorWeak;
     g.actorWorld = nullptr;  // fakes are never rendered
+    g.animBusyFound = false;  // never dereference mapped-exe StaticClass / GUObjectArray during fake-object unit tests
+    g.uobjObjects = nullptr;
+    g.uobjNumElements = nullptr;
+    g.stageBPendingN = 0;
+    g.testAnimBusy = nullptr;
     g.outerOk = true;
     g.installed = true;
     if (!g.fifo) g.fifo = static_cast<Entry*>(VirtualAlloc(nullptr, sizeof(Entry) * kFifoCap, MEM_COMMIT | MEM_RESERVE, PAGE_READWRITE));
@@ -3874,16 +4875,27 @@ bool PatchCapCall(const char* key)
     }
     uint8_t* const mem = AllocNearGame(16);
     if (!mem) { Log("%s: no memory near the game's code: not installed", key); return false; }
+    const int64_t d = mem - (site + 6);
+    if (d != static_cast<int32_t>(d)) {
+        FreeOwnCode(mem);
+        Log("%s: slot out of reach: not installed", key);
+        return false;
+    }
     void* const hook = reinterpret_cast<void*>(&CapRateHook);
     memcpy(mem, &hook, sizeof hook);
     DWORD old;
-    VirtualProtect(mem, 16, PAGE_READONLY, &old);
-    const int64_t d = mem - (site + 6);
-    if (d != static_cast<int32_t>(d)) { Log("%s: slot out of reach: not installed", key); return false; }
+    if (!VirtualProtect(mem, 16, PAGE_READONLY, &old)) {
+        FreeOwnCode(mem);
+        Log("%s: VirtualProtect failed on slot: not installed", key);
+        return false;
+    }
     uint8_t insn[6] = {0xFF, 0x15};
     const int32_t rel = static_cast<int32_t>(d);
     memcpy(insn + 2, &rel, 4);
-    if (!WriteCode(site, std::span<const uint8_t>(insn, 6))) { Log("%s: could not patch the call: not installed", key); return false; }
+    const rollback::PatchSite patchSite = rollback::PatchSite::MakeCode(site, insn, sizeof insn);
+    const rollback::RollbackOutcome ro = rollback::ApplyPatchTransaction(
+        std::span<const rollback::PatchSite>(&patchSite, 1), mem, rollback::UnwindReg{}, /*liveExposed=*/false, "capskip");
+    if (!ro.applied) { Log("%s: could not patch the call: not installed", key); return false; }
     done = true;
     return true;
 }
@@ -3946,6 +4958,7 @@ void LogMenuCloseCapSkipStats()
 // NpcCreationPacing's cap hook (MaxTickRateHook decides) and GcPassAfterBusy's readings (its predictor).
 bool InstallCapSleepSkip(bool beforeGameCode, int key)
 {
+    InstallStageBAnimDefer(beforeGameCode);  // fallback startup hook install if FadeInUnseen was disabled
     if (!key) { Log("[capskip] CapSleepSkip off in OblivionPerfFix.ini (takes a restart to switch on)"); return false; }
     if (!beforeGameCode) { Log("[capskip] CapSleepSkip: only installed when the game starts (version.dll route), not installed"); return false; }
     if (!g.installed || !g.origMaxTick || !g_capCallSite) {
@@ -4227,6 +5240,738 @@ int CapSleepSkipTest(int which)
     }
     g.getMaxTickRateSlot = savedSlot;
     return ok ? 1 : 0;
+}
+
+bool NpcPacingTestFlowSliceDiscover(const GameModule& game, uint32_t outRvas[3])
+{
+    if (!g.flowTimeLimitFlag || !g.flowSetFlagFn || !g.flowRunOneCmdFn) return false;
+    outRvas[0] = static_cast<uint32_t>(g.flowTimeLimitFlag - game.base);
+    outRvas[1] = static_cast<uint32_t>(g.flowSetFlagFn - game.base);
+    outRvas[2] = static_cast<uint32_t>(g.flowRunOneCmdFn - game.base);
+    return true;
+}
+
+bool NpcPacingTestFlowSliceUnit()
+{
+    const auto savedOrigRun = g.origRun;
+    const auto savedFlag = g.flowTimeLimitFlag;
+    const bool savedTestAny = g.testAnyCaller, savedTestSlice = g.testFlowSlice;
+    const bool savedInFrame = g.inFrame, savedAllow = g.allowDefer, savedInMain = g.inMainRun;
+    const bool savedEnabled = g.enabled.load(std::memory_order_relaxed);
+    const bool savedFlowWait = g.flowWait.load(std::memory_order_relaxed);
+    const auto savedCW = g.chooseWriter;
+    const uint64_t savedS = g.S, savedE = g.E, savedUnitUs = g.unitUs, savedFlowUs = g.flowFrameUs;
+    const int savedDepth = g.depth, savedDeferStreak = g.flowDeferStreak, savedSliceStreak = g.flowSliceStreak;
+    const DWORD savedGtId = g.gtId;
+
+    static uint8_t fakeFlag = 0;
+    static uint8_t sawFlagInOrig = 0xFF;
+    static int origCalls = 0;
+    static uint8_t origReturn = 3;
+    fakeFlag = 0;
+    sawFlagInOrig = 0xFF;
+    origCalls = 0;
+    origReturn = 3;
+
+    g.gtId = GetCurrentThreadId();
+    g.flowTimeLimitFlag = &fakeFlag;
+    g.testAnyCaller = true;
+    g.testFlowSlice = true;
+    g.chooseWriter = reinterpret_cast<ChooseWriterFn>(0x1);  // non-null so FlowWaitActive() is true
+    g.inFrame = true;
+    g.allowDefer = true;
+    g.inMainRun = false;
+    g.depth = 0;
+    g.enabled.store(true, std::memory_order_relaxed);
+    g.flowWait.store(true, std::memory_order_relaxed);
+    g.S = 10;
+    g.E = 10;
+    g.flowDeferStreak = 0;
+    g.flowSliceStreak = 0;
+    g.origRun = +[](void*, int32_t) -> uint8_t {
+        ++origCalls;
+        sawFlagInOrig = fakeFlag;
+        return origReturn;
+    };
+
+    // 1. Heavy NPC unit ran on this frame (unitUs = 2500 >= 1500): must defer with kFlowNotFinished (3) without calling origRun!
+    g.unitUs = 2500;
+    g.flowFrameUs = 0;
+    const uint8_t r1 = RunSessionHook(nullptr, kTestFlowKey);
+    const bool deferredOnNpc = (r1 == kFlowNotFinished && origCalls == 0 && fakeFlag == 0 && g.flowDeferredThisFrame);
+
+    // 2. Calm frame (unitUs = 0, flowFrameUs = 0): runs origRun with fakeFlag temporarily set to 1, then restores fakeFlag to 0!
+    g.unitUs = 0;
+    g.flowDeferredThisFrame = false;
+    g.flowSlicedThisFrame = false;
+    origReturn = 3;
+    const uint8_t r2 = RunSessionHook(nullptr, kTestFlowKey);
+    const bool slicedNatively = (r2 == kFlowNotFinished && origCalls == 1 && sawFlagInOrig == 1 && fakeFlag == 0 && g.flowSlicedThisFrame);
+
+    // 3. Second flow on same frame after flowFrameUs >= 2500: must defer with kFlowNotFinished (3)!
+    g.flowFrameUs = 3000;
+    g.flowDeferredThisFrame = false;
+    const uint8_t r3 = RunSessionHook(nullptr, kTestFlowKey);
+    const bool deferredSecondFlow = (r3 == kFlowNotFinished && origCalls == 1 && g.flowDeferredThisFrame);
+
+    // 4. Slice streak bound reached (flowSliceStreak == 4): runs with fakeFlag == 0 (unbudgeted completion)!
+    g.flowFrameUs = 0;
+    g.flowSliceStreak = 4;
+    origReturn = 4;
+    sawFlagInOrig = 0xFF;
+    const uint8_t r4 = RunSessionHook(nullptr, kTestFlowKey);
+    const bool boundCompleted = (r4 == 4 && origCalls == 2 && sawFlagInOrig == 0 && fakeFlag == 0);
+
+    // Restore state cleanly
+    g.origRun = savedOrigRun;
+    g.flowTimeLimitFlag = savedFlag;
+    g.testAnyCaller = savedTestAny;
+    g.testFlowSlice = savedTestSlice;
+    g.inFrame = savedInFrame;
+    g.allowDefer = savedAllow;
+    g.inMainRun = savedInMain;
+    g.enabled.store(savedEnabled, std::memory_order_relaxed);
+    g.flowWait.store(savedFlowWait, std::memory_order_relaxed);
+    g.chooseWriter = savedCW;
+    g.S = savedS;
+    g.E = savedE;
+    g.unitUs = savedUnitUs;
+    g.flowFrameUs = savedFlowUs;
+    g.depth = savedDepth;
+    g.flowDeferStreak = savedDeferStreak;
+    g.flowSliceStreak = savedSliceStreak;
+    g.flowDeferredThisFrame = false;
+    g.flowSlicedThisFrame = false;
+    g.gtId = savedGtId;
+    return deferredOnNpc && slicedNatively && deferredSecondFlow && boundCompleted;
+}
+
+// Parallel anim-eval deferral self-test helpers
+bool NpcPacingTestAnimBusyDiscover(const GameModule& game, uint32_t outRvas[7], uint32_t outOffs[5])
+{
+    if (!g.animBusyFound || !g.uobjObjects || !g.stageBFound) {
+        if (!g.fadeFound || !g.fadeClass || !game.text.Contains(reinterpret_cast<const uint8_t*>(g.fadeClass))) FindFade(game);
+        if (!g.weakGet || !game.text.Contains(reinterpret_cast<const uint8_t*>(g.weakGet))) FindDelegates(game);
+        if (!FindAnimEvalBusy(game)) return false;
+    }
+    auto rva = [&](const void* p) { return static_cast<uint32_t>(static_cast<const uint8_t*>(p) - game.base); };
+    outRvas[0] = rva(g.handleAnimTaskFn);
+    outRvas[1] = rva(g.initAnimWaitAt);
+    outRvas[2] = rva(g.overlayAnimWaitAt);
+    outRvas[3] = rva(reinterpret_cast<const void*>(g.skeletalMeshClass));
+    outRvas[4] = rva(g.pairedCharCtorAt);
+    outRvas[5] = rva(reinterpret_cast<const void*>(g.appearCompClass));
+    outRvas[6] = rva(g.stageBHeadAt);
+    outOffs[0] = g.animTaskOff;
+    outOffs[1] = g.bodyMeshOff;
+    outOffs[2] = g.headMeshOff;
+    outOffs[3] = g.appearCompOff;
+    outOffs[4] = g.appearHeadWeakOff;
+    return true;
+}
+
+bool NpcPacingTestStageBDiscover(const GameModule& game, uint32_t outRvas[7], uint32_t outOffs[3])
+{
+    if (!g.animBusyFound || !g.stageBFound || !g.uobjObjects) {
+        if (!g.fadeFound || !g.fadeClass || !game.text.Contains(reinterpret_cast<const uint8_t*>(g.fadeClass))) FindFade(game);
+        if (!g.weakGet || !game.text.Contains(reinterpret_cast<const uint8_t*>(g.weakGet))) FindDelegates(game);
+        if (!FindAnimEvalBusy(game)) return false;
+    }
+    if (!g.stageBFound || !g.stageBLayersCallSite || !g.stageBLayersOrig || !g.getPostProcFn || !g.initAnimLayersTailAt ||
+        !g.weakSet || !g.uobjObjects || !g.uobjNumElements)
+        return false;
+    auto rva = [&](const void* p) { return static_cast<uint32_t>(static_cast<const uint8_t*>(p) - game.base); };
+    outRvas[0] = rva(g.stageBLayersCallSite);
+    outRvas[1] = rva(reinterpret_cast<const void*>(g.stageBLayersOrig));
+    outRvas[2] = rva(g.getPostProcFn);
+    outRvas[3] = rva(g.initAnimLayersTailAt);
+    outRvas[4] = rva(reinterpret_cast<const void*>(g.weakSet));
+    outRvas[5] = rva(g.uobjObjects);
+    outRvas[6] = rva(g.uobjNumElements);
+    outOffs[0] = g.postProcAnimOff;
+    outOffs[1] = g.uobjUnusableMask;
+    outOffs[2] = kRfDestroyed;
+    return true;
+}
+
+bool NpcPacingTestAnimBusyCheckObjEx(int type, const uint8_t* inst, const uint8_t* (*skelCls)(), const uint8_t* (*charCls)(),
+                                     const uint8_t* (*appearCls)(), void* (*weakGet)(const void*),
+                                     uint8_t* const* const* uobjObjects, const int32_t* uobjNumElements, uint32_t uobjUnusableMask,
+                                     uint32_t animTaskOff, uint32_t bodyOff, uint32_t headOff, uint32_t appearOff,
+                                     uint32_t appearHeadWeakOff, uint32_t fadeOwnerOff)
+{
+    const bool savedFound = g.animBusyFound;
+    const auto savedSkel = g.skeletalMeshClass, savedChar = g.fadeClass, savedAppear = g.appearCompClass;
+    const auto savedWeak = g.weakGet;
+    const auto savedCb = g.testAnimBusy;
+    const auto savedObjs = g.uobjObjects;
+    const auto savedNum = g.uobjNumElements;
+    const uint32_t savedMask = g.uobjUnusableMask;
+    const uint32_t savedTask = g.animTaskOff, savedBody = g.bodyMeshOff, savedHead = g.headMeshOff, savedComp = g.appearCompOff,
+                   savedHeadWeak = g.appearHeadWeakOff, savedFadeOwner = g.fadeOwner;
+    g.testAnimBusy = nullptr;
+    g.animBusyFound = true;
+    g.skeletalMeshClass = skelCls;
+    g.fadeClass = charCls;
+    g.appearCompClass = appearCls;
+    g.weakGet = weakGet;
+    g.uobjObjects = uobjObjects;
+    g.uobjNumElements = uobjNumElements;
+    g.uobjUnusableMask = uobjUnusableMask;
+    g.animTaskOff = animTaskOff;
+    g.bodyMeshOff = bodyOff;
+    g.headMeshOff = headOff;
+    g.appearCompOff = appearOff;
+    g.appearHeadWeakOff = appearHeadWeakOff;
+    g.fadeOwner = fadeOwnerOff;
+    Entry e{};
+    e.type = type;
+    if (inst) memcpy(e.inst, inst, sizeof e.inst);
+    const bool busy = EntryAnimEvalBusy(e);
+    g.animBusyFound = savedFound;
+    g.skeletalMeshClass = savedSkel;
+    g.fadeClass = savedChar;
+    g.appearCompClass = savedAppear;
+    g.weakGet = savedWeak;
+    g.testAnimBusy = savedCb;
+    g.uobjObjects = savedObjs;
+    g.uobjNumElements = savedNum;
+    g.uobjUnusableMask = savedMask;
+    g.animTaskOff = savedTask;
+    g.bodyMeshOff = savedBody;
+    g.headMeshOff = savedHead;
+    g.appearCompOff = savedComp;
+    g.appearHeadWeakOff = savedHeadWeak;
+    g.fadeOwner = savedFadeOwner;
+    return busy;
+}
+
+bool NpcPacingTestAnimBusyCheckObj(int type, const uint8_t* inst, const uint8_t* (*skelCls)(), const uint8_t* (*charCls)(),
+                                   const uint8_t* (*appearCls)(), void* (*weakGet)(const void*), uint32_t animTaskOff,
+                                   uint32_t bodyOff, uint32_t headOff, uint32_t appearOff, uint32_t appearHeadWeakOff,
+                                   uint32_t fadeOwnerOff)
+{
+    return NpcPacingTestAnimBusyCheckObjEx(type, inst, skelCls, charCls, appearCls, weakGet, nullptr, nullptr, 0, animTaskOff, bodyOff,
+                                           headOff, appearOff, appearHeadWeakOff, fadeOwnerOff);
+}
+
+bool NpcPacingTestStageBUnit()
+{
+    // Save all touched State & Stats fields so this test leaves zero side effects.
+    const DWORD savedGt = g.gtId;
+    const uint64_t savedFrame = g.frame;
+    const bool savedEnabled = g.enabled.load(std::memory_order_relaxed);
+    const bool savedAllow = g.allowDefer, savedAnimFound = g.animBusyFound, savedStageBFound = g.stageBFound;
+    const auto savedSkel = g.skeletalMeshClass;
+    const auto savedWeakGet = g.weakGet;
+    const auto savedWeakSet = g.weakSet;
+    const auto savedOrig = g.stageBLayersOrig;
+    const auto savedObjs = g.uobjObjects;
+    const auto savedNum = g.uobjNumElements;
+    const uint32_t savedMask = g.uobjUnusableMask, savedTask = g.animTaskOff, savedPostProc = g.postProcAnimOff;
+    const size_t savedPendN = g.stageBPendingN;
+
+    struct alignas(16) FakeCls {
+        uint8_t hdr[0x30]{};
+        const void* const* chain = nullptr;
+        int32_t depth = 0;
+        uint8_t pad[0x14]{};
+    };
+    struct alignas(16) FakeObj {
+        uint8_t b[0xE00]{};
+    };
+    struct FakeItem {
+        const uint8_t* obj = nullptr;
+        uint32_t flags = 0;
+        int32_t cluster = 0;
+        int32_t serial = 0;
+        int32_t pad = 0;
+    };
+    static_assert(sizeof(FakeItem) == 24, "FUObjectItem layout");
+
+    static FakeCls clsObj, clsSkel, clsAnim;
+    static const void* chObj[1] = {&clsObj.chain};
+    static const void* chSkel[2] = {&clsObj.chain, &clsSkel.chain};
+    static const void* chAnim[2] = {&clsObj.chain, &clsAnim.chain};
+    static FakeObj headMesh, postProc, postProc2;
+    static FakeItem items[16];
+    static uint8_t* chunkPtr = reinterpret_cast<uint8_t*>(items);
+    static uint8_t* const* chunks = &chunkPtr;
+    static int32_t numElems = 16;
+    static int origCalls = 0;
+    static uint8_t* lastPostProc = nullptr;
+
+    memset(&clsObj, 0, sizeof clsObj);
+    memset(&clsSkel, 0, sizeof clsSkel);
+    memset(&clsAnim, 0, sizeof clsAnim);
+    memset(&headMesh, 0, sizeof headMesh);
+    memset(&postProc, 0, sizeof postProc);
+    memset(&postProc2, 0, sizeof postProc2);
+    memset(items, 0, sizeof items);
+    origCalls = 0;
+    lastPostProc = nullptr;
+
+    clsObj.chain = chObj;
+    clsObj.depth = 0;
+    clsSkel.chain = chSkel;
+    clsSkel.depth = 1;
+    clsAnim.chain = chAnim;
+    clsAnim.depth = 1;
+
+    auto setIdx = [](uint8_t* p, int32_t idx, int32_t serial) {
+        memcpy(p + kObjInternalIndexOff, &idx, 4);
+        items[idx].obj = p;
+        items[idx].flags = 0;
+        items[idx].serial = serial;
+    };
+    auto setPtr = [](uint8_t* p, uint32_t off, const void* v) { memcpy(p + off, &v, 8); };
+    auto setU32 = [](uint8_t* p, uint32_t off, uint32_t v) { memcpy(p + off, &v, 4); };
+
+    setIdx(reinterpret_cast<uint8_t*>(&clsObj), 1, 101);
+    setIdx(reinterpret_cast<uint8_t*>(&clsSkel), 2, 102);
+    setIdx(reinterpret_cast<uint8_t*>(&clsAnim), 3, 103);
+    setIdx(headMesh.b, 4, 104);
+    setIdx(postProc.b, 5, 105);
+    setIdx(postProc2.b, 6, 106);
+
+    setPtr(reinterpret_cast<uint8_t*>(&clsObj), 0x10, &clsObj);
+    setPtr(reinterpret_cast<uint8_t*>(&clsSkel), 0x10, &clsObj);
+    setPtr(reinterpret_cast<uint8_t*>(&clsAnim), 0x10, &clsObj);
+    setPtr(headMesh.b, 0x10, &clsSkel);
+    setPtr(postProc.b, 0x10, &clsAnim);
+    setPtr(postProc.b, 0x20, headMesh.b);
+    setPtr(postProc2.b, 0x10, &clsAnim);
+    setPtr(postProc2.b, 0x20, headMesh.b);
+    setPtr(headMesh.b, 0x940, postProc.b);
+
+    auto fakeWeakGet = +[](const void* w) -> void* {
+        int32_t idx = -1, ser = 0;
+        memcpy(&idx, w, 4);
+        memcpy(&ser, static_cast<const uint8_t*>(w) + 4, 4);
+        if (ser == 0 || idx < 0 || idx >= numElems) return nullptr;
+        if (items[idx].serial != ser || (items[idx].flags & 0x30200000u) != 0) return nullptr;
+        return const_cast<uint8_t*>(items[idx].obj);
+    };
+    auto fakeWeakSet = +[](void* w, const void* obj) {
+        int32_t idx = -1, ser = 0;
+        if (obj) {
+            memcpy(&idx, static_cast<const uint8_t*>(obj) + kObjInternalIndexOff, 4);
+            if (idx >= 0 && idx < numElems && items[idx].obj == obj) ser = items[idx].serial;
+        }
+        memcpy(w, &idx, 4);
+        memcpy(static_cast<uint8_t*>(w) + 4, &ser, 4);
+    };
+    auto fakeOrig = +[](uint8_t* pp) {
+        ++origCalls;
+        lastPostProc = pp;
+    };
+    auto getSkel = +[]() -> const uint8_t* { return reinterpret_cast<const uint8_t*>(&clsSkel); };
+
+    g.gtId = GetCurrentThreadId();
+    g.frame = 100;
+    g.enabled.store(true, std::memory_order_relaxed);
+    g.allowDefer = true;
+    g.animBusyFound = true;
+    g.stageBFound = true;
+    g.skeletalMeshClass = getSkel;
+    g.weakGet = fakeWeakGet;
+    g.weakSet = fakeWeakSet;
+    g.stageBLayersOrig = fakeOrig;
+    g.uobjObjects = &chunks;
+    g.uobjNumElements = &numElems;
+    g.uobjUnusableMask = 0x30200000u;
+    g.animTaskOff = 0xDC0;
+    g.postProcAnimOff = 0x940;
+    g.stageBPendingN = 0;
+
+    // 1. [HeadMesh+0xDC0] == 0 -> immediate pass-through
+    StageBPostProcLayersHook(postProc.b);
+    const bool passThroughOk = (origCalls == 1 && lastPostProc == postProc.b && g.stageBPendingN == 0);
+
+    // 2. [HeadMesh+0xDC0] != 0 -> deferred + deduplicated; stays pending while busy (< 2 frames); flushes when task clears!
+    const void* fakeTask = reinterpret_cast<const void*>(static_cast<uintptr_t>(0xBEEF0010ull));
+    setPtr(headMesh.b, 0xDC0, fakeTask);
+    StageBPostProcLayersHook(postProc.b);
+    StageBPostProcLayersHook(postProc.b);  // duplicate must dedup
+    const bool deferredOk = (origCalls == 1 && g.stageBPendingN == 1);
+
+    g.frame = 101;
+    FlushDeferredStageBLayers(false);  // age == 1, still busy -> must stay deferred
+    const bool stillWaitingOk = (origCalls == 1 && g.stageBPendingN == 1);
+
+    setPtr(headMesh.b, 0xDC0, nullptr);
+    FlushDeferredStageBLayers(false);  // cleared -> must run now!
+    const bool flushOnClearOk = (origCalls == 2 && lastPostProc == postProc.b && g.stageBPendingN == 0);
+
+    // 3. Stale/destroyed/replaced safety: RF_BeginDestroyed, RF_FinishDestroyed, GUObjectArray Garbage, serial reuse, replaced postProc
+    bool staleAllOk = true;
+    for (int mode = 0; mode < 5; ++mode) {
+        setU32(postProc.b, kObjFlagsOff, 0);
+        setU32(headMesh.b, kObjFlagsOff, 0);
+        items[5].flags = 0;
+        items[5].serial = 105;
+        items[5].obj = postProc.b;
+        setPtr(headMesh.b, 0x940, postProc.b);
+        setPtr(headMesh.b, 0xDC0, fakeTask);
+        StageBPostProcLayersHook(postProc.b);
+        if (g.stageBPendingN != 1) staleAllOk = false;
+        setPtr(headMesh.b, 0xDC0, nullptr);
+        if (mode == 0) setU32(postProc.b, kObjFlagsOff, kRfBeginDestroyed);        // 0x00008000
+        else if (mode == 1) setU32(headMesh.b, kObjFlagsOff, kRfFinishDestroyed);  // 0x00010000
+        else if (mode == 2) items[5].flags = 0x00200000u;                          // GUObjectArray Garbage
+        else if (mode == 3) items[5].serial = 999;                                 // weak serial reuse
+        else if (mode == 4) setPtr(headMesh.b, 0x940, postProc2.b);                // PostProcessAnimInstance replaced
+        const int before = origCalls;
+        FlushDeferredStageBLayers(false);
+        if (origCalls != before || g.stageBPendingN != 0) staleAllOk = false;
+    }
+
+    // 4. Hard bound (age >= 2 frames while still busy) + force drain both flush cleanly without starvation
+    setU32(postProc.b, kObjFlagsOff, 0);
+    setU32(headMesh.b, kObjFlagsOff, 0);
+    items[5].flags = 0;
+    items[5].serial = 105;
+    setPtr(headMesh.b, 0x940, postProc.b);
+    setPtr(headMesh.b, 0xDC0, fakeTask);
+    g.frame = 200;
+    StageBPostProcLayersHook(postProc.b);
+    g.frame = 202;  // age == 2 >= kStageBMaxDelayFrames
+    FlushDeferredStageBLayers(false);
+    const bool hardBoundOk = (origCalls == 3 && g.stageBPendingN == 0);
+
+    g.frame = 210;
+    StageBPostProcLayersHook(postProc.b);
+    FlushDeferredStageBLayers(true);  // force drain at age 0
+    const bool forceDrainOk = (origCalls == 4 && g.stageBPendingN == 0);
+
+    // Clear test-generated counters and restore state
+    s.stageBChecked.store(0, std::memory_order_relaxed);
+    s.stageBDeferred.store(0, std::memory_order_relaxed);
+    s.stageBSelected.store(0, std::memory_order_relaxed);
+    s.stageBExecuted.store(0, std::memory_order_relaxed);
+    s.stageBFlushed.store(0, std::memory_order_relaxed);
+    s.stageBSkippedAtDispatch.store(0, std::memory_order_relaxed);
+    s.stageBRequeued.store(0, std::memory_order_relaxed);
+    s.stageBStale.store(0, std::memory_order_relaxed);
+    s.stageBFallback.store(0, std::memory_order_relaxed);
+    g.gtId = savedGt;
+    g.frame = savedFrame;
+    g.enabled.store(savedEnabled, std::memory_order_relaxed);
+    g.allowDefer = savedAllow;
+    g.animBusyFound = savedAnimFound;
+    g.stageBFound = savedStageBFound;
+    g.skeletalMeshClass = savedSkel;
+    g.weakGet = savedWeakGet;
+    g.weakSet = savedWeakSet;
+    g.stageBLayersOrig = savedOrig;
+    g.uobjObjects = savedObjs;
+    g.uobjNumElements = savedNum;
+    g.uobjUnusableMask = savedMask;
+    g.animTaskOff = savedTask;
+    g.postProcAnimOff = savedPostProc;
+    g.stageBPendingN = savedPendN;
+    return passThroughOk && deferredOk && stillWaitingOk && flushOnClearOk && staleAllOk && hardBoundOk && forceDrainOk;
+}
+
+void NpcPacingTestStageBCounts(uint64_t out[9], bool reset)
+{
+    std::atomic<uint64_t>* const ptrs[9] = {
+        &s.stageBChecked, &s.stageBDeferred, &s.stageBSelected, &s.stageBExecuted, &s.stageBFlushed,
+        &s.stageBSkippedAtDispatch, &s.stageBRequeued, &s.stageBStale, &s.stageBFallback,
+    };
+    for (int i = 0; i < 9; ++i) {
+        const uint64_t v = reset ? ptrs[i]->exchange(0, std::memory_order_relaxed) : ptrs[i]->load(std::memory_order_relaxed);
+        if (out) out[i] = v;
+    }
+}
+
+// Stage-B weak-identity unit test: verifies weak-identity re-resolution and re-validation across callbacks in a multi-item Stage B batch.
+// Covers: (1) mid-batch replacement of item B's PostProcessAnimInstance while old instance stays alive,
+// (2) mid-batch serial reuse / destruction of item B, (3) mid-batch newly-busy item B requeued with original deadline preserved,
+// (4) mid-batch re-entrant StageBPostProcLayersHook enqueue + busy -> deduplicated with earlier deadline preserved,
+// (5) force=true drains busy item B as fallback while still skipping destroyed/replaced item B,
+// (6) exact selected == executed + skippedAtDispatch accounting invariant.
+bool NpcPacingTestStageBWeakReResolveUnit()
+{
+    const DWORD savedGt = g.gtId;
+    const uint64_t savedFrame = g.frame;
+    const bool savedEnabled = g.enabled.load(std::memory_order_relaxed);
+    const bool savedAllow = g.allowDefer, savedAnimFound = g.animBusyFound, savedStageBFound = g.stageBFound;
+    const auto savedSkel = g.skeletalMeshClass;
+    const auto savedWeakGet = g.weakGet;
+    const auto savedWeakSet = g.weakSet;
+    const auto savedOrig = g.stageBLayersOrig;
+    const auto savedObjs = g.uobjObjects;
+    const auto savedNum = g.uobjNumElements;
+    const uint32_t savedMask = g.uobjUnusableMask, savedTask = g.animTaskOff, savedPostProc = g.postProcAnimOff;
+    const size_t savedPendN = g.stageBPendingN;
+
+    struct alignas(16) FakeCls {
+        uint8_t hdr[0x30]{};
+        const void* const* chain = nullptr;
+        int32_t depth = 0;
+        uint8_t pad[0x14]{};
+    };
+    struct alignas(16) FakeObj {
+        uint8_t b[0xE00]{};
+    };
+    struct FakeItem {
+        const uint8_t* obj = nullptr;
+        uint32_t flags = 0;
+        int32_t cluster = 0;
+        int32_t serial = 0;
+        int32_t pad = 0;
+    };
+    static_assert(sizeof(FakeItem) == 24, "FUObjectItem layout");
+
+    static FakeCls clsObj, clsSkel, clsAnim;
+    static const void* chObj[1] = {&clsObj.chain};
+    static const void* chSkel[2] = {&clsObj.chain, &clsSkel.chain};
+    static const void* chAnim[2] = {&clsObj.chain, &clsAnim.chain};
+    static FakeObj meshA, ppA, meshB, ppB, ppB2;
+    static FakeItem items[16];
+    static uint8_t* chunkPtr = reinterpret_cast<uint8_t*>(items);
+    static uint8_t* const* chunks = &chunkPtr;
+    static int32_t numElems = 16;
+    static int callsA = 0, callsB = 0, callsOther = 0;
+    static int scenario = 0;
+    static const void* kFakeTask = reinterpret_cast<const void*>(static_cast<uintptr_t>(0xBEEF0020ull));
+
+    auto setIdx = [](uint8_t* p, int32_t idx, int32_t serial) {
+        memcpy(p + kObjInternalIndexOff, &idx, 4);
+        items[idx].obj = p;
+        items[idx].flags = 0;
+        items[idx].serial = serial;
+    };
+    auto setPtr = [](uint8_t* p, uint32_t off, const void* v) { memcpy(p + off, &v, 8); };
+
+    auto resetFixture = [&]() {
+        memset(&clsObj, 0, sizeof clsObj);
+        memset(&clsSkel, 0, sizeof clsSkel);
+        memset(&clsAnim, 0, sizeof clsAnim);
+        memset(&meshA, 0, sizeof meshA);
+        memset(&ppA, 0, sizeof ppA);
+        memset(&meshB, 0, sizeof meshB);
+        memset(&ppB, 0, sizeof ppB);
+        memset(&ppB2, 0, sizeof ppB2);
+        memset(items, 0, sizeof items);
+        clsObj.chain = chObj;
+        clsObj.depth = 0;
+        clsSkel.chain = chSkel;
+        clsSkel.depth = 1;
+        clsAnim.chain = chAnim;
+        clsAnim.depth = 1;
+        setIdx(reinterpret_cast<uint8_t*>(&clsObj), 1, 101);
+        setIdx(reinterpret_cast<uint8_t*>(&clsSkel), 2, 102);
+        setIdx(reinterpret_cast<uint8_t*>(&clsAnim), 3, 103);
+        setIdx(meshA.b, 4, 204);
+        setIdx(ppA.b, 5, 205);
+        setIdx(meshB.b, 6, 206);
+        setIdx(ppB.b, 7, 207);
+        setIdx(ppB2.b, 8, 208);
+        setPtr(reinterpret_cast<uint8_t*>(&clsObj), 0x10, &clsObj);
+        setPtr(reinterpret_cast<uint8_t*>(&clsSkel), 0x10, &clsObj);
+        setPtr(reinterpret_cast<uint8_t*>(&clsAnim), 0x10, &clsObj);
+        setPtr(meshA.b, 0x10, &clsSkel);
+        setPtr(ppA.b, 0x10, &clsAnim);
+        setPtr(ppA.b, 0x20, meshA.b);
+        setPtr(meshA.b, 0x940, ppA.b);
+        setPtr(meshB.b, 0x10, &clsSkel);
+        setPtr(ppB.b, 0x10, &clsAnim);
+        setPtr(ppB.b, 0x20, meshB.b);
+        setPtr(ppB2.b, 0x10, &clsAnim);
+        setPtr(ppB2.b, 0x20, meshB.b);
+        setPtr(meshB.b, 0x940, ppB.b);
+        callsA = callsB = callsOther = 0;
+        g.stageBPendingN = 0;
+        NpcPacingTestStageBCounts(nullptr, true);
+    };
+
+    auto fakeWeakGet = +[](const void* w) -> void* {
+        int32_t idx = -1, ser = 0;
+        memcpy(&idx, w, 4);
+        memcpy(&ser, static_cast<const uint8_t*>(w) + 4, 4);
+        if (ser == 0 || idx < 0 || idx >= numElems) return nullptr;
+        if (items[idx].serial != ser || (items[idx].flags & 0x30200000u) != 0) return nullptr;
+        return const_cast<uint8_t*>(items[idx].obj);
+    };
+    auto fakeWeakSet = +[](void* w, const void* obj) {
+        int32_t idx = -1, ser = 0;
+        if (obj) {
+            memcpy(&idx, static_cast<const uint8_t*>(obj) + kObjInternalIndexOff, 4);
+            if (idx >= 0 && idx < numElems && items[idx].obj == obj) ser = items[idx].serial;
+        }
+        memcpy(w, &idx, 4);
+        memcpy(static_cast<uint8_t*>(w) + 4, &ser, 4);
+    };
+    auto getSkel = +[]() -> const uint8_t* { return reinterpret_cast<const uint8_t*>(&clsSkel); };
+    auto fakeOrig = +[](uint8_t* pp) {
+        if (pp == ppA.b) {
+            ++callsA;
+            if (scenario == 1) {
+                // Mid-batch: replace meshB->PostProcessAnimInstance while ppB stays completely alive!
+                const void* p2 = ppB2.b;
+                memcpy(meshB.b + 0x940, &p2, 8);
+            } else if (scenario == 2) {
+                // Mid-batch: bump ppB serial (simulates destroy + slot reuse)
+                items[7].serial = 999;
+            } else if (scenario == 3) {
+                // Mid-batch: mark meshB RF_BeginDestroyed
+                const uint32_t fl = kRfBeginDestroyed;
+                memcpy(meshB.b + kObjFlagsOff, &fl, 4);
+            } else if (scenario == 4) {
+                // Mid-batch: kick off a NEW parallel anim eval task on meshB
+                memcpy(meshB.b + 0xDC0, &kFakeTask, 8);
+            } else if (scenario == 5) {
+                // Mid-batch: kick off new parallel anim eval task on meshB AND re-entrantly enqueue ppB at newer frame!
+                memcpy(meshB.b + 0xDC0, &kFakeTask, 8);
+                StageBPostProcLayersHook(ppB.b);
+            } else if (scenario == 6) {
+                // Mid-batch under force=true: kick off new parallel anim task on meshB (must still drain as fallback)
+                memcpy(meshB.b + 0xDC0, &kFakeTask, 8);
+            } else if (scenario == 7) {
+                // Mid-batch under force=true: invalidate meshB via GUObjectArray Garbage flag (must still skip!)
+                items[6].flags = 0x00200000u;
+            }
+        } else if (pp == ppB.b) {
+            ++callsB;
+        } else {
+            ++callsOther;
+        }
+    };
+
+    g.gtId = GetCurrentThreadId();
+    g.enabled.store(true, std::memory_order_relaxed);
+    g.allowDefer = true;
+    g.animBusyFound = true;
+    g.stageBFound = true;
+    g.skeletalMeshClass = getSkel;
+    g.weakGet = fakeWeakGet;
+    g.weakSet = fakeWeakSet;
+    g.stageBLayersOrig = fakeOrig;
+    g.uobjObjects = &chunks;
+    g.uobjNumElements = &numElems;
+    g.uobjUnusableMask = 0x30200000u;
+    g.animTaskOff = 0xDC0;
+    g.postProcAnimOff = 0x940;
+
+    auto deferBothBusyThenIdle = [&](uint64_t deferFrame, uint64_t flushFrame) {
+        g.frame = deferFrame;
+        setPtr(meshA.b, 0xDC0, kFakeTask);
+        setPtr(meshB.b, 0xDC0, kFakeTask);
+        StageBPostProcLayersHook(ppA.b);
+        StageBPostProcLayersHook(ppB.b);
+        g.frame = flushFrame;
+        setPtr(meshA.b, 0xDC0, nullptr);
+        setPtr(meshB.b, 0xDC0, nullptr);
+    };
+
+    uint64_t c[9] = {};
+    // 1. Mid-batch PostProcessAnimInstance replacement while old instance remains alive
+    resetFixture();
+    scenario = 1;
+    deferBothBusyThenIdle(100, 100);
+    FlushDeferredStageBLayers(false);
+    NpcPacingTestStageBCounts(c, false);
+    const bool replaceOk = (callsA == 1 && callsB == 0 && callsOther == 0 && g.stageBPendingN == 0 &&
+                            c[2] == 2 && c[3] == 1 && c[4] == 1 && c[5] == 1 && c[6] == 0 && c[7] == 1 && c[8] == 0);
+
+    // 2. Mid-batch weak serial reuse
+    resetFixture();
+    scenario = 2;
+    deferBothBusyThenIdle(200, 200);
+    FlushDeferredStageBLayers(false);
+    NpcPacingTestStageBCounts(c, false);
+    const bool serialOk = (callsA == 1 && callsB == 0 && g.stageBPendingN == 0 &&
+                           c[2] == 2 && c[3] == 1 && c[5] == 1 && c[7] == 1);
+
+    // 3. Mid-batch RF_BeginDestroyed on meshB
+    resetFixture();
+    scenario = 3;
+    deferBothBusyThenIdle(250, 250);
+    FlushDeferredStageBLayers(false);
+    NpcPacingTestStageBCounts(c, false);
+    const bool destroyedOk = (callsA == 1 && callsB == 0 && g.stageBPendingN == 0 &&
+                              c[2] == 2 && c[3] == 1 && c[5] == 1 && c[7] == 1);
+
+    // 4. Mid-batch newly-busy meshB -> requeued preserving original sinceFrame deadline (300)
+    resetFixture();
+    scenario = 4;
+    deferBothBusyThenIdle(300, 301);  // age == 1 < 2
+    FlushDeferredStageBLayers(false);
+    NpcPacingTestStageBCounts(c, false);
+    const bool requeueStep1Ok = (callsA == 1 && callsB == 0 && g.stageBPendingN == 1 && g.stageBPending[0].sinceFrame == 300 &&
+                                 c[2] == 2 && c[3] == 1 && c[4] == 1 && c[5] == 1 && c[6] == 1 && c[7] == 0);
+    g.frame = 302;  // age == 2 from original 300 -> must flush via hard bound even while meshB stays busy!
+    FlushDeferredStageBLayers(false);
+    NpcPacingTestStageBCounts(c, false);
+    const bool requeueStep2Ok = (callsB == 1 && g.stageBPendingN == 0 && c[2] == 3 && c[3] == 2 && c[8] == 1 && c[2] == c[3] + c[5]);
+
+    // 5. Mid-batch re-entrant StageBPostProcLayersHook enqueue + busy -> deduplicates AND keeps earlier deadline (400 < 401)
+    resetFixture();
+    scenario = 5;
+    deferBothBusyThenIdle(400, 401);
+    FlushDeferredStageBLayers(false);
+    NpcPacingTestStageBCounts(c, false);
+    const bool dedupStep1Ok = (callsA == 1 && callsB == 0 && g.stageBPendingN == 1 && g.stageBPending[0].sinceFrame == 400 &&
+                               c[2] == 2 && c[3] == 1 && c[5] == 1 && c[6] == 1);
+    g.frame = 402;  // age == 2 from 400 (would be only 1 if 401 had won!) -> must flush now!
+    FlushDeferredStageBLayers(false);
+    NpcPacingTestStageBCounts(c, false);
+    const bool dedupStep2Ok = (callsB == 1 && g.stageBPendingN == 0 && c[2] == 3 && c[3] == 2 && c[8] == 1 && c[2] == c[3] + c[5]);
+
+    // 6. force=true: newly-busy item B still drains as fallback (never requeued)
+    resetFixture();
+    scenario = 6;
+    deferBothBusyThenIdle(500, 500);
+    FlushDeferredStageBLayers(true);
+    NpcPacingTestStageBCounts(c, false);
+    const bool forceBusyOk = (callsA == 1 && callsB == 1 && g.stageBPendingN == 0 &&
+                              c[2] == 2 && c[3] == 2 && c[4] == 1 && c[5] == 0 && c[8] == 1);
+
+    // 7. force=true: invalidated item B is STILL skipped (never called!)
+    resetFixture();
+    scenario = 7;
+    deferBothBusyThenIdle(600, 600);
+    FlushDeferredStageBLayers(true);
+    NpcPacingTestStageBCounts(c, false);
+    const bool forceDeadOk = (callsA == 1 && callsB == 0 && g.stageBPendingN == 0 &&
+                              c[2] == 2 && c[3] == 1 && c[5] == 1 && c[7] == 1);
+
+    NpcPacingTestStageBCounts(nullptr, true);
+    g.gtId = savedGt;
+    g.frame = savedFrame;
+    g.enabled.store(savedEnabled, std::memory_order_relaxed);
+    g.allowDefer = savedAllow;
+    g.animBusyFound = savedAnimFound;
+    g.stageBFound = savedStageBFound;
+    g.skeletalMeshClass = savedSkel;
+    g.weakGet = savedWeakGet;
+    g.weakSet = savedWeakSet;
+    g.stageBLayersOrig = savedOrig;
+    g.uobjObjects = savedObjs;
+    g.uobjNumElements = savedNum;
+    g.uobjUnusableMask = savedMask;
+    g.animTaskOff = savedTask;
+    g.postProcAnimOff = savedPostProc;
+    g.stageBPendingN = savedPendN;
+    return replaceOk && serialOk && destroyedOk && requeueStep1Ok && requeueStep2Ok && dedupStep1Ok && dedupStep2Ok &&
+           forceBusyOk && forceDeadOk;
+}
+
+void NpcPacingTestSetAnimBusy(bool (*cb)(int type, const uint8_t* inst, uintptr_t key)) { g.testAnimBusy = cb; }
+
+void NpcPacingTestAnimBusyCounts(uint64_t* deferred, uint64_t* fallbackBound, bool reset)
+{
+    if (reset) {
+        const uint64_t d = s.animBusyDeferred.exchange(0, std::memory_order_relaxed);
+        const uint64_t f = s.animBusyFallbackBound.exchange(0, std::memory_order_relaxed);
+        if (deferred) *deferred = d;
+        if (fallbackBound) *fallbackBound = f;
+    } else {
+        if (deferred) *deferred = s.animBusyDeferred.load(std::memory_order_relaxed);
+        if (fallbackBound) *fallbackBound = s.animBusyFallbackBound.load(std::memory_order_relaxed);
+    }
 }
 
 }  // namespace opf

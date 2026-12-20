@@ -31,6 +31,7 @@
 // parameter. Anything else (other materials, a cloud material of another mod or of a later game version) is left as it is.
 // Found by byte pattern and checked; not found: nothing is written. 0 (live) = the game's values, bit for bit.
 #include "common.h"
+#include "rollback_safe.h"
 
 #include <atomic>
 #include <cfloat>
@@ -416,6 +417,52 @@ void Report(const char* why)
     Log("[clouds] ... 1st layer's coverage %s; the sun's light function: coverage %s", one, sun);
 }
 
+bool CommitCloudEmptyLayerPatch(uint8_t* fn, const rollback::RollbackOps& ops = {},
+                                rollback::RollbackOutcome* outRo = nullptr, const char** errOut = nullptr)
+{
+    // entry jump -> near stub -> FillHook; the trampoline runs the 6 moved bytes (three whole instructions, position
+    // independent; r11 = rsp is taken there, as after the game's own call) and jumps back.
+    uint8_t* const mem = AllocNearGame(64);
+    if (!mem) {
+        if (errOut) *errOut = "no free memory near the game's code";
+        return false;
+    }
+    const uint8_t jmpAbs[6] = {0xFF, 0x25, 0, 0, 0, 0};
+    const uint8_t* const back = fn + kSteal;
+    void* const hook = reinterpret_cast<void*>(&FillHook);
+    memcpy(mem, fn, kSteal);
+    memcpy(mem + kSteal, jmpAbs, 6);
+    memcpy(mem + kSteal + 6, &back, 8);
+    uint8_t* const stub = mem + 32;
+    memcpy(stub, jmpAbs, 6);
+    memcpy(stub + 6, &hook, 8);
+    const int64_t rel = stub - (fn + 5);
+    const int32_t rel32 = static_cast<int32_t>(rel);
+    if (rel != rel32) {
+        const auto freeFn = ops.freeCode ? ops.freeCode : &FreeOwnCode;
+        (void)freeFn(mem);
+        if (errOut) *errOut = "a stub is out of reach";
+        return false;
+    }
+    if (!rollback::SealExecMemoryOrFree(mem, 64, "clouds", ops)) {
+        if (errOut) *errOut = "could not seal trampoline memory";
+        return false;
+    }
+    uint8_t jump[kSteal] = {0xE9, 0, 0, 0, 0, 0x90};
+    memcpy(jump + 1, &rel32, 4);
+    g_orig = reinterpret_cast<FillFn>(mem);
+    const rollback::PatchSite site = rollback::PatchSite::MakeCode(fn, jump, kSteal);
+    const rollback::RollbackOutcome ro = rollback::ApplyPatchTransaction(
+        std::span<const rollback::PatchSite>(&site, 1), mem, {}, /*liveExposed=*/false, "clouds", ops);
+    if (outRo) *outRo = ro;
+    if (!ro.applied) {
+        if (ro.canClearOriginals) g_orig = nullptr;
+        if (errOut) *errOut = "could not write the entry jump";
+        return false;
+    }
+    return true;
+}
+
 }  // namespace
 
 const char* CloudLayerFind(const GameModule& game, uint8_t** fill)
@@ -453,34 +500,9 @@ bool InstallCloudEmptyLayerFix(bool beforeGameCode)
     }
     g_fname = reinterpret_cast<FNameFn>(FindFNameCtor());
     if (!g_fname) return Fail("FName's constructor not found");
-    // entry jump -> near stub -> FillHook; the trampoline runs the 6 moved bytes (three whole instructions, position
-    // independent; r11 = rsp is taken there, as after the game's own call) and jumps back.
-    uint8_t* const mem = AllocNearGame(64);
-    if (!mem) return Fail("no free memory near the game's code");
-    const uint8_t jmpAbs[6] = {0xFF, 0x25, 0, 0, 0, 0};
-    const uint8_t* const back = fn + kSteal;
-    void* const hook = reinterpret_cast<void*>(&FillHook);
-    memcpy(mem, fn, kSteal);
-    memcpy(mem + kSteal, jmpAbs, 6);
-    memcpy(mem + kSteal + 6, &back, 8);
-    uint8_t* const stub = mem + 32;
-    memcpy(stub, jmpAbs, 6);
-    memcpy(stub + 6, &hook, 8);
-    const int64_t rel = stub - (fn + 5);
-    const int32_t rel32 = static_cast<int32_t>(rel);
-    DWORD old;
-    if (rel != rel32 || !VirtualProtect(mem, 64, PAGE_EXECUTE_READ, &old)) {
-        FreeOwnCode(mem);
-        return Fail("a stub is out of reach");
-    }
-    FlushInstructionCache(GetCurrentProcess(), mem, 64);
-    uint8_t jump[kSteal] = {0xE9, 0, 0, 0, 0, 0x90};
-    memcpy(jump + 1, &rel32, 4);
-    g_orig = reinterpret_cast<FillFn>(mem);
-    if (!WriteCode(fn, std::span<const uint8_t>(jump, kSteal))) {
-        g_orig = nullptr;
-        FreeOwnCode(mem);
-        return Fail("could not write the entry jump");
+    const char* err = nullptr;
+    if (!CommitCloudEmptyLayerPatch(fn, {}, nullptr, &err)) {
+        return Fail(err ? err : "could not write the entry jump");
     }
     g_installed = true;
     Log("[clouds] CloudEmptyLayerFix installed: a material's parameter block is filled at exe+0x%llX",
@@ -727,6 +749,146 @@ int CloudLayerTestLogic()  // 0 = all passed, else a bit per failed case
         c->changed = 0;
     }
     return bad;
+}
+
+const char* CloudEmptyLayerTestRollback()
+{
+    const FillFn savedOrig = g_orig;
+    struct Mock {
+        bool failProtect = false;
+        bool failFlush = false;
+        bool failWrite = false;
+        size_t partialBytes = 0;  // 0 = complete write before returning false
+        bool failRestore = false;
+        int writeCalls = 0;
+        int freeCalls = 0;
+        int tornCalls = 0;
+    };
+    static Mock* s_mock = nullptr;
+    auto protFn = +[](void* a, size_t sz, DWORD prot, DWORD* old) -> BOOL {
+        if (s_mock && s_mock->failProtect) return FALSE;
+        return VirtualProtect(a, sz, prot, old);
+    };
+    auto flushFn = +[](HANDLE h, const void* a, size_t sz) -> BOOL {
+        if (s_mock && s_mock->failFlush) return FALSE;
+        return FlushInstructionCache(h, a, sz);
+    };
+    auto freeFn = +[](void* base) -> BOOL {
+        if (s_mock) ++s_mock->freeCalls;
+        return FreeOwnCode(base);
+    };
+    auto tornFn = +[](const char*, const void*, size_t, void*) {
+        if (s_mock) ++s_mock->tornCalls;
+    };
+    auto writeFn = +[](void* at, std::span<const uint8_t> bytes) -> bool {
+        const int call = s_mock ? ++s_mock->writeCalls : 0;
+        if (s_mock && s_mock->failWrite && call == 1) {
+            const size_t n = (s_mock->partialBytes > 0 && s_mock->partialBytes < bytes.size()) ? s_mock->partialBytes : bytes.size();
+            memcpy(at, bytes.data(), n);
+            return false;
+        }
+        if (s_mock && s_mock->failRestore && call > 1) return false;
+        memcpy(at, bytes.data(), bytes.size());
+        return true;
+    };
+
+    uint8_t* const fakeFn = AllocNearGame(4096);
+    if (!fakeFn) return "cloudlayer rollback: alloc failed";
+    static constexpr uint8_t kOrig[kSteal] = {0x4C, 0x8B, 0xDC, 0x55, 0x41, 0x54};
+    const char* fail = nullptr;
+
+    // 0. RX VirtualProtect / FlushInstructionCache failure aborts before any EXE write, frees mem, keeps g_orig null
+    for (int mode = 0; mode < 2 && !fail; ++mode) {
+        memcpy(fakeFn, kOrig, sizeof kOrig);
+        g_orig = nullptr;
+        Mock m{};
+        m.failProtect = (mode == 0);
+        m.failFlush = (mode == 1);
+        s_mock = &m;
+        rollback::RollbackOps ops{};
+        ops.protectMem = protFn;
+        ops.flushCache = flushFn;
+        ops.freeCode = freeFn;
+        ops.writeCode = writeFn;
+        ops.onTornInstruction = tornFn;
+        const bool ok = CommitCloudEmptyLayerPatch(fakeFn, ops);
+        s_mock = nullptr;
+        if (ok || g_orig != nullptr || m.writeCalls != 0 || m.freeCalls != 1 || memcmp(fakeFn, kOrig, sizeof kOrig) != 0) {
+            fail = "cloudlayer rollback: sealing failure must abort before write, free mem, and leave g_orig null";
+        }
+    }
+
+    // (a) Complete write followed by post-write protect/flush failure where restore succeeds -> frees mem, clears g_orig
+    if (!fail) {
+        memcpy(fakeFn, kOrig, sizeof kOrig);
+        g_orig = nullptr;
+        Mock m{};
+        m.failWrite = true;
+        m.partialBytes = 0;
+        m.failRestore = false;
+        s_mock = &m;
+        rollback::RollbackOps ops{};
+        ops.freeCode = freeFn;
+        ops.writeCode = writeFn;
+        ops.onTornInstruction = tornFn;
+        rollback::RollbackOutcome ro{};
+        const bool ok = CommitCloudEmptyLayerPatch(fakeFn, ops, &ro);
+        s_mock = nullptr;
+        if (ok || !ro.allRestored || !ro.codeFreed || !ro.canClearOriginals || ro.tornInstruction ||
+            g_orig != nullptr || m.freeCalls != 1 || m.tornCalls != 0 || memcmp(fakeFn, kOrig, sizeof kOrig) != 0) {
+            fail = "cloudlayer rollback: clean restore after post-write failure must restore bytes, free mem, and clear g_orig";
+        }
+    }
+
+    // (b) Complete write followed by failed restore -> retains mem and keeps g_orig non-null
+    if (!fail) {
+        memcpy(fakeFn, kOrig, sizeof kOrig);
+        g_orig = nullptr;
+        Mock m{};
+        m.failWrite = true;
+        m.partialBytes = 0;
+        m.failRestore = true;
+        s_mock = &m;
+        rollback::RollbackOps ops{};
+        ops.freeCode = freeFn;
+        ops.writeCode = writeFn;
+        ops.onTornInstruction = tornFn;
+        rollback::RollbackOutcome ro{};
+        const bool ok = CommitCloudEmptyLayerPatch(fakeFn, ops, &ro);
+        s_mock = nullptr;
+        if (ok || ro.allRestored || ro.codeFreed || ro.canClearOriginals || ro.tornInstruction ||
+            g_orig == nullptr || m.freeCalls != 0 || m.tornCalls != 0 || fakeFn[0] != 0xE9) {
+            fail = "cloudlayer rollback: failed restore after complete write must retain mem and keep g_orig non-null";
+        }
+        if (g_orig) FreeOwnCode(reinterpret_cast<void*>(g_orig));
+    }
+
+    // (c) Partial write + failed restore -> triggers onTornInstruction and retains mem + g_orig
+    if (!fail) {
+        memcpy(fakeFn, kOrig, sizeof kOrig);
+        g_orig = nullptr;
+        Mock m{};
+        m.failWrite = true;
+        m.partialBytes = 3;
+        m.failRestore = true;
+        s_mock = &m;
+        rollback::RollbackOps ops{};
+        ops.freeCode = freeFn;
+        ops.writeCode = writeFn;
+        ops.onTornInstruction = tornFn;
+        rollback::RollbackOutcome ro{};
+        const bool ok = CommitCloudEmptyLayerPatch(fakeFn, ops, &ro);
+        s_mock = nullptr;
+        if (ok || ro.allRestored || ro.codeFreed || ro.canClearOriginals || !ro.tornInstruction ||
+            g_orig == nullptr || m.freeCalls != 0 || m.tornCalls != 1) {
+            fail = "cloudlayer rollback: partial write with failed restore must invoke onTornInstruction and retain mem";
+        }
+        if (g_orig) FreeOwnCode(reinterpret_cast<void*>(g_orig));
+    }
+
+    FreeOwnCode(fakeFn);
+    g_orig = savedOrig;
+    return fail;
 }
 
 }  // namespace opf

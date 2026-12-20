@@ -19,6 +19,7 @@
 // The one call in RHIReadSurfaceData is redirected (start-up install); the ini switches it live: 0 off (the game's loop),
 // 1 on, 2 on + verify (also runs the game's loop into a scratch buffer and compares; for testing).
 #include "common.h"
+#include "rollback_safe.h"
 
 #include <emmintrin.h>
 
@@ -211,15 +212,22 @@ bool ApplyReadbackConvertFix(bool beforeGameCode)
     void* const hook = reinterpret_cast<void*>(&ConvertHook);
     memcpy(region, jmpAbs, sizeof jmpAbs);
     memcpy(region + sizeof jmpAbs, &hook, sizeof hook);
-    DWORD old;
-    VirtualProtect(region, 64, PAGE_EXECUTE_READ, &old);
-    FlushInstructionCache(GetCurrentProcess(), region, 64);
     const int64_t rel = region - (call + 5);
-    if (rel != static_cast<int32_t>(rel)) return Fail("the hook is out of reach");
+    if (rel != static_cast<int32_t>(rel)) {
+        FreeOwnCode(region);
+        return Fail("the hook is out of reach");
+    }
+    if (!rollback::SealExecMemoryOrFree(region, 64, "readback"))
+        return Fail("could not make hook stub executable");
     g_original = reinterpret_cast<ConvertFn>(target);
     const int32_t rel32 = static_cast<int32_t>(rel);
-    if (!WriteCode(call + 1, std::span<const uint8_t>(reinterpret_cast<const uint8_t*>(&rel32), 4)))
+    const rollback::PatchSite site = rollback::PatchSite::MakeCode(call + 1, &rel32, 4);
+    const rollback::RollbackOutcome outcome =
+        rollback::ApplyPatchTransaction(std::span<const rollback::PatchSite>(&site, 1), region, {}, /*liveExposed=*/false, "readback");
+    if (!outcome.applied) {
+        if (outcome.canClearOriginals) g_original = nullptr;
         return Fail("could not patch the call");
+    }
     g_call = call;
     g_stub = region;
     Log("[readback] ConvertDXGIToFColor (exe+0x%llX) called at exe+0x%llX; R10G10B10A2 case exe+0x%llX: installed",

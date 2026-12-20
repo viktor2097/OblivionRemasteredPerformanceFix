@@ -16,11 +16,13 @@ Config LoadConfig(const wchar_t* iniPath)
     c.atmosphereDirtyFilter = get(L"Fixes", L"AtmosphereDirtyFilter", c.atmosphereDirtyFilter) != 0;
     c.atmosphereLightFastPath = get(L"Fixes", L"AtmosphereLightFastPath", c.atmosphereLightFastPath) != 0;
     c.atmosphereLightCloudPath = get(L"Fixes", L"AtmosphereLightCloudPath", c.atmosphereLightCloudPath) != 0;
+    c.atmosphereSkyChoiceSmart = get(L"Fixes", L"AtmosphereSkyChoiceSmart", c.atmosphereSkyChoiceSmart) != 0;
     c.rdgParallelTranslate = get(L"Fixes", L"RdgParallelTranslate", c.rdgParallelTranslate);
     c.rdgFrameFence = get(L"Fixes", L"RdgFrameFence", c.rdgFrameFence) != 0;
     c.viewRenameGuard = get(L"Fixes", L"ViewRenameGuard", c.viewRenameGuard);
     c.rdgSubmitBatch = get(L"Fixes", L"RdgSubmitBatch", c.rdgSubmitBatch);
     c.rdgSubmitMaxAgeUs = get(L"Fixes", L"RdgSubmitMaxAgeUs", c.rdgSubmitMaxAgeUs);
+    c.rdgSubmitBatchAlways = get(L"Fixes", L"RdgSubmitBatchAlways", c.rdgSubmitBatchAlways) != 0;
     c.rdgSubmitBatchMacOff = get(L"Fixes", L"RdgSubmitBatchMacOff", c.rdgSubmitBatchMacOff);
     c.clothConfigCache = get(L"Fixes", L"ClothConfigCache", c.clothConfigCache) != 0;
     c.frozenClothStretchFix = get(L"Fixes", L"FrozenClothStretchFix", c.frozenClothStretchFix) != 0;
@@ -239,6 +241,17 @@ Config LoadConfig(const wchar_t* iniPath)
     c.waterCaptureNoRhiFlush = get(L"Fixes", L"WaterCaptureNoRhiFlush", c.waterCaptureNoRhiFlush) != 0;
     c.waterCaptureNoOcclusionWait = get(L"Fixes", L"WaterCaptureNoOcclusionWait", c.waterCaptureNoOcclusionWait) != 0;
     c.waterCaptureFastMeshScan = get(L"Fixes", L"WaterCaptureFastMeshScan", c.waterCaptureFastMeshScan);
+    c.vtPrimitiveScan = get(L"Fixes", L"VtPrimitiveScan", 1);
+    c.vtPageLookup = get(L"Fixes", L"VtPageLookup", 1);
+    c.rdgBufferPoolHoldFrames = get(L"Fixes", L"RdgBufferPoolHoldFrames", 1800);
+    c.rvtDeferredInstanceCull = get(L"Fixes", L"RvtDeferredInstanceCull", 1);
+    c.rvtLandTrimMode = get(L"Fixes", L"RvtLandTrimMode", 3);
+    c.gpuDefaultCvars = get(L"Fixes", L"GpuDefaultCvars", 1);
+    c.primTransformDedup = get(L"Fixes", L"PrimTransformDedup", 2);
+    c.chaosQueryFast = get(L"Fixes", L"ChaosQueryFast", 1);
+    c.stateCondFast = get(L"Fixes", L"StateCondFast", 1);
+    c.waterCaptureSharedVT = get(L"Fixes", L"WaterCaptureSharedVT", 1);
+    c.waterCaptureNoDecals = get(L"Fixes", L"WaterCaptureNoDecals", 1) == 1;
     c.naniteInitialRootPages = get(L"Fixes", L"NaniteInitialRootPages", c.naniteInitialRootPages);
     c.frameRateLimitAtStart = get(L"Fixes", L"FrameRateLimitAtStart", c.frameRateLimitAtStart);
     c.navLinkFast = get(L"Fixes", L"NavLinkFast", c.navLinkFast);
@@ -278,6 +291,18 @@ Config LoadConfig(const wchar_t* iniPath)
     c.perceptionLosPrefetchThreads = get(L"Fixes", L"PerceptionLosPrefetchThreads", c.perceptionLosPrefetchThreads);
     c.perceptionLosPrefetchOverlap = get(L"Fixes", L"PerceptionLosPrefetchOverlap", c.perceptionLosPrefetchOverlap) != 0;
     c.chaosMaxPayloadSize = get(L"Fixes", L"ChaosMaxPayloadSize", c.chaosMaxPayloadSize);
+    // Adaptive OsPageCache defaults: avoid 64 MB cap thrashing (57% miss rate / FMallocBinned2 lock stalls) on 24-64+ GB PCs,
+    // while keeping MemoryRelief active and respecting explicit INI overrides.
+    {
+        MEMORYSTATUSEX ms{};
+        ms.dwLength = sizeof(ms);
+        if (GlobalMemoryStatusEx(&ms)) {
+            const uint64_t totalGB = ms.ullTotalPhys >> 30;
+            if (totalGB >= 28) c.osPageCacheMB = 256;
+            else if (totalGB >= 20) c.osPageCacheMB = 128;
+        }
+        c.osPageCacheTrimSeconds = 15;
+    }
     c.osPageCache = get(L"Fixes", L"OsPageCache", c.osPageCache);
     c.osPageCacheAsyncRelease = get(L"Fixes", L"OsPageCacheAsyncRelease", c.osPageCacheAsyncRelease);
     c.osPageCacheMB = get(L"Fixes", L"OsPageCacheMB", c.osPageCacheMB);
@@ -286,6 +311,12 @@ Config LoadConfig(const wchar_t* iniPath)
     c.psoPrecompileFastInGameMenus = get(L"Fixes", L"PsoPrecompileFastInGameMenus", c.psoPrecompileFastInGameMenus) != 0;
     c.psoPrecompileFastBudgetMs = get(L"Fixes", L"PsoPrecompileFastBudgetMs", c.psoPrecompileFastBudgetMs);
     c.psoPrecompileColdQueue = get(L"Fixes", L"PsoPrecompileColdQueue", c.psoPrecompileColdQueue);
+    c.psoPrecompileLoadingBatch = get(L"Fixes", L"PsoPrecompileLoadingBatch", c.psoPrecompileLoadingBatch);
+    c.loadFastPsoWatchdog = get(L"Fixes", L"LoadFastPsoWatchdog", c.loadFastPsoWatchdog) != 0;
+    c.loadFastReadinessGate = get(L"Fixes", L"LoadFastReadinessGate", c.loadFastReadinessGate) != 0;
+    c.loadFastKeepTextures = get(L"Fixes", L"LoadFastKeepTextures", c.loadFastKeepTextures) != 0;
+    c.loadFastSkipStaleBarrier = get(L"Fixes", L"LoadFastSkipStaleBarrier", c.loadFastSkipStaleBarrier) != 0;
+    c.loadFastInterleaveFlush = get(L"Fixes", L"LoadFastInterleaveFlush", c.loadFastInterleaveFlush) != 0;
     c.animTeardownParallel = get(L"Fixes", L"AnimTeardownParallel", c.animTeardownParallel);
     c.cellBufferPacedEvict = get(L"Fixes", L"CellBufferPacedEvict", c.cellBufferPacedEvict);
     c.cellBufferEvictDelayMs = get(L"Fixes", L"CellBufferEvictDelayMs", c.cellBufferEvictDelayMs);
@@ -310,6 +341,7 @@ Config LoadConfig(const wchar_t* iniPath)
     c.streamBehindLoading = get(L"Fixes", L"StreamBehindLoadingScreen", c.streamBehindLoading) != 0;
     c.unfreezeBehindLoading = get(L"Fixes", L"UnfreezeBehindLoadingScreen", c.unfreezeBehindLoading);
     c.unfreezeBehindLoadingFastTravel = get(L"Fixes", L"UnfreezeBehindLoadingScreenFastTravel", c.unfreezeBehindLoadingFastTravel);
+    c.earlierDoorCheck = get(L"Fixes", L"EarlierDoorCheck", c.earlierDoorCheck);
     c.drawBehindLoading = get(L"Fixes", L"DrawBehindLoadingScreen", c.drawBehindLoading);
     c.mapPopupSpread = get(L"Fixes", L"MapPopupSpread", c.mapPopupSpread);
     c.mapIconKeep = get(L"Fixes", L"MapIconKeep", c.mapIconKeep);

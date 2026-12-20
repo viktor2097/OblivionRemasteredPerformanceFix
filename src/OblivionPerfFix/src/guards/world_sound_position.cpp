@@ -20,6 +20,7 @@
 // attenuation on (its own 20 m curve). A bank whose bytes differ (another Wwise version, a re-authored sound) is loaded
 // unchanged. Nothing on disk changes; nothing else in any bank is touched; every other sound plays as before.
 #include "common.h"
+#include "../core/rollback_safe.h"
 
 #include <atomic>
 #include <cstdio>
@@ -226,8 +227,8 @@ bool PrologueOk(const uint8_t* fn)
 }
 
 // An entry detour in two steps: Trampoline() writes the slot (the first 5 bytes, a jump back to fn + 5; at +32 a jump to the
-// hook) while the slot is still writable; once every slot is built and made executable, Redirect() starts fn with a jmp to
-// slot + 32 (one aligned qword written atomically when it fits: safe while the game runs).
+// hook) while the slot is still writable; once every slot is built and sealed executable, ApplyPatchTransaction() starts each fn
+// with a jmp to slot + 32 (one aligned qword written atomically when it fits: safe while the game runs).
 bool Trampoline(uint8_t* fn, void* hook, uint8_t* slot)
 {
     if (!PrologueOk(fn)) return false;
@@ -241,26 +242,6 @@ bool Trampoline(uint8_t* fn, void* hook, uint8_t* slot)
     memcpy(slot + 32, jmpAbs, sizeof jmpAbs);
     memcpy(slot + 38, &hook, sizeof hook);
     return true;
-}
-bool Redirect(uint8_t* fn, uint8_t* slot, bool beforeGameCode)
-{
-    uint8_t jmp[5] = {0xE9, 0, 0, 0, 0};
-    const int32_t rel32 = static_cast<int32_t>((slot + 32) - (fn + 5));
-    memcpy(jmp + 1, &rel32, sizeof rel32);
-    DWORD old;
-    const uintptr_t at = reinterpret_cast<uintptr_t>(fn);
-    if ((at & 7) + sizeof jmp <= 8) {
-        auto* q = reinterpret_cast<volatile LONG64*>(at & ~uintptr_t{7});
-        if (!CodeSiteProtect(const_cast<LONG64*>(q), 8, &old)) return false;
-        const LONG64 was = *q;
-        LONG64 now = was;
-        memcpy(reinterpret_cast<uint8_t*>(&now) + (at & 7), jmp, sizeof jmp);
-        const bool ok = InterlockedCompareExchange64(q, now, was) == was;
-        VirtualProtect(const_cast<LONG64*>(q), 8, old, &old);
-        FlushInstructionCache(GetCurrentProcess(), const_cast<LONG64*>(q), 8);
-        return ok;
-    }
-    return beforeGameCode && WriteCode(fn, std::span<const uint8_t>(jmp, sizeof jmp));
 }
 
 }  // namespace
@@ -332,34 +313,56 @@ bool InstallWorldSoundPosition(bool beforeGameCode)
                 i < 4 ? "View" : "Copy", i % 4, fns[i] ? "starts differently" : "is not exported");
             return false;
         }
+        if (!beforeGameCode && !WriteCodeAtomicFits(fns[i], 5)) {
+            Log("[worldpos] the Wwise bank loader AK::SoundEngine::LoadBankMemory%s (overload %d) is not aligned for a live patch: "
+                "WorldSoundPositionFix not available",
+                i < 4 ? "View" : "Copy", i % 4);
+            return false;
+        }
     }
     uint8_t* const region = AllocNearGame(64 * kNumLoads);
     if (!region) { Log("[worldpos] no free memory near the game's code: WorldSoundPositionFix not available"); return false; }
+    rollback::PatchSite sites[kNumLoads]{};
     for (int i = 0; i < kNumLoads; ++i) {
-        if (!Trampoline(fns[i], reinterpret_cast<void*>(kHooks[i]), region + 64 * i)) {
+        uint8_t* const slot = region + 64 * i;
+        if (!Trampoline(fns[i], reinterpret_cast<void*>(kHooks[i]), slot)) {
+            FreeOwnCode(region);
             Log("[worldpos] LoadBankMemory%s overload %d: no trampoline: WorldSoundPositionFix not available", i < 4 ? "View" : "Copy", i % 4);
             return false;
         }
-        g_orig[i] = reinterpret_cast<LoadFn>(region + 64 * i);
-        g_fn[i] = fns[i];
+        uint8_t jmp[5] = {0xE9, 0, 0, 0, 0};
+        const int32_t rel32 = static_cast<int32_t>((slot + 32) - (fns[i] + 5));
+        memcpy(jmp + 1, &rel32, sizeof rel32);
+        sites[i] = WriteCodeAtomicFits(fns[i], sizeof jmp)
+                       ? rollback::PatchSite::MakeCodeAtomic(fns[i], jmp, sizeof jmp)
+                       : rollback::PatchSite::MakeCode(fns[i], jmp, sizeof jmp);
+        if (!sites[i].snapshotOk) {
+            FreeOwnCode(region);
+            Log("[worldpos] LoadBankMemory%s overload %d: could not snapshot prologue: WorldSoundPositionFix not available",
+                i < 4 ? "View" : "Copy", i % 4);
+            return false;
+        }
     }
-    DWORD old;
-    if (!VirtualProtect(region, 64 * kNumLoads, PAGE_EXECUTE_READ, &old)) {
+    if (!rollback::SealExecMemoryOrFree(region, 64 * kNumLoads, "worldpos")) {
         Log("[worldpos] the trampolines could not be made executable: WorldSoundPositionFix not available");
         return false;
     }
-    FlushInstructionCache(GetCurrentProcess(), region, 64 * kNumLoads);
-    int placed = 0;
     for (int i = 0; i < kNumLoads; ++i) {
-        if (!Redirect(fns[i], region + 64 * i, beforeGameCode)) {
-            Log("[worldpos] the detour of LoadBankMemory%s overload %d could not be placed", i < 4 ? "View" : "Copy", i % 4);
-            break;
-        }
-        ++placed;
+        g_orig[i] = reinterpret_cast<LoadFn>(region + 64 * i);
+        g_fn[i] = fns[i];
     }
-    if (placed != kNumLoads) {
-        // the placed ones pass every bank through unchanged while the key stays off
-        Log("[worldpos] %d of %d bank loaders hooked: WorldSoundPositionFix not available", placed, kNumLoads);
+    const rollback::RollbackOutcome ro = rollback::ApplyPatchTransaction(
+        sites, region, {}, /*liveExposed=*/!beforeGameCode, "worldpos");
+    if (!ro.applied) {
+        if (ro.canClearOriginals) {
+            for (int i = 0; i < kNumLoads; ++i) {
+                g_orig[i] = nullptr;
+                g_fn[i] = nullptr;
+            }
+        }
+        const size_t failed = ro.failedSite < static_cast<size_t>(kNumLoads) ? ro.failedSite : 0;
+        Log("[worldpos] the detour of LoadBankMemory%s overload %d could not be placed: WorldSoundPositionFix not available",
+            failed < 4 ? "View" : "Copy", static_cast<int>(failed % 4));
         return false;
     }
     g_installed = true;

@@ -20,6 +20,7 @@
 // Any mismatch: the fix stays off with a log line. The call is redirected only before the game's code runs (four bytes
 // that are not one aligned write).
 #include "common.h"
+#include "../core/rollback_safe.h"
 
 #include <atomic>
 #include <cstring>
@@ -35,7 +36,7 @@ constexpr char kClearSite[] =
     "48 8D 8F ?? ?? 00 00 E8 ?? ?? ?? ?? 48 8B 87 ?? ?? 00 00 48 85 C0 74 ?? 48 8B 80 ?? ?? 00 00 8B 48 ?? 85 C9 7E ?? "
     "8B 87 ?? ?? 00 00 8B F5 3B C1 4C 89 7C 24 50 0F 4C C8 8B C5 85 C9 0F 4F C1 4C 63 F8 85 C0 7E ?? 48 8B DD "
     "3B B7 ?? ?? 00 00 7D ?? 48 8B 87 ?? ?? 00 00 8B 14 98 83 FA FF 74 ?? EB ?? 8B D6 48 8D 8F ?? ?? 00 00 E8";
-constexpr size_t kSiteCmdOff = 3, kSiteResetCall = 7, kSiteRenderOff = 0x0F, kSiteBufferOff = 0x1B, kSiteCountOff = 0x21,
+constexpr size_t kSiteCmdOff = 3, kSiteResetCall = 7, kSiteRenderLoad = 0x0C, kSiteRenderOff = 0x0F, kSiteBufferOff = 0x1B, kSiteCountOff = 0x21,
                  kSiteNumOff = 0x28, kSiteCmdOff2 = 0x67, kSiteHideCall = 0x6B;
 // HideInstance (exe+0x3254850): movsxd rdi,[rcx+8]; ...; inc Num; cmp eax,[rcx+0Ch]; jbe; mov edx,edi; call Grow;
 // ...; imul rcx,rdi,ElementSize
@@ -50,13 +51,36 @@ constexpr char kGrowResize[] = "89 4F 0C 44 8B C1 48 8B CF E8";
 constexpr size_t kGrowSearch = 0xC0;
 constexpr int kMinCommands = 256;  // smaller clears are left to the growth policy
 
+// Grass Doomed-Clear Suppression (both ALandscapeProxy::UpdateGrass discard sites):
+// Site 1 (exe+0x276A979) and Site 2 (exe+0x276AD82) both discard out-of-range UGrassInstancedStaticMeshComponents by
+// calling three consecutive virtuals: ClearInstances ([reg+0xB50]), DetachFromComponent ([reg+0x4E8]), and
+// DestroyComponent(false) ([reg+0x480]). ClearInstances spends 2-5.8 ms building up to 35k x 336 B (11.9 MB)
+// of HideInstance commands that are immediately discarded when DestroyComponent destroys the scene proxy.
+// Scoped strictly to those exact call sites on the game thread: Reset still clears stale commands, Reserve is
+// skipped, and ClearInstances' RenderData load (exe+0x31FA7D3, BEFORE R15 is saved) returns nullptr so the stock
+// `test rax,rax; je 31FA846` branch bypasses the entire HideInstance loop with zero loop iterations while keeping
+// MarkRenderStateDirty and callbacks identical to stock.
+constexpr char kGrassDiscardSite[] =
+    "48 85 DB 74 ?? 48 8B 03 48 8B CB FF 90 50 0B 00 00 48 8B 03 48 8D 54 24 ?? 48 8B CB C7 44 24 ?? 00 00 00 00 "
+    "FF 90 E8 04 00 00 48 8B 03 33 D2 48 8B CB FF 90 80 04 00 00";
+constexpr size_t kGrassDiscardVcallOff = 0x0B;  // FF 90 50 0B 00 00 (6 bytes)
+constexpr char kGrassDiscardSite2[] =
+    "49 8D 4D 30 E8 ?? ?? ?? ?? 4C 8B E0 48 85 C0 74 36 48 8B 10 48 8B C8 FF 92 50 0B 00 00 "
+    "4D 8B 04 24 48 8D 54 24 ?? 49 8B CC C7 44 24 ?? 00 00 00 00 41 FF 90 E8 04 00 00";
+constexpr size_t kGrassDiscardVcall2Off = 0x17;  // FF 92 50 0B 00 00 (6 bytes)
+constexpr size_t kClearInstancesVtableOff = 0xB50;
+
 using ResetFn = void (*)(uint8_t* cmdBuffer);
+using ClearVcallFn = void (*)(uint8_t* comp);
 using ResizeFn = void (*)(uint8_t* array, int32_t previousNum, int32_t newMax, size_t elementSize, uint32_t alignment);
 
 struct Sites {
     uint8_t* site = nullptr;   // the lea before the call to Reset
     uint8_t* reset = nullptr;
+    uint8_t* hide = nullptr;
     uint8_t* resize = nullptr;
+    uint8_t* grassDiscard = nullptr;   // Site 1: FF 90 50 0B 00 00 inside ALandscapeProxy::UpdateGrass
+    uint8_t* grassDiscard2 = nullptr;  // Site 2: FF 92 50 0B 00 00 inside ALandscapeProxy::UpdateGrass
     uint32_t cmdOff = 0, renderOff = 0, bufferOff = 0, numOff = 0;
     uint8_t countOff = 0;
     uint32_t elemSize = 0, alignment = 0;
@@ -65,8 +89,11 @@ Sites g;
 ResetFn g_reset = nullptr;    // the game's Reset (or a fake in the self-test)
 ResizeFn g_resize = nullptr;  // the engine's allocation helper (or a fake)
 bool g_installed = false;
+int g_doomedSitesPatched = 0;
 std::atomic<bool> g_on{false};
 std::atomic<uint64_t> s_reserved{0}, s_commands{0}, s_maxCommands{0};
+std::atomic<uint64_t> s_doomedClears{0}, s_doomedBypassed{0}, s_doomedSkipped{0};
+thread_local uint8_t* t_doomedCmdBuf = nullptr;
 
 uint32_t Disp32(const uint8_t* p) { uint32_t v; memcpy(&v, p, 4); return v; }
 
@@ -86,11 +113,44 @@ int32_t CommandsToCome(const uint8_t* component)
     }
 }
 
+// Replaces `call qword ptr [rax + 0xB50]` inside ALandscapeProxy::UpdateGrass right before Detach+DestroyComponent.
+void DoomedGrassClearHook(uint8_t* component)
+{
+    void* const* const vt = *reinterpret_cast<void* const* const*>(component);
+    const auto clearFn = reinterpret_cast<ClearVcallFn>(vt[kClearInstancesVtableOff / sizeof(void*)]);
+    if (!g_on.load(std::memory_order_relaxed)) {
+        clearFn(component);
+        return;
+    }
+    struct Scope {
+        uint8_t* prev;
+        explicit Scope(uint8_t* p) : prev(t_doomedCmdBuf) { t_doomedCmdBuf = p; }
+        ~Scope() { t_doomedCmdBuf = prev; }
+    } scope(component + g.cmdOff);
+    s_doomedClears.fetch_add(1, std::memory_order_relaxed);
+    clearFn(component);
+}
+
+// Replaces `mov rax, [rdi + renderOff]` at exe+0x31FA7D3 inside ClearInstances (BEFORE R15 is saved).
+// Returning nullptr for a doomed grass component makes stock `test rax,rax; je 31FA846` skip the entire
+// HideInstance loop cleanly with zero iterations.
+void* RenderDataHook(uint8_t* component)
+{
+    if (component && (component + g.cmdOff) == t_doomedCmdBuf && g_on.load(std::memory_order_relaxed)) {
+        const int32_t cmds = CommandsToCome(component);
+        if (cmds > 0) s_doomedSkipped.fetch_add(static_cast<uint64_t>(cmds), std::memory_order_relaxed);
+        s_doomedBypassed.fetch_add(1, std::memory_order_relaxed);
+        return nullptr;
+    }
+    return *reinterpret_cast<void* const*>(component + g.renderOff);
+}
+
 // In place of ClearInstances' call to FInstanceUpdateCmdBuffer::Reset (game thread).
 void ResetHook(uint8_t* cmdBuffer)
 {
     g_reset(cmdBuffer);
     if (!g_on.load(std::memory_order_relaxed)) return;
+    if (cmdBuffer && cmdBuffer == t_doomedCmdBuf) return;  // doomed grass component: skip Reserve
     const int32_t count = CommandsToCome(cmdBuffer - g.cmdOff);
     if (count < kMinCommands) return;
     // TArray<FInstanceUpdateCommand> Cmds at the buffer's start: data, Num (+8), Max (+0xC); Reset left Num at 0.
@@ -136,6 +196,7 @@ bool FindInstanceClearReserve()
     if (Disp32(site + kSiteCmdOff2) != s.cmdOff) return Fail("the command buffer offsets disagree");
     if (!game.text.Contains(s.reset) || !game.text.Contains(hide) || !MatchesAt(hide, ParsePattern(kHide)))
         return Fail("HideInstance not recognised");
+    s.hide = hide;
     s.elemSize = Disp32(hide + kHideElemSize);
     uint8_t* const grow = RipTarget(hide + kHideGrowCall, 1, 5);
     if (!game.text.Contains(grow)) return Fail("the list's grow function not found");
@@ -150,11 +211,17 @@ bool FindInstanceClearReserve()
     s.resize = RipTarget(resizeAt + 9, 1, 5);
     if (!game.text.Contains(s.resize) || s.elemSize == 0 || s.elemSize > 0x1000 || (s.alignment & (s.alignment - 1)))
         return Fail("unexpected allocation helper or element");
+    const auto discardHits = FindAll(game.text, ParsePattern(kGrassDiscardSite));
+    if (discardHits.size() == 1) s.grassDiscard = discardHits[0] + kGrassDiscardVcallOff;
+    const auto discardHits2 = FindAll(game.text, ParsePattern(kGrassDiscardSite2));
+    if (discardHits2.size() == 1) s.grassDiscard2 = discardHits2[0] + kGrassDiscardVcall2Off;
     g = s;
     Log("[instances] ClearInstances' reset exe+0x%X (command buffer +0x%X, %u-byte commands, align %u), Reset exe+0x%X, "
-        "allocation exe+0x%X",
+        "allocation exe+0x%X, grass discard sites %d/2 (exe+0x%X / 0x%X)",
         static_cast<unsigned>(site - game.base), g.cmdOff, g.elemSize, g.alignment, static_cast<unsigned>(g.reset - game.base),
-        static_cast<unsigned>(g.resize - game.base));
+        static_cast<unsigned>(g.resize - game.base), (g.grassDiscard ? 1 : 0) + (g.grassDiscard2 ? 1 : 0),
+        g.grassDiscard ? static_cast<unsigned>(g.grassDiscard - game.base) : 0u,
+        g.grassDiscard2 ? static_cast<unsigned>(g.grassDiscard2 - game.base) : 0u);
     return true;
 }
 
@@ -163,25 +230,75 @@ bool InstallInstanceClearReserve(bool beforeGameCode)
     if (g_installed) return true;
     if (!g.site && !FindInstanceClearReserve()) return false;
     if (!beforeGameCode) return Fail("only installed while the game starts");
-    uint8_t* const region = AllocNearGame(64);
+    uint8_t* const region = AllocNearGame(128);
     if (!region) return Fail("no free memory near the game's code");
-    // region: jmp [rip+0] -> ResetHook
-    const uint8_t jmpAbs[6] = {0xFF, 0x25, 0, 0, 0, 0};
-    void* const hook = reinterpret_cast<void*>(&ResetHook);
-    memcpy(region, jmpAbs, sizeof jmpAbs);
-    memcpy(region + sizeof jmpAbs, &hook, sizeof hook);
-    DWORD old;
-    VirtualProtect(region, 64, PAGE_EXECUTE_READ, &old);
-    FlushInstructionCache(GetCurrentProcess(), region, 64);
     uint8_t* const call = g.site + kSiteResetCall;
     const int64_t rel = region - (call + 5);
-    if (rel != static_cast<int32_t>(rel)) return Fail("the hook is out of reach");
+    if (rel != static_cast<int32_t>(rel)) {
+        FreeOwnCode(region);
+        return Fail("the hook is out of reach");
+    }
+    // Lay out all three stubs in one near page before setting PAGE_EXECUTE_READ:
+    // +0x00: ResetHook (14 B)
+    // +0x10: RenderDataStub: mov rcx,rdi (3 B) + jmp [rip+0] -> RenderDataHook (14 B)
+    // +0x30: DoomedGrassClearHook (14 B)
+    const uint8_t jmpAbs[6] = {0xFF, 0x25, 0, 0, 0, 0};
+    void* const hReset = reinterpret_cast<void*>(&ResetHook);
+    void* const hRender = reinterpret_cast<void*>(&RenderDataHook);
+    void* const hDoomed = reinterpret_cast<void*>(&DoomedGrassClearHook);
+    memcpy(region + 0x00, jmpAbs, sizeof jmpAbs);
+    memcpy(region + 0x06, &hReset, sizeof hReset);
+    region[0x10] = 0x48; region[0x11] = 0x8B; region[0x12] = 0xCF;  // mov rcx, rdi
+    memcpy(region + 0x13, jmpAbs, sizeof jmpAbs);
+    memcpy(region + 0x19, &hRender, sizeof hRender);
+    memcpy(region + 0x30, jmpAbs, sizeof jmpAbs);
+    memcpy(region + 0x36, &hDoomed, sizeof hDoomed);
+    if (!rollback::SealExecMemoryOrFree(region, 128, "instances"))
+        return Fail("could not make stubs executable");
     g_reset = reinterpret_cast<ResetFn>(g.reset);
     g_resize = reinterpret_cast<ResizeFn>(g.resize);
     const int32_t rel32 = static_cast<int32_t>(rel);
-    if (!WriteCode(call + 1, std::span<const uint8_t>(reinterpret_cast<const uint8_t*>(&rel32), 4))) return Fail("could not patch the call");
+    const rollback::PatchSite resetSite = rollback::PatchSite::MakeCode(call + 1, &rel32, 4);
+    const rollback::RollbackOutcome resetOut = rollback::ApplyPatchTransaction(
+        std::span<const rollback::PatchSite>(&resetSite, 1), region, {}, /*liveExposed=*/false, "instances");
+    if (!resetOut.applied) {
+        if (resetOut.canClearOriginals) {
+            g_reset = nullptr;
+            g_resize = nullptr;
+        }
+        return Fail("could not patch the call");
+    }
     g_installed = true;
-    Log("[instances] installed (ClearInstances' Reset call redirected)");
+
+    // Install Grass Doomed-Clear full hide-loop bypass (RenderData load at +0x0C + both UpdateGrass discard sites).
+    // region is already published via ResetHook above, so optional writes pass codeBase=nullptr (never free region).
+    if (g.grassDiscard || g.grassDiscard2) {
+        uint8_t* const renderLoad = g.site + kSiteRenderLoad;
+        const int64_t rendRel = (region + 0x10) - (renderLoad + 5);
+        if (rendRel == static_cast<int32_t>(rendRel)) {
+            uint8_t rendPatch[7] = {0xE8, 0, 0, 0, 0, 0x90, 0x90};
+            const int32_t rendRel32 = static_cast<int32_t>(rendRel);
+            memcpy(rendPatch + 1, &rendRel32, 4);
+            const rollback::PatchSite rendSite = rollback::PatchSite::MakeCode(renderLoad, rendPatch, sizeof rendPatch);
+            if (rollback::ApplyPatchTransaction(std::span<const rollback::PatchSite>(&rendSite, 1), nullptr, {}, /*liveExposed=*/false, "instances").applied) {
+                auto patchSite = [&](uint8_t* sitePtr) {
+                    if (!sitePtr) return;
+                    const int64_t discRel = (region + 0x30) - (sitePtr + 5);
+                    if (discRel != static_cast<int32_t>(discRel)) return;
+                    uint8_t discPatch[6] = {0xE8, 0, 0, 0, 0, 0x90};
+                    const int32_t discRel32 = static_cast<int32_t>(discRel);
+                    memcpy(discPatch + 1, &discRel32, 4);
+                    const rollback::PatchSite discSite = rollback::PatchSite::MakeCode(sitePtr, discPatch, sizeof discPatch);
+                    if (rollback::ApplyPatchTransaction(std::span<const rollback::PatchSite>(&discSite, 1), nullptr, {}, /*liveExposed=*/false, "instances").applied)
+                        ++g_doomedSitesPatched;
+                };
+                patchSite(g.grassDiscard);
+                patchSite(g.grassDiscard2);
+            }
+        }
+    }
+    Log("[instances] installed (ClearInstances' Reset call redirected; UpdateGrass doomed-clear full loop bypass on %d/2 sites)",
+        g_doomedSitesPatched);
     return true;
 }
 
@@ -196,7 +313,11 @@ void SetInstanceClearReserve(bool enabled)
 void LogInstanceClearStats()
 {
     const uint64_t n = s_reserved.exchange(0), cmds = s_commands.exchange(0), mx = s_maxCommands.exchange(0);
-    if (n) Log("[instances] since last report: %llu clears reserved (%llu commands, largest %llu)", n, cmds, mx);
+    const uint64_t dc = s_doomedClears.exchange(0), db = s_doomedBypassed.exchange(0), ds = s_doomedSkipped.exchange(0);
+    if (n || dc) {
+        Log("[instances] since last report: %llu clears reserved (%llu commands, largest %llu); grass doomed-clears %llu (loops bypassed %llu, %llu dead HideInstance calls skipped)",
+            n, cmds, mx, dc, db, ds);
+    }
 }
 
 bool InstanceClearInfo(InstanceClearInfoOut* out)

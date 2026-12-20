@@ -91,6 +91,7 @@
 // (the jump test, Blueprint) gets the game's answer; in real water (a water body around, the inside test true, deeper than
 // the sea's band) the game's answer stands.
 #include "common.h"
+#include "rollback_safe.h"
 
 #include <atomic>
 #include <cmath>
@@ -526,10 +527,24 @@ void InstallFoot(const GameModule& game)
     g.deepFn = d.deepFn;
     g.surfaceRet = d.surfaceRet;
     for (int i = 0; i < d.numFootSlots; ++i) g.footSlots[i] = d.footSlots[i];
+    std::vector<rollback::PatchSite> sites;
+    sites.reserve(static_cast<size_t>(d.numFootSlots));
     for (int i = 0; i < d.numFootSlots; ++i) {
         if (*d.footSlots[i] == reinterpret_cast<void*>(&NearWaterHook)) continue;
-        if (!WritePointer(d.footSlots[i], reinterpret_cast<void*>(&NearWaterHook))) {
-            for (int k = 0; k < i; ++k) WritePointer(d.footSlots[k], d.nearFn);
+        sites.push_back(rollback::PatchSite::MakePointer(d.footSlots[i], reinterpret_cast<void*>(&NearWaterHook)));
+    }
+    if (!sites.empty()) {
+        const rollback::RollbackOutcome ro = rollback::ApplyPatchTransaction(
+            sites, nullptr, {}, CurrentLoadStage() == LoadStage::Late, "drywater");
+        if (!ro.applied) {
+            if (ro.canClearOriginals) {
+                g_nearOrig.store(nullptr);
+                g_surfaceRet.store(nullptr);
+                g.nearFn = nullptr;
+                g.deepFn = nullptr;
+                g.surfaceRet = nullptr;
+                for (int i = 0; i < d.numFootSlots; ++i) g.footSlots[i] = nullptr;
+            }
             Log("[drywater] could not write a vtable slot: the footstep part of WaterVolumeDryGroundFix not installed");
             return;
         }
@@ -700,10 +715,26 @@ bool InstallWaterVolumeDryGroundFix()
     g.walkable = d.walkable;
     g.gravity = d.gravity;
     for (int i = 0; i < d.numSlots; ++i) g.slots[i] = d.slots[i];
+    std::vector<rollback::PatchSite> sites;
+    sites.reserve(static_cast<size_t>(d.numSlots));
     for (int i = 0; i < d.numSlots; ++i) {
         if (*d.slots[i] == reinterpret_cast<void*>(&Hook)) continue;
-        if (!WritePointer(d.slots[i], reinterpret_cast<void*>(&Hook))) {
-            for (int k = 0; k < i; ++k) WritePointer(d.slots[k], d.fn);
+        sites.push_back(rollback::PatchSite::MakePointer(d.slots[i], reinterpret_cast<void*>(&Hook)));
+    }
+    if (!sites.empty()) {
+        const rollback::RollbackOutcome outcome = rollback::ApplyPatchTransaction(
+            sites, nullptr, {}, CurrentLoadStage() == LoadStage::Late, "drywater");
+        if (!outcome.applied) {
+            if (outcome.canClearOriginals) {
+                g_orig.store(nullptr);
+                g.fn = nullptr;
+                g.loop = nullptr;
+                g.weakGet = nullptr;
+                g.bounds = nullptr;
+                g.walkable = nullptr;
+                g.gravity = nullptr;
+                for (int i = 0; i < d.numSlots; ++i) g.slots[i] = nullptr;
+            }
             Log("[drywater] could not write a vtable slot: WaterVolumeDryGroundFix not installed");
             return false;
         }

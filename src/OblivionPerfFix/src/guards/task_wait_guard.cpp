@@ -43,6 +43,7 @@
 // PsoCompileThreadPool (pso_pool.cpp) is applied only while this guard is installed in mode 1; the guard keeps mode 1
 // for as long as that pool runs (a live switch to 0 or 2 is refused with a log line).
 #include "common.h"
+#include "../core/rollback_safe.h"
 
 #include <atomic>
 #include <cstdio>
@@ -491,7 +492,16 @@ bool InstallTaskWaitGuard(int mode)
     g_doReserve = reinterpret_cast<ReserveFn>(g_found.doReserve);
     g_trigger = reinterpret_cast<TriggerFn>(g_found.trigger);
     g_mode = mode;
-    if (!WritePointer(g_found.slot, reinterpret_cast<void*>(&WaitHook))) {
+    const rollback::PatchSite site = rollback::PatchSite::MakePointer(g_found.slot, reinterpret_cast<void*>(&WaitHook));
+    const rollback::RollbackOutcome ro = rollback::ApplyPatchTransaction(
+        std::span<const rollback::PatchSite>(&site, 1), nullptr, {}, CurrentLoadStage() == LoadStage::Late, "taskwait");
+    if (!ro.applied) {
+        if (ro.canClearOriginals) {
+            g_orig = nullptr;
+            g_doReserve = nullptr;
+            g_trigger = nullptr;
+            g_mode = 0;
+        }
         Log("[taskwait] VirtualProtect failed: TaskWaitDeadlockGuard not installed");
         return false;
     }

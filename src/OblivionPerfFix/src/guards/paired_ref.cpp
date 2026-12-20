@@ -53,6 +53,7 @@
 //   exit). Where stock does not crash (first cast failed) it takes that same branch with the same registers that branch
 //   reads, so the result is identical there too.
 #include "common.h"
+#include "rollback_safe.h"
 
 namespace opf {
 namespace {
@@ -341,6 +342,11 @@ bool InstallSite(int which)
     uint8_t* const mem = AllocNearGame(kStubMem);
     if (!mem) return SiteFail(which, "no memory near the game's code");
     uint8_t* const stub = mem + kStubCode;
+    const int64_t rel = stub - (d.site + 5);
+    if (rel != static_cast<int32_t>(rel)) {
+        FreeOwnCode(mem);
+        return SiteFail(which, "stub out of reach");
+    }
     const bool detour = def.kind == Kind::Detour;
     bool unwind = false;
     auto* const table = reinterpret_cast<RUNTIME_FUNCTION*>(mem + kStubTable);
@@ -355,26 +361,21 @@ bool InstallSite(int which)
     } else {
         BuildStub(stub, &g_skips[which].n, def.scratch ? g_scratch : g_standIn);
     }
-    DWORD old;
-    if (!VirtualProtect(mem, kStubMem, PAGE_EXECUTE_READ, &old)) {
-        FreeOwnCode(mem);
+    if (!rollback::SealExecMemoryOrFree(mem, kStubMem, "pairedref")) {
         return SiteFail(which, "stub protection");
     }
-    FlushInstructionCache(GetCurrentProcess(), mem, kStubMem);
-    const int64_t rel = stub - (d.site + 5);
-    if (rel != static_cast<int32_t>(rel)) {
-        FreeOwnCode(mem);
-        return SiteFail(which, "stub out of reach");
+    if (unwind && !rollback::RegisterUnwindOrFree(mem, table, 1, "pairedref")) {
+        return SiteFail(which, "the stub's unwind info could not be registered");
     }
-    if (unwind && !RtlAddFunctionTable(table, 1, reinterpret_cast<DWORD64>(mem))) unwind = false;
     if (detour && !unwind) Log("[pairedref] %s: no unwind info for the stub (a stack walk through it will not walk)", def.name);
     const int32_t r32 = static_cast<int32_t>(rel);
     // Getter: the call -> the stub (E8 kept); Detour: `mov rcx,rdi; call getter` -> jmp stub; 3-byte nop
     uint8_t patch[8] = {static_cast<uint8_t>(detour ? 0xE9 : 0xE8), 0, 0, 0, 0, 0x0F, 0x1F, 0x00};
     memcpy(patch + 1, &r32, 4);
-    if (!WriteCode(d.site, std::span<const uint8_t>(patch, detour ? 8 : 5))) {
-        if (unwind) RtlDeleteFunctionTable(table);
-        FreeOwnCode(mem);
+    const rollback::PatchSite site = rollback::PatchSite::MakeCode(d.site, patch, detour ? 8u : 5u);
+    const rollback::RollbackOutcome outcome = rollback::ApplyPatchTransaction(
+        std::span<const rollback::PatchSite>(&site, 1), mem, {table, unwind}, CurrentLoadStage() == LoadStage::Late, "pairedref");
+    if (!outcome.applied) {
         return SiteFail(which, "could not write the handler's code");
     }
     g_state[which] = SiteState{d.handler, d.site, stub, unwind};

@@ -184,6 +184,18 @@ constexpr uint16_t kTextByteFrequency[256] = {
 std::atomic<uint64_t> g_scanCalls{0}, g_scanTicks{0}, g_scanBytes{0}, g_scanMismatches{0};
 std::atomic<uint64_t> g_foreignHooks{0};  // [hook] lines (mem.cpp, other mods' hooks)
 std::atomic<uint64_t> g_writeRetries{0};  // WriteCode copies that faulted and were retried (another patcher on the page)
+MemProtectHookFn g_testProtectHook = nullptr;  // self-test fault-injection hook (always nullptr in production)
+MemFlushHookFn g_testFlushHook = nullptr;      // self-test fault-injection hook (always nullptr in production)
+
+BOOL MemProtect(void* addr, size_t size, DWORD newProt, DWORD* oldProt)
+{
+    return g_testProtectHook ? g_testProtectHook(addr, size, newProt, oldProt) : VirtualProtect(addr, size, newProt, oldProt);
+}
+
+BOOL MemFlush(HANDLE proc, const void* addr, size_t size)
+{
+    return g_testFlushHook ? g_testFlushHook(proc, addr, size) : FlushInstructionCache(proc, addr, size);
+}
 
 // memcpy that reports an access violation instead of crashing (no C++ objects here: __try needs a plain frame)
 bool CopyGuarded(void* to, const void* from, size_t n)
@@ -529,17 +541,23 @@ bool WriteCode(void* at, std::span<const uint8_t> bytes)
     // under our copy: the copy is retried with the page made writable again (obseaudit D-1).
     for (int attempt = 0; attempt < 3; ++attempt) {
         DWORD old;
-        if (!VirtualProtect(at, bytes.size(), PAGE_EXECUTE_READWRITE, &old)) {
+        if (!MemProtect(at, bytes.size(), PAGE_EXECUTE_READWRITE, &old)) {
             Log("[code] could not make %zu code bytes at %p writable (error %lu): not written", bytes.size(), at, GetLastError());
             return false;
         }
         const bool copied = CopyGuarded(at, bytes.data(), bytes.size());
-        VirtualProtect(at, bytes.size(), old, &old);
-        FlushInstructionCache(GetCurrentProcess(), at, bytes.size());
+        const BOOL protOk = MemProtect(at, bytes.size(), old, &old);
+        const BOOL flushOk = MemFlush(GetCurrentProcess(), at, bytes.size());
         if (copied) {
             RecordOwnWrite(at, bytes.size());
+            if (protOk == FALSE || flushOk == FALSE) {
+                Log("[code] post-write protect/flush failed at %p (%zu bytes, prot=%d flush=%d, err=%lu)",
+                    at, bytes.size(), protOk ? 1 : 0, flushOk ? 1 : 0, GetLastError());
+                return false;
+            }
             return true;
         }
+        RecordOwnWrite(at, bytes.size());
         g_writeRetries.fetch_add(1, std::memory_order_relaxed);
     }
     Log("[hook] could not write %zu code bytes at %p: the page's protection kept changing under the write (another mod "
@@ -565,7 +583,7 @@ bool WriteCodeAtomic(void* at, std::span<const uint8_t> bytes)
     auto* const q = reinterpret_cast<volatile LONG64*>(reinterpret_cast<uintptr_t>(at) & ~uintptr_t{7});
     const size_t off = reinterpret_cast<uintptr_t>(at) & 7;
     DWORD old;
-    if (!VirtualProtect(const_cast<LONG64*>(q), 8, PAGE_EXECUTE_READWRITE, &old)) return false;
+    if (!MemProtect(const_cast<LONG64*>(q), 8, PAGE_EXECUTE_READWRITE, &old)) return false;
     bool ok = false;
     for (int attempt = 0; attempt < 4 && !ok; ++attempt) {  // another writer of the same qword: read it again
         const LONG64 before = *q;
@@ -573,13 +591,26 @@ bool WriteCodeAtomic(void* at, std::span<const uint8_t> bytes)
         memcpy(reinterpret_cast<uint8_t*>(&after) + off, bytes.data(), bytes.size());
         ok = InterlockedCompareExchange64(q, after, before) == before;
     }
-    VirtualProtect(const_cast<LONG64*>(q), 8, old, &old);
-    FlushInstructionCache(GetCurrentProcess(), const_cast<LONG64*>(q), 8);
-    if (ok) RecordOwnWrite(at, bytes.size());
-    return ok;
+    const BOOL protOk = MemProtect(const_cast<LONG64*>(q), 8, old, &old);
+    const BOOL flushOk = MemFlush(GetCurrentProcess(), const_cast<LONG64*>(q), 8);
+    if (ok) {
+        RecordOwnWrite(at, bytes.size());
+        if (protOk != FALSE && flushOk != FALSE) {
+            return true;
+        }
+        Log("[code] atomic post-write protect/flush failed at %p (prot=%d flush=%d, err=%lu)",
+            at, protOk ? 1 : 0, flushOk ? 1 : 0, GetLastError());
+    }
+    return false;
 }
 
 uint64_t CodeWriteRetries() { return g_writeRetries.load(std::memory_order_relaxed); }
+
+void SetMemWriteFaultHooksForTest(MemProtectHookFn protectHook, MemFlushHookFn flushHook)
+{
+    g_testProtectHook = protectHook;
+    g_testFlushHook = flushHook;
+}
 
 bool WritePointer(void** at, void* value)
 {
@@ -592,10 +623,13 @@ bool WritePointer(void** at, void* value)
         return false;
     }
     DWORD old;
-    if (!VirtualProtect(at, sizeof(void*), PAGE_READWRITE, &old)) return false;
+    if (!MemProtect(at, sizeof(void*), PAGE_READWRITE, &old)) return false;
     // An aligned 8-byte store is atomic, so concurrent virtual calls see either the old or the new pointer.
     InterlockedExchangePointer(at, value);
-    VirtualProtect(at, sizeof(void*), old, &old);
+    if (!MemProtect(at, sizeof(void*), old, &old)) {
+        Log("[code] could not restore protection on pointer slot %p (error %lu)", static_cast<void*>(at), GetLastError());
+        return false;
+    }
     return true;
 }
 

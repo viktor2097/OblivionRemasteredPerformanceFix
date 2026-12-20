@@ -51,6 +51,7 @@
 // The block summaries (box, largest extent, flags) and the dirty flags are plain arrays indexed by block (BlockSummaries()):
 // the same "which blocks can matter this frame" test could later feed a GPU pass that tests only those blocks' groups.
 #include "common.h"
+#include "rollback_safe.h"
 
 #include <windows.h>
 
@@ -134,6 +135,22 @@ constexpr size_t kViewSpecFlag = 22, kViewSpecRes = 47;
 // group's creation (LumenScene.cpp:987-989): mov [rsi+3Ch],ebx; mov dword ptr [rsi+18h],-1; mov dword ptr [rsi+40h],1.0f
 constexpr char kMergedLayout[] = "89 5E 3C C7 46 18 FF FF FF FF C7 46 40 00 00 80 3F";
 
+// UpdateSurfaceCachePrimitives gather loop (exe+0x1FE5000): per-task exact-size Reserve call
+// (`call TArray<8B, FMemStackAllocator>::ResizeTo` at +0x24 = exe+0x1FE5024) reallocates and copies
+// all accumulated add requests on every productive task. Pre-reserving the exact sum of task->Adds.Num
+// on the first grow eliminates quadratic copies while keeping final order and RemovesPerFrame untouched.
+constexpr char kGatherLoop[] =
+    "4C 8B 7D C7 43 8B 44 3E 08 01 86 ?? ?? 00 00 43 8B 54 3E 08 03 D7 0F 88 ?? ?? 00 00 3B D1 7E 13 "
+    "48 8D 4D D7 E8 ?? ?? ?? ?? 8B 4D E3 8B 7D DF 4C 8B 6D D7";
+constexpr size_t kGatherCallOff = 0x24;
+constexpr uint8_t kGatherCountCmp[4] = {0x83, 0x7D, 0xCF, 0x00};  // cmp dword ptr [rbp-0x31], 0 at exe+0x1FE4FDA (hit - 0x26)
+constexpr uint8_t kGatherResizeSig[] = {0x3B, 0x51, 0x0C, 0x74, 0x14, 0x89, 0x51, 0x0C, 0x44, 0x8B, 0xC2, 0x8B, 0x51, 0x08, 0x41, 0xB9, 0x08, 0x00, 0x00, 0x00, 0xE9};
+constexpr size_t kGatherTaskStride = 0x98;
+
+using GatherResizeFn = void (*)(void* arr, int32_t newMax);
+GatherResizeFn g_origGatherResize = nullptr;
+std::atomic<uint64_t> g_gatherReserves{0}, g_gatherSavedReallocs{0}, g_gatherTotalAdds{0};
+
 // Task, group and array offsets (pinned by kBody / kMergedLayout).
 constexpr uint32_t kTAdds = 0x00, kTRemoves = 0x10, kTGroups = 0x30, kTViewsInline = 0x38, kTViewsHeap = 0x68, kTViewsNum = 0x70, kTFirst = 0x78,
                    kTCount = 0x7C, kTMaxDist = 0x84, kTTexel = 0x88, kTMinRes = 0x8C, kTFarMaxSq = 0x90, kTFarTexel = 0x94;
@@ -165,6 +182,34 @@ LumenScanBlock* g_sum = nullptr;
 std::atomic<uint8_t>* g_dirty = nullptr;
 std::atomic<int> g_mode{0};
 std::atomic<bool> g_ready{false};
+
+void LumenGatherReserveHook(void* arr, int32_t reqMax, const uint8_t* frameRbp)
+{
+    if (arr && frameRbp && g_mode.load(std::memory_order_relaxed) != 0) {
+        const auto* const hdr = reinterpret_cast<const int32_t*>(static_cast<const uint8_t*>(arr) + 8);
+        if (hdr[0] == 0 && hdr[1] == 0) {
+            const uint8_t* const tasksData = *reinterpret_cast<const uint8_t* const*>(frameRbp - 0x39);
+            const int32_t tasksNum = *reinterpret_cast<const int32_t*>(frameRbp - 0x31);
+            if (tasksData && tasksNum > 0 && tasksNum <= 524288) {
+                int64_t total = 0;
+                int32_t prod = 0;
+                bool ok = true;
+                for (int32_t i = 0; i < tasksNum; ++i) {
+                    const int32_t n = *reinterpret_cast<const int32_t*>(tasksData + static_cast<size_t>(i) * kGatherTaskStride + 8);
+                    if (n < 0) { ok = false; break; }
+                    if (n > 0) { total += n; ++prod; }
+                }
+                if (ok && total >= reqMax && total <= 0x3FFFFFFF) {
+                    reqMax = static_cast<int32_t>(total);
+                    g_gatherReserves.fetch_add(1, std::memory_order_relaxed);
+                    if (prod > 1) g_gatherSavedReallocs.fetch_add(static_cast<uint64_t>(prod - 1), std::memory_order_relaxed);
+                    g_gatherTotalAdds.fetch_add(static_cast<uint64_t>(total), std::memory_order_relaxed);
+                }
+            }
+        }
+    }
+    g_origGatherResize(arr, reqMax);
+}
 
 uint32_t g_viewSpecOff = 0;            // FLumenSceneData::bViewSpecific (a scene capture's own copy): those scans run stock
 
@@ -720,14 +765,6 @@ void WriteJmpAbs(uint8_t* m, const void* target)
     memcpy(m + 6, &target, 8);
 }
 
-bool PatchRel32(uint8_t* insn, uint8_t* target)  // E8 / E9 rel32
-{
-    const int64_t d = target - (insn + 5);
-    const int32_t rel = static_cast<int32_t>(d);
-    if (d != rel) return false;
-    return WriteCode(insn + 1, std::span<const uint8_t>(reinterpret_cast<const uint8_t*>(&rel), 4));
-}
-
 bool AllocState()
 {
     g_sum = static_cast<LumenScanBlock*>(VirtualAlloc(nullptr, sizeof(LumenScanBlock) * kMaxBlocks, MEM_COMMIT | MEM_RESERVE, PAGE_READWRITE));
@@ -808,9 +845,13 @@ void LogLumenScanCullStats(bool detailed)
             g_mmLogged + 1, m.first, m.count, m.kind, m.at, m.nStock[0], m.nStock[1], m.nCull[0], m.nCull[1]);
     }
     if (!detailed) {
-        Log("[lumenscan] stats: mode %d, scans %llu, groups per scan %.0f, read %.1f %%, scan CPU %.2f ms per scan; compared %llu, mismatches %llu",
+        const uint64_t gRes = g_gatherReserves.exchange(0, std::memory_order_relaxed);
+        const uint64_t gSav = g_gatherSavedReallocs.exchange(0, std::memory_order_relaxed);
+        const uint64_t gAdd = g_gatherTotalAdds.exchange(0, std::memory_order_relaxed);
+        Log("[lumenscan] stats: mode %d, scans %llu, groups per scan %.0f, read %.1f %%, scan CPU %.2f ms per scan; compared %llu, mismatches %llu; gather single-reserve %llu (saved %llu reallocs, %llu adds)",
             g_mode.load(), D(22), groups / frames, groups > 0 ? 100.0 * static_cast<double>(D(10)) / groups : 0.0,
-            static_cast<double>(D(21)) * g_tscToMs / frames, D(19), D(20));
+            static_cast<double>(D(21)) * g_tscToMs / frames, D(19), D(20),
+            static_cast<unsigned long long>(gRes), static_cast<unsigned long long>(gSav), static_cast<unsigned long long>(gAdd));
         g_last[li] = n;
         g_lastQ[li] = q;
         return;
@@ -841,33 +882,99 @@ bool InstallLumenScanCull(bool beforeGameCode, int key)
     g_viewSpecOff = s.viewSpecOff;
     g_one = s.consts[3];
     g_cut = s.consts[5];
-    // The block: task trampoline (14), prep stub, its unwind info, the function table.
-    constexpr size_t kOffPrep = 16, kOffUnwind = kOffPrep + kPrepStubMax, kOffTable = kOffUnwind + 16, kSize = kOffTable + sizeof(RUNTIME_FUNCTION);
+    // Discover optional single-reserve ordered gather site inside UpdateSurfaceCachePrimitives.
+    uint8_t* gatherCall = nullptr;
+    uint8_t* gatherResize = nullptr;
+    {
+        const Section dispSlice{s.dispatch + 0x100, s.dispatch + 0x280 < game.text.end ? s.dispatch + 0x280 : game.text.end};
+        const auto gh = FindAll(dispSlice, ParsePattern(kGatherLoop));
+        if (gh.size() == 1 && gh[0] >= s.dispatch + 0x26 && memcmp(gh[0] - 0x26, kGatherCountCmp, sizeof kGatherCountCmp) == 0) {
+            uint8_t* const call = gh[0] + kGatherCallOff;
+            uint8_t* const tgt = RipTarget(call, 1, 5);
+            if (game.text.Contains(tgt) && game.text.Contains(tgt + sizeof kGatherResizeSig) &&
+                memcmp(tgt, kGatherResizeSig, sizeof kGatherResizeSig) == 0) {
+                gatherCall = call;
+                gatherResize = tgt;
+            }
+        }
+    }
+    // The block: task trampoline (14), prep stub, its unwind info, the function table, gather stub (17).
+    constexpr size_t kOffPrep = 16, kOffUnwind = kOffPrep + kPrepStubMax, kOffTable = kOffUnwind + 16,
+                     kOffGather = (kOffTable + sizeof(RUNTIME_FUNCTION) + 15) & ~size_t{15}, kSize = kOffGather + 32;
     uint8_t* const mem = AllocNearGame(kSize);
     if (!mem) { Log("[lumenscan] LumenScanCull: no memory near the game's code: not installed"); return false; }
     WriteJmpAbs(mem, reinterpret_cast<const void*>(&LumenScanCullTask));
     const size_t len = BuildPrepStub(mem + kOffPrep, reinterpret_cast<const void*>(&LumenScanCullPrep), s.dispatch, reinterpret_cast<const void*>(&LumenScanCullPost));
+    if (len > kPrepStubMax) {
+        FreeOwnCode(mem);
+        Log("[lumenscan] LumenScanCull: prep stub too long: not installed");
+        return false;
+    }
     memcpy(mem + kOffUnwind, kPrepUnwind, sizeof kPrepUnwind);
     auto* const table = reinterpret_cast<RUNTIME_FUNCTION*>(mem + kOffTable);
     table[0].BeginAddress = static_cast<DWORD>(kOffPrep);
     table[0].EndAddress = static_cast<DWORD>(kOffPrep + len);
     table[0].UnwindData = static_cast<DWORD>(kOffUnwind);
-    DWORD old;
-    VirtualProtect(mem, kSize, PAGE_EXECUTE_READ, &old);
-    FlushInstructionCache(GetCurrentProcess(), mem, kSize);
-    if (!RtlAddFunctionTable(table, 1, reinterpret_cast<DWORD64>(mem))) Log("[lumenscan] no unwind data for the stub: a stack in a dump won't walk past it");
+    auto calcRel32 = [](const uint8_t* insn, const uint8_t* target, int32_t* out) -> bool {
+        const int64_t d = target - (insn + 5);
+        const int32_t rel = static_cast<int32_t>(d);
+        if (d != rel) return false;
+        *out = rel;
+        return true;
+    };
+    int32_t relThunk = 0, relCall = 0, relGather = 0;
+    if (!calcRel32(s.thunkJmp, mem, &relThunk) || !calcRel32(s.call, mem + kOffPrep, &relCall)) {
+        FreeOwnCode(mem);
+        Log("[lumenscan] LumenScanCull: stub out of reach: not installed");
+        return false;
+    }
+    const bool useGather = (gatherCall && gatherResize && calcRel32(gatherCall, mem + kOffGather, &relGather));
+    if (useGather) {
+        mem[kOffGather + 0] = 0x4C; mem[kOffGather + 1] = 0x8B; mem[kOffGather + 2] = 0xC5;  // mov r8, rbp
+        WriteJmpAbs(mem + kOffGather + 3, reinterpret_cast<const void*>(&LumenGatherReserveHook));
+    }
+    if (!rollback::SealExecMemoryOrFree(mem, kSize, "lumenscan")) return false;
+    if (!rollback::RegisterUnwindOrFree(mem, table, 1, "lumenscan")) return false;
+    const rollback::UnwindReg unwind{table, true};
     // Dirty capture at the lists' reset first: without it nothing may be skipped.
-    if (!LumenListsResetObserve(&LumenScanCullListsReset, &why)) { Log("[lumenscan] LumenScanCull: the lists' reset: %s: not installed", why); return false; }
+    if (!LumenListsResetObserve(&LumenScanCullListsReset, &why)) {
+        rollback::RollbackOutcome cleanup{};
+        rollback::SafeDeregisterAndFree(mem, /*allRestored=*/true, /*liveExposed=*/false, unwind, &cleanup,
+                                        rollback::RollbackOps{}, "lumenscan");
+        Log("[lumenscan] LumenScanCull: the lists' reset: %s: not installed", why);
+        return false;
+    }
+    const GatherResizeFn prevGatherOrig = g_origGatherResize;
+    if (useGather) g_origGatherResize = reinterpret_cast<GatherResizeFn>(gatherResize);
     g_mode = key == 1 || key == 2 ? key : 0;
     g_lastMode = g_mode.load();
     g_ready = true;
-    // The thunk first (unarmed = stock), the call site last (arms).
-    if (!PatchRel32(s.thunkJmp, mem)) { Log("[lumenscan] LumenScanCull: could not patch the task thunk: stays stock"); g_ready = false; return false; }
-    if (!PatchRel32(s.call, mem + kOffPrep)) { Log("[lumenscan] LumenScanCull: could not patch the call: stays stock (tasks run stock)"); return false; }
+    rollback::PatchSite patchSites[3]{};
+    size_t siteCount = 0;
+    patchSites[siteCount++] = rollback::PatchSite::MakeCode(s.thunkJmp + 1, &relThunk, 4);
+    patchSites[siteCount++] = rollback::PatchSite::MakeCode(s.call + 1, &relCall, 4);
+    if (useGather) patchSites[siteCount++] = rollback::PatchSite::MakeCode(gatherCall + 1, &relGather, 4);
+    const rollback::RollbackOutcome outcome = rollback::ApplyPatchTransaction(
+        std::span<const rollback::PatchSite>(patchSites, siteCount), mem, unwind, /*liveExposed=*/false, "lumenscan");
+    if (!outcome.applied) {
+        if (outcome.canClearOriginals) {
+            g_ready = false;
+            g_mode = 0;
+            g_origGatherResize = prevGatherOrig;
+        } else {
+            // Incomplete rollback or unwind-delete failure: keep g_origGatherResize valid so any surviving redirect forwards to stock.
+            g_mode = 0;
+        }
+        Log("[lumenscan] LumenScanCull: patch transaction failed at site %zu (%s): stays stock",
+            outcome.failedSite, outcome.allRestored ? "verified rolled back" : "rollback INCOMPLETE; retaining stubs");
+        return false;
+    }
+    const bool gatherPatched = useGather;
     Log("[lumenscan] LumenScanCull installed: body exe+0x%X, thunk jump exe+0x%X, UpdateSurfaceCachePrimitives exe+0x%X (call exe+0x%X); PrimitiveGroups +0x%X, "
-        "changed groups +0x%X; blocks of %d; mode %d (0 stock, 1 cull, 2 cull with proof; live)",
+        "changed groups +0x%X; blocks of %d; mode %d; gather single-reserve %s (exe+0x%X)",
         static_cast<unsigned>(s.body - game.base), static_cast<unsigned>(s.thunkJmp - game.base), static_cast<unsigned>(s.dispatch - game.base),
-        static_cast<unsigned>(s.call - game.base), g_pgOff, g_listOff, kBlock, g_mode.load());
+        static_cast<unsigned>(s.call - game.base), g_pgOff, g_listOff, kBlock, g_mode.load(),
+        gatherPatched ? "active" : "not found", gatherPatched ? static_cast<unsigned>(gatherCall - game.base) : 0u);
     return true;
 }
 
@@ -926,7 +1033,7 @@ void LumenScanCullTestDone() { g_ready = false; g_mode = 0; }
 // The prep stub with test targets, in executable memory near nothing in particular (the caller frees it).
 uint8_t* LumenScanCullTestStub(const void* prep, const void* original, const void* post)
 {
-    uint8_t* const mem = static_cast<uint8_t*>(VirtualAlloc(nullptr, 4096, MEM_COMMIT | MEM_RESERVE, PAGE_READWRITE));
+    uint8_t* const mem = static_cast<uint8_t*>(RegisterOwnCode(VirtualAlloc(nullptr, 4096, MEM_COMMIT | MEM_RESERVE, PAGE_READWRITE)));
     if (!mem) return nullptr;
     const size_t len = BuildPrepStub(mem, prep, original, post);
     memcpy(mem + 256, kPrepUnwind, sizeof kPrepUnwind);
@@ -934,16 +1041,232 @@ uint8_t* LumenScanCullTestStub(const void* prep, const void* original, const voi
     table[0].BeginAddress = 0;
     table[0].EndAddress = static_cast<DWORD>(len);
     table[0].UnwindData = 256;
-    DWORD old;
-    VirtualProtect(mem, 4096, PAGE_EXECUTE_READ, &old);
-    FlushInstructionCache(GetCurrentProcess(), mem, 4096);
-    RtlAddFunctionTable(table, 1, reinterpret_cast<DWORD64>(mem));
+    if (!rollback::SealExecMemoryOrFree(mem, 4096, "lumenscan-test")) return nullptr;
+    if (!rollback::RegisterUnwindOrFree(mem, table, 1, "lumenscan-test")) return nullptr;
     return mem;
 }
 void LumenScanCullTestFreeStub(uint8_t* mem)
 {
-    RtlDeleteFunctionTable(reinterpret_cast<RUNTIME_FUNCTION*>(mem + 512));
-    FreeOwnCode(mem);
+    if (RtlDeleteFunctionTable(reinterpret_cast<RUNTIME_FUNCTION*>(mem + 512)) != FALSE) {
+        FreeOwnCode(mem);
+    }
+}
+
+namespace {
+struct ScanRbState {
+    bool failProtect = false;
+    bool failFlush = false;
+    bool failAddFn = false;
+    bool failDelFn = false;
+    int failWriteAt = 0;
+    bool failRestore = false;
+    int writeCalls = 0;
+    int addFnCalls = 0;
+    int delFnCalls = 0;
+    int freeCalls = 0;
+    int tornCalls = 0;
+};
+ScanRbState* g_scanRb = nullptr;
+void ScanRbOnTorn(const char*, const void*, size_t, void*)
+{
+    if (g_scanRb) ++g_scanRb->tornCalls;
+}
+BOOL ScanRbProtect(void* a, size_t n, DWORD p, DWORD* o)
+{
+    if (g_scanRb && g_scanRb->failProtect) return FALSE;
+    return VirtualProtect(a, n, p, o);
+}
+BOOL ScanRbFlush(HANDLE h, const void* a, size_t n)
+{
+    if (g_scanRb && g_scanRb->failFlush) return FALSE;
+    return FlushInstructionCache(h, a, n);
+}
+BOOLEAN ScanRbAddFn(PRUNTIME_FUNCTION rf, DWORD cnt, DWORD64 base)
+{
+    if (g_scanRb) {
+        ++g_scanRb->addFnCalls;
+        if (g_scanRb->failAddFn) return FALSE;
+    }
+    return RtlAddFunctionTable(rf, cnt, base);
+}
+BOOLEAN ScanRbDelFn(PRUNTIME_FUNCTION rf)
+{
+    if (g_scanRb) {
+        ++g_scanRb->delFnCalls;
+        if (g_scanRb->failDelFn) return FALSE;
+    }
+    return RtlDeleteFunctionTable(rf);
+}
+BOOL ScanRbFree(void* base)
+{
+    if (g_scanRb) ++g_scanRb->freeCalls;
+    return FreeOwnCode(base);
+}
+bool ScanRbWrite(void* at, std::span<const uint8_t> bytes)
+{
+    if (!g_scanRb) return WriteCode(at, bytes);
+    const int call = ++g_scanRb->writeCalls;
+    if (g_scanRb->failWriteAt > 0 && call == g_scanRb->failWriteAt) {
+        // Leave partial 2-byte tear on failing site before returning false
+        if (bytes.size() >= 2) {
+            DWORD old = 0;
+            if (VirtualProtect(at, bytes.size(), PAGE_EXECUTE_READWRITE, &old) != FALSE) {
+                memcpy(at, bytes.data(), 2);
+                VirtualProtect(at, bytes.size(), old, &old);
+            }
+        }
+        return false;
+    }
+    if (g_scanRb->failWriteAt > 0 && call > g_scanRb->failWriteAt && g_scanRb->failRestore) return false;
+    DWORD old = 0;
+    if (VirtualProtect(at, bytes.size(), PAGE_EXECUTE_READWRITE, &old) == FALSE) return false;
+    memcpy(at, bytes.data(), bytes.size());
+    VirtualProtect(at, bytes.size(), old, &old);
+    FlushInstructionCache(GetCurrentProcess(), at, bytes.size());
+    return true;
+}
+}  // namespace
+
+// Self-test (rollback): exercises LumenScanCull's RX seal, fail-closed unwind registration, reset-observer failure cleanup,
+// and 3-site transaction rollback/retention on private memory with injectable RollbackOps. Returns nullptr on pass.
+const char* LumenScanCullTestRollback()
+{
+    uint8_t* const fakeExe = AllocNearGame(4096);
+    if (!fakeExe) return "lumenscan rollback: alloc failed";
+    uint8_t* const sThunk = fakeExe + 0x00;
+    uint8_t* const sCall = fakeExe + 0x20;
+    uint8_t* const sGather = fakeExe + 0x40;
+    const uint8_t origThunk[5] = {0xE9, 0x11, 0x22, 0x33, 0x00};
+    const uint8_t origCall[5] = {0xE8, 0x44, 0x55, 0x66, 0x00};
+    const uint8_t origGather[5] = {0xE8, 0x77, 0x88, 0x99, 0x00};
+    auto resetSites = [&]() {
+        memcpy(sThunk, origThunk, 5);
+        memcpy(sCall, origCall, 5);
+        memcpy(sGather, origGather, 5);
+    };
+    auto sitesStock = [&]() {
+        return memcmp(sThunk, origThunk, 5) == 0 && memcmp(sCall, origCall, 5) == 0 && memcmp(sGather, origGather, 5) == 0;
+    };
+    const char* fail = nullptr;
+    constexpr size_t kOffPrep = 16, kOffUnwind = kOffPrep + kPrepStubMax, kOffTable = kOffUnwind + 16,
+                     kOffGather = (kOffTable + sizeof(RUNTIME_FUNCTION) + 15) & ~size_t{15}, kSize = kOffGather + 32;
+
+    auto runStage = [&](const rollback::RollbackOps& ops, bool failResetObserve, rollback::RollbackOutcome* txOut) -> bool {
+        uint8_t* const mem = AllocNearGame(kSize);
+        if (!mem) return false;
+        WriteJmpAbs(mem, reinterpret_cast<const void*>(&LumenScanCullTask));
+        const size_t len = BuildPrepStub(mem + kOffPrep, reinterpret_cast<const void*>(&LumenScanCullPrep), fakeExe + 0x100,
+                                         reinterpret_cast<const void*>(&LumenScanCullPost));
+        memcpy(mem + kOffUnwind, kPrepUnwind, sizeof kPrepUnwind);
+        auto* const table = reinterpret_cast<RUNTIME_FUNCTION*>(mem + kOffTable);
+        table[0].BeginAddress = static_cast<DWORD>(kOffPrep);
+        table[0].EndAddress = static_cast<DWORD>(kOffPrep + len);
+        table[0].UnwindData = static_cast<DWORD>(kOffUnwind);
+        mem[kOffGather + 0] = 0x4C; mem[kOffGather + 1] = 0x8B; mem[kOffGather + 2] = 0xC5;
+        WriteJmpAbs(mem + kOffGather + 3, reinterpret_cast<const void*>(&LumenGatherReserveHook));
+        if (!rollback::SealExecMemoryOrFree(mem, kSize, "lumenscan-test", ops)) return false;
+        if (!rollback::RegisterUnwindOrFree(mem, table, 1, "lumenscan-test", ops)) return false;
+        const rollback::UnwindReg uw{table, true};
+        if (failResetObserve) {
+            rollback::RollbackOutcome cl{};
+            rollback::SafeDeregisterAndFree(mem, true, false, uw, &cl, ops, "lumenscan-test");
+            if (txOut) *txOut = cl;
+            return false;
+        }
+        const int32_t r0 = static_cast<int32_t>(mem - (sThunk + 5));
+        const int32_t r1 = static_cast<int32_t>((mem + kOffPrep) - (sCall + 5));
+        const int32_t r2 = static_cast<int32_t>((mem + kOffGather) - (sGather + 5));
+        const rollback::PatchSite sites[3] = {
+            rollback::PatchSite::MakeCode(sThunk + 1, &r0, 4),
+            rollback::PatchSite::MakeCode(sCall + 1, &r1, 4),
+            rollback::PatchSite::MakeCode(sGather + 1, &r2, 4),
+        };
+        const rollback::RollbackOutcome ro = rollback::ApplyPatchTransaction(sites, mem, uw, false, "lumenscan-test", ops);
+        if (txOut) *txOut = ro;
+        return ro.applied;
+    };
+
+    // 1. RX VirtualProtect, FlushInstructionCache, and RtlAddFunctionTable failures abort before any write
+    for (int mode = 0; mode < 3 && !fail; ++mode) {
+        resetSites();
+        ScanRbState st{};
+        st.failProtect = (mode == 0);
+        st.failFlush = (mode == 1);
+        st.failAddFn = (mode == 2);
+        g_scanRb = &st;
+        rollback::RollbackOps ops{};
+        ops.protectMem = &ScanRbProtect;
+        ops.flushCache = &ScanRbFlush;
+        ops.addFnTable = &ScanRbAddFn;
+        ops.deleteFnTable = &ScanRbDelFn;
+        ops.freeCode = &ScanRbFree;
+        ops.writeCode = &ScanRbWrite;
+        const bool ok = runStage(ops, false, nullptr);
+        g_scanRb = nullptr;
+        if (ok || !sitesStock() || st.writeCalls != 0 || st.freeCalls != 1)
+            fail = "lumenscan rollback: RX/flush/unwind failure must abort before EXE write and free mem";
+        else if (mode < 2 && st.addFnCalls != 0)
+            fail = "lumenscan rollback: RX/flush failure must abort before RtlAddFunctionTable";
+    }
+
+    // 2. LumenListsResetObserve failure cleanly deregisters unwind and frees mem
+    if (!fail) {
+        resetSites();
+        ScanRbState st{};
+        g_scanRb = &st;
+        rollback::RollbackOps ops{};
+        ops.addFnTable = &ScanRbAddFn;
+        ops.deleteFnTable = &ScanRbDelFn;
+        ops.freeCode = &ScanRbFree;
+        ops.writeCode = &ScanRbWrite;
+        rollback::RollbackOutcome cl{};
+        const bool ok = runStage(ops, true, &cl);
+        g_scanRb = nullptr;
+        if (ok || !sitesStock() || !cl.unwindDeleted || !cl.codeFreed || st.delFnCalls != 1 || st.freeCalls != 1)
+            fail = "lumenscan rollback: failed reset observe must deregister unwind and free mem";
+    }
+
+    // 3. 3-site transaction failure at site 3 (gatherCall) rolls back all 3 sites, deletes unwind, and frees mem
+    if (!fail) {
+        resetSites();
+        ScanRbState st{};
+        st.failWriteAt = 3;
+        g_scanRb = &st;
+        rollback::RollbackOps ops{};
+        ops.addFnTable = &ScanRbAddFn;
+        ops.deleteFnTable = &ScanRbDelFn;
+        ops.freeCode = &ScanRbFree;
+        ops.writeCode = &ScanRbWrite;
+        rollback::RollbackOutcome ro{};
+        const bool ok = runStage(ops, false, &ro);
+        g_scanRb = nullptr;
+        if (ok || !sitesStock() || !ro.allRestored || !ro.unwindDeleted || !ro.codeFreed || !ro.canClearOriginals)
+            fail = "lumenscan rollback: 3-site partial failure must roll back all sites, delete unwind, and free mem";
+    }
+
+    // 4. 3-site transaction failure with torn bytes and failed restore invokes onTornInstruction and retains mem + unwind
+    if (!fail) {
+        resetSites();
+        ScanRbState st{};
+        st.failWriteAt = 2;
+        st.failRestore = true;
+        g_scanRb = &st;
+        rollback::RollbackOps ops{};
+        ops.addFnTable = &ScanRbAddFn;
+        ops.deleteFnTable = &ScanRbDelFn;
+        ops.freeCode = &ScanRbFree;
+        ops.writeCode = &ScanRbWrite;
+        ops.onTornInstruction = &ScanRbOnTorn;
+        rollback::RollbackOutcome ro{};
+        const bool ok = runStage(ops, false, &ro);
+        g_scanRb = nullptr;
+        if (ok || ro.allRestored || ro.unwindDeleted || ro.codeFreed || ro.canClearOriginals || st.freeCalls != 0 ||
+            !ro.tornInstruction || st.tornCalls != 1)
+            fail = "lumenscan rollback: unrepairable torn rollback must invoke onTornInstruction and retain mem/unwind";
+    }
+
+    FreeOwnCode(fakeExe);
+    return fail;
 }
 
 }  // namespace opf

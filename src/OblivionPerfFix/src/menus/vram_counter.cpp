@@ -17,6 +17,7 @@
 // What changes. Only the two numbers of the counter you switch on in the Graphics page (and what GetUsedVRAMMB returns,
 // which nothing else in the game calls). Nothing is drawn differently otherwise; the wrapper reads two atomics.
 #include "common.h"
+#include "rollback_safe.h"
 
 #include <atomic>
 #include <cstring>
@@ -77,29 +78,6 @@ void QueryWrapper(int32_t* budgetMB, int32_t* usedMB)
     }
 }
 
-// One call's rel32 aimed at the stub: atomically within one qword, or (before the game's code runs) with WriteCode.
-bool Redirect(uint8_t* call, uint8_t* stub, bool beforeGameCode)
-{
-    const int64_t rel = stub - (call + 5);
-    if (rel != static_cast<int32_t>(rel)) return false;
-    const int32_t rel32 = static_cast<int32_t>(rel);
-    const uintptr_t lo = reinterpret_cast<uintptr_t>(call) + 1, qword = lo & ~uintptr_t{7};
-    if (lo + 3 < qword + 8) {
-        DWORD old;
-        auto* q = reinterpret_cast<volatile LONG64*>(qword);
-        if (!CodeSiteProtect(reinterpret_cast<void*>(qword), 8, &old)) return false;
-        const LONG64 before = *q;
-        LONG64 after = before;
-        memcpy(reinterpret_cast<uint8_t*>(&after) + (lo - qword), &rel32, 4);
-        const bool ok = InterlockedCompareExchange64(q, after, before) == before;
-        VirtualProtect(reinterpret_cast<void*>(qword), 8, old, &old);
-        FlushInstructionCache(GetCurrentProcess(), reinterpret_cast<void*>(qword), 8);
-        return ok;
-    }
-    if (!beforeGameCode) return false;
-    return WriteCode(call + 1, std::span<const uint8_t>(reinterpret_cast<const uint8_t*>(&rel32), 4));
-}
-
 // The one hit of a call-site pattern whose call goes to the query (nullptr if none or several).
 uint8_t* CallTo(const GameModule& game, const char* pattern, size_t offset, const uint8_t* query, size_t* count)
 {
@@ -148,22 +126,52 @@ bool ApplyVramCounterFix(bool beforeGameCode)
         Log("[vram] no free memory near the game's code for the call stub: VramCounterFix not installed");
         return false;
     }
+    const int64_t relWidget = region - (widget + 5);
+    if (relWidget != static_cast<int32_t>(relWidget)) {
+        FreeOwnCode(region);
+        Log("[vram] call stub out of reach: VramCounterFix not installed");
+        return false;
+    }
     const uint8_t jmp[6] = {0xFF, 0x25, 0, 0, 0, 0};
     void* const hook = reinterpret_cast<void*>(&QueryWrapper);
     memcpy(region, jmp, sizeof jmp);
     memcpy(region + sizeof jmp, &hook, sizeof hook);
-    DWORD old;
-    VirtualProtect(region, kRegion, PAGE_EXECUTE_READ, &old);
-    FlushInstructionCache(GetCurrentProcess(), region, 14);
-    g_original = reinterpret_cast<QueryFn>(query);
-    if (!Redirect(widget, region, beforeGameCode)) {
-        FreeOwnCode(region);
-        g_original = nullptr;
-        Log("[vram] writing the widget's call at exe+0x%llX failed: VramCounterFix not installed",
-            static_cast<unsigned long long>(widget - game.base));
+    if (!rollback::SealExecMemoryOrFree(region, kRegion, "vram", {}, nullptr, region, 14)) {
+        Log("[vram] could not make call stub executable: VramCounterFix not installed");
         return false;
     }
-    if (!Redirect(thunk, region, beforeGameCode)) {
+    uint8_t origWidget[5] = {0xE8};
+    const int32_t origWidgetRel = static_cast<int32_t>(query - (widget + 5));
+    memcpy(origWidget + 1, &origWidgetRel, sizeof origWidgetRel);
+    uint8_t insnWidget[5] = {0xE8};
+    const int32_t relWidget32 = static_cast<int32_t>(relWidget);
+    memcpy(insnWidget + 1, &relWidget32, sizeof relWidget32);
+    const QueryFn prevOriginal = g_original;
+    g_original = reinterpret_cast<QueryFn>(query);
+    const rollback::RollbackOutcome widgetOutcome = rollback::CommitSingleSiteAtomic(
+        widget, origWidget, insnWidget, sizeof insnWidget, beforeGameCode, region, {}, "vram");
+    if (!widgetOutcome.applied) {
+        if (widgetOutcome.canClearOriginals) g_original = prevOriginal;
+        Log("[vram] writing the widget's call at exe+0x%llX failed (%s): VramCounterFix not installed",
+            static_cast<unsigned long long>(widget - game.base),
+            widgetOutcome.lostCas ? "concurrent modification" : widgetOutcome.allRestored ? "rolled back" : "retained");
+        return false;
+    }
+    bool thunkApplied = false;
+    const int64_t relThunk = region - (thunk + 5);
+    if (relThunk == static_cast<int32_t>(relThunk)) {
+        uint8_t origThunk[5] = {0xE8};
+        const int32_t origThunkRel = static_cast<int32_t>(query - (thunk + 5));
+        memcpy(origThunk + 1, &origThunkRel, sizeof origThunkRel);
+        uint8_t insnThunk[5] = {0xE8};
+        const int32_t relThunk32 = static_cast<int32_t>(relThunk);
+        memcpy(insnThunk + 1, &relThunk32, sizeof relThunk32);
+        // codeBase=nullptr: widget's call already uses region, so never free region if thunk fails
+        const rollback::RollbackOutcome thunkOutcome = rollback::CommitSingleSiteAtomic(
+            thunk, origThunk, insnThunk, sizeof insnThunk, beforeGameCode, nullptr, {}, "vram");
+        thunkApplied = thunkOutcome.applied;
+    }
+    if (!thunkApplied) {
         // The widget's call already goes to the wrapper, which is correct on its own; leave the stub in place.
         Log("[vram] writing GetUsedVRAMMB's call at exe+0x%llX failed: only the counter itself goes through VramCounterFix",
             static_cast<unsigned long long>(thunk - game.base));

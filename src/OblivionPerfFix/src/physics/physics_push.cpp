@@ -59,6 +59,7 @@
 // Installed at start-up (five calls redirected); afterwards the ini switches it live (0 off, 1 batch + parallel, 2 batch only,
 // 3 = 1 plus a check: the push's own world-space update runs again and must give the same bits; a "[push] verify" line).
 #include "common.h"
+#include "rollback_safe.h"
 
 #include <intrin.h>
 
@@ -573,23 +574,6 @@ bool Fail(const char* what)
     return false;
 }
 
-bool RedirectCall(uint8_t* call, void* target)
-{
-    if (call[0] != 0xE8) return false;
-    uint8_t* const stub = AllocNearGame(16);
-    if (!stub) return false;
-    const uint8_t jmpAbs[6] = {0xFF, 0x25, 0, 0, 0, 0};
-    memcpy(stub, jmpAbs, sizeof jmpAbs);
-    memcpy(stub + sizeof jmpAbs, &target, sizeof target);
-    DWORD old;
-    VirtualProtect(stub, 16, PAGE_EXECUTE_READ, &old);
-    FlushInstructionCache(GetCurrentProcess(), stub, 16);
-    const int64_t rel = stub - (call + 5);
-    if (rel != static_cast<int32_t>(rel)) return false;
-    const int32_t rel32 = static_cast<int32_t>(rel);
-    return WriteCode(call + 1, std::span<const uint8_t>(reinterpret_cast<const uint8_t*>(&rel32), 4));
-}
-
 uint8_t* Search(uint8_t* from, size_t len, const Pattern& p)
 {
     for (size_t i = 0; i + p.size() <= len; ++i)
@@ -716,9 +700,36 @@ bool InstallPhysicsPush(bool beforeGameCode, int threads, int minParallel)
     if (minParallel > 0) g_minParallel = minParallel;
     if (!StartPool(threads)) Log("[push] no helper threads: batch creation only");
     // The inner calls first (they pass straight through while no push is in progress), the outer one last.
-    if (!RedirectCall(g.createCall, reinterpret_cast<void*>(&CreateStub)) || !RedirectCall(g.viewsCall, reinterpret_cast<void*>(&ViewsStub)) ||
-        !RedirectCall(g.snfdCall, reinterpret_cast<void*>(&SnfdStub)) || !RedirectCall(g.uwsCall, reinterpret_cast<void*>(&UwsStub)) ||
-        !RedirectCall(g.pushCall, reinterpret_cast<void*>(&ForEachHook)))
+    struct CallPatch {
+        uint8_t* call;
+        void* target;
+    };
+    const CallPatch calls[5] = {
+        {g.createCall, reinterpret_cast<void*>(&CreateStub)},
+        {g.viewsCall, reinterpret_cast<void*>(&ViewsStub)},
+        {g.snfdCall, reinterpret_cast<void*>(&SnfdStub)},
+        {g.uwsCall, reinterpret_cast<void*>(&UwsStub)},
+        {g.pushCall, reinterpret_cast<void*>(&ForEachHook)},
+    };
+    uint8_t* const region = AllocNearGame(5 * 16);
+    if (!region) return Fail("no memory near the game's code");
+    const uint8_t jmpAbs[6] = {0xFF, 0x25, 0, 0, 0, 0};
+    rollback::PatchSite patchSites[5]{};
+    for (size_t i = 0; i < 5; ++i) {
+        uint8_t* const stub = region + i * 16;
+        memcpy(stub, jmpAbs, sizeof jmpAbs);
+        memcpy(stub + sizeof jmpAbs, &calls[i].target, sizeof calls[i].target);
+        const int64_t rel = stub - (calls[i].call + 5);
+        if (calls[i].call[0] != 0xE8 || rel != static_cast<int32_t>(rel)) {
+            FreeOwnCode(region);
+            return Fail("could not patch the calls");
+        }
+        const int32_t rel32 = static_cast<int32_t>(rel);
+        patchSites[i] = rollback::PatchSite::MakeCode(calls[i].call + 1, &rel32, 4);
+    }
+    if (!rollback::SealExecMemoryOrFree(region, 5 * 16, "push"))
+        return Fail("could not make stubs executable");
+    if (!rollback::ApplyPatchTransaction(patchSites, region, {}, /*liveExposed=*/false, "push").applied)
         return Fail("could not patch the calls");
     g_installed = true;
     Log("[push] installed (%d helper threads, runs of %d+ proxies set up in parallel)", g_threads, g_minParallel);

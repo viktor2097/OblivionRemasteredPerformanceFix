@@ -369,6 +369,16 @@ void SetCollisionPrepareEnabled(bool enabled)
 
 bool CollisionPrepareEnabled() { return g_enabled.load(std::memory_order_relaxed); }
 
+bool PrepareCollisionActive() { return g_pending.active; }
+
+bool PrepareCollisionPollComplete()
+{
+    if (!g_pending.active) return true;
+    if (g_pending.event && !EventComplete(g_pending.event)) return false;
+    PrepareCollisionEnd();
+    return true;
+}
+
 bool PrepareCollisionBegin(void* worldPtr)
 {
     if (!g_enabled.load() || !worldPtr || g_pending.active) return false;

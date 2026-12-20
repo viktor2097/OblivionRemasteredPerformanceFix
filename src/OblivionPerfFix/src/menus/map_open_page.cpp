@@ -43,6 +43,7 @@
 // Nothing of ours is written to the game's objects.
 // Works with UI mods: their page gets the same view model in a state the game gives it on most openings. Live: off = the game's order.
 #include "common.h"
+#include "rollback_safe.h"
 
 #include <atomic>
 
@@ -257,6 +258,61 @@ bool Reach(uint8_t code[5], const uint8_t* site, const uint8_t* to)  // a call o
     return d == r;
 }
 
+bool CommitMapOpenPagePatch(const MapOpenPageSites& s, const rollback::RollbackOps& ops = {},
+                            rollback::RollbackOutcome* outRo = nullptr, const char** errOut = nullptr)
+{
+    uint8_t* const mem = AllocNearGame(kMem);
+    if (!mem) {
+        if (errOut) *errOut = "no memory near the game's code";
+        return false;
+    }
+    const uint8_t keys[] = {0x41, 0x8B, 0x8F, 0x98, 0, 0, 0, 0x49, 0x8B, 0xD6};  // mov ecx,[r15+98h], as the open block reads it; mov rdx,r14
+    const uint8_t jmp[] = {0xFF, 0x25, 0, 0, 0, 0};
+    memset(mem, 0xCC, kMem);
+    memcpy(mem, keys, sizeof keys);
+    constexpr int kSites = 6;
+    void* const hooks[kSites] = {reinterpret_cast<void*>(&RefreshHook), reinterpret_cast<void*>(&PostHook), reinterpret_cast<void*>(&ReadHook), reinterpret_cast<void*>(&UpdateHook),
+                                 reinterpret_cast<void*>(&PageHook), reinterpret_cast<void*>(&RequestHook)};
+    uint8_t* const at[kSites] = {mem + sizeof keys, mem + 32, mem + 48, mem + 64, mem + 80, mem + 96};
+    for (int i = 0; i < kSites; ++i) memcpy(at[i], jmp, sizeof jmp), memcpy(at[i] + sizeof jmp, &hooks[i], 8);
+    uint8_t* const site[kSites] = {s.request, s.update, s.page, s.read, s.post, s.refresh};  // the first note can only come once all are in
+    const uint8_t* const to[kSites] = {mem + 96, mem + 64, mem + 80, mem + 48, mem + 32, mem};
+    uint8_t code[kSites][5];
+    bool ok = true;
+    for (int i = 0; i < kSites; ++i) ok = ok && Reach(code[i], site[i], to[i]);
+    if (!ok) {
+        const auto freeFn = ops.freeCode ? ops.freeCode : &FreeOwnCode;
+        (void)freeFn(mem);
+        if (errOut) *errOut = "thunks";
+        return false;
+    }
+    if (!rollback::SealExecMemoryOrFree(mem, kMem, "mappage", ops)) {
+        if (errOut) *errOut = "thunks";
+        return false;
+    }
+    g_game = {reinterpret_cast<RefreshFn>(RipTarget(s.refresh, 1, 5)), reinterpret_cast<PostFn>(RipTarget(s.post, 1, 5)),
+              reinterpret_cast<GetFn>(RipTarget(s.read, 1, 5)), reinterpret_cast<SetFn>(s.set),
+              reinterpret_cast<RequestFn>(RipTarget(s.request, 1, 5))};
+    g_sites = s;
+    rollback::PatchSite patchSites[kSites];
+    for (int i = 0; i < kSites; ++i) {
+        patchSites[i] = rollback::PatchSite::MakeCode(site[i], code[i], 5);
+    }
+    const rollback::RollbackOutcome ro =
+        rollback::ApplyPatchTransaction(patchSites, mem, {}, /*liveExposed=*/false, "mappage", ops);
+    if (outRo) *outRo = ro;
+    if (!ro.applied) {
+        if (ro.canClearOriginals) {
+            g_game = {};
+            g_sites = {};
+        }
+        if (errOut) *errOut = "could not write a call site (another mod's hook there?)";
+        return false;
+    }
+    g_mem = mem;
+    return true;
+}
+
 }  // namespace
 
 const char* MapOpenPageDiscover(const GameModule& game, MapOpenPageSites* out)
@@ -338,39 +394,10 @@ bool InstallMapOpenPageFirst(bool beforeGameCode)
         Log("[mappage] %s not found by its pattern (changed by an update or by another mod)", why);
         return Fail("code not found");
     }
-    uint8_t* const mem = AllocNearGame(kMem);
-    if (!mem) return Fail("no memory near the game's code");
-    const uint8_t keys[] = {0x41, 0x8B, 0x8F, 0x98, 0, 0, 0, 0x49, 0x8B, 0xD6};  // mov ecx,[r15+98h], as the open block reads it; mov rdx,r14
-    const uint8_t jmp[] = {0xFF, 0x25, 0, 0, 0, 0};
-    memset(mem, 0xCC, kMem);
-    memcpy(mem, keys, sizeof keys);
-    constexpr int kSites = 6;
-    void* const hooks[kSites] = {reinterpret_cast<void*>(&RefreshHook), reinterpret_cast<void*>(&PostHook), reinterpret_cast<void*>(&ReadHook), reinterpret_cast<void*>(&UpdateHook),
-                                 reinterpret_cast<void*>(&PageHook), reinterpret_cast<void*>(&RequestHook)};
-    uint8_t* const at[kSites] = {mem + sizeof keys, mem + 32, mem + 48, mem + 64, mem + 80, mem + 96};
-    for (int i = 0; i < kSites; ++i) memcpy(at[i], jmp, sizeof jmp), memcpy(at[i] + sizeof jmp, &hooks[i], 8);
-    uint8_t* const site[kSites] = {s.request, s.update, s.page, s.read, s.post, s.refresh};  // the first note can only come once all are in
-    const uint8_t* const to[kSites] = {mem + 96, mem + 64, mem + 80, mem + 48, mem + 32, mem};
-    uint8_t code[kSites][5], was[kSites][5];
-    bool ok = true;
-    for (int i = 0; i < kSites; ++i) ok = ok && Reach(code[i], site[i], to[i]);
-    DWORD old;
-    if (!ok || !VirtualProtect(mem, kMem, PAGE_EXECUTE_READ, &old)) {
-        FreeOwnCode(mem);
-        return Fail("thunks");
+    const char* err = nullptr;
+    if (!CommitMapOpenPagePatch(s, {}, nullptr, &err)) {
+        return Fail(err ? err : "could not write a call site (another mod's hook there?)");
     }
-    FlushInstructionCache(GetCurrentProcess(), mem, kMem);
-    g_game = {reinterpret_cast<RefreshFn>(RipTarget(s.refresh, 1, 5)), reinterpret_cast<PostFn>(RipTarget(s.post, 1, 5)),
-              reinterpret_cast<GetFn>(RipTarget(s.read, 1, 5)), reinterpret_cast<SetFn>(s.set), reinterpret_cast<RequestFn>(RipTarget(s.request, 1, 5))};
-    g_sites = s;
-    for (int i = 0; i < kSites; ++i) {
-        memcpy(was[i], site[i], 5);
-        if (WriteCode(site[i], code[i])) continue;
-        for (int j = 0; j < i; ++j) WriteCode(site[j], was[j]);
-        FreeOwnCode(mem);  // start-up: nothing runs it
-        return Fail("could not write a call site (another mod's hook there?)");
-    }
-    g_mem = mem;
     const auto rva = [&](const uint8_t* p) { return static_cast<unsigned long long>(p - game.base); };
     Log("[mappage] installed: refresh exe+0x%llX, post exe+0x%llX, the handler's read exe+0x%llX, the two page messages' jumps exe+0x%llX / 0x%llX, SetCurrentPage exe+0x%llX (page +0x%X, last map +0x%X), the map's position request exe+0x%llX called at exe+0x%llX (waiting +0x%X / +0x%X)",
         rva(s.refresh), rva(s.post), rva(s.read), rva(s.update), rva(s.page), rva(s.set), s.pageOff, s.lastOff, rva(s.requestFn), rva(s.request), s.reqFlag, s.reqPos);

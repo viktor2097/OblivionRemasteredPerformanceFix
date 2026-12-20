@@ -42,6 +42,7 @@
 // No dbghelp, no heap use in the exception handler, no loader lock (VirtualQuery + K32GetMappedFileNameW for modules), only
 // try-locks with a 200 ms limit; nothing in the network.
 #include "common.h"
+#include "../core/rollback_safe.h"
 
 #include <intrin.h>
 #include <psapi.h>
@@ -1888,8 +1889,17 @@ bool RedirectImport(const char* dll, const char* fn, void* hook, void** real)
     const bool bound = slot && GetModuleHandleExW(GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS | GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT,
                                                   static_cast<LPCWSTR>(*slot), &owner) && owner;
     if (!bound) return false;
+    void* const prev = *real;
     *real = *slot;
-    return WritePointer(slot, hook);
+    const rollback::PatchSite site = rollback::PatchSite::MakePointer(slot, hook);
+    const rollback::RollbackOutcome ro = rollback::ApplyPatchTransaction(
+        std::span<const rollback::PatchSite>(&site, 1), nullptr, {},
+        CurrentLoadStage() == LoadStage::Late, "crash");
+    if (!ro.applied) {
+        if (ro.canClearOriginals) *real = prev;
+        return false;
+    }
+    return true;
 }
 
 // ---------------------------------------------------------------------------------------------------------------- hang

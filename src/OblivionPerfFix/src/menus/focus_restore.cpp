@@ -36,6 +36,7 @@
 // slots and strings of both branches checked); each gets a 5-byte jump at its entry (one atomic 8-byte write) to a
 // stub, and a trampoline runs its first instruction.
 #include "common.h"
+#include "../core/rollback_safe.h"
 
 #include <atomic>
 #include <cstring>
@@ -311,26 +312,18 @@ void WriteAbsJump(uint8_t* at, const void* target)
 }
 
 // The function's first 5 bytes become "jmp rel32 stub" in one atomic 8-byte write (functions start 16-byte aligned).
-bool PatchEntry(uint8_t* fn, uint8_t* stub, bool beforeGameCode)
+rollback::RollbackOutcome PatchEntry(uint8_t* fn, uint8_t* stub, bool beforeGameCode, void* codeBase)
 {
     const int64_t rel = stub - (fn + 5);
-    if (rel != static_cast<int32_t>(rel)) return false;
+    if (rel != static_cast<int32_t>(rel)) {
+        rollback::RollbackOutcome out{};
+        rollback::SafeDeregisterAndFree(codeBase, /*allRestored=*/true, /*liveExposed=*/false, {}, &out, {}, "focus");
+        return out;
+    }
     uint8_t insn[5] = {0xE9};
     const int32_t rel32 = static_cast<int32_t>(rel);
     memcpy(insn + 1, &rel32, sizeof rel32);
-    if ((reinterpret_cast<uintptr_t>(fn) & 7) == 0) {
-        auto* q = reinterpret_cast<volatile LONG64*>(fn);
-        DWORD old;
-        if (!CodeSiteProtect(fn, 8, &old)) return false;
-        const LONG64 before = *q;
-        LONG64 after = before;
-        memcpy(&after, insn, sizeof insn);
-        const bool ok = InterlockedCompareExchange64(q, after, before) == before;
-        VirtualProtect(fn, 8, old, &old);
-        FlushInstructionCache(GetCurrentProcess(), fn, 8);
-        return ok;
-    }
-    return beforeGameCode && WriteCode(fn, insn);
+    return rollback::CommitSingleSiteAtomic(fn, kFirstInsn, insn, sizeof insn, beforeGameCode, codeBase, {}, "focus");
 }
 
 }  // namespace
@@ -405,15 +398,22 @@ bool ApplyFocusRestoreFix(bool beforeGameCode)
         return false;
     }
     uint8_t* const stubH = region, *const stubS = region + 0x20, *const trampH = region + 0x40, *const trampS = region + 0x60;
+    const int64_t relS = stubS - (setter + 5);
+    const int64_t relH = stubH - (handler + 5);
+    if (relS != static_cast<int32_t>(relS) || relH != static_cast<int32_t>(relH)) {
+        FreeOwnCode(region);
+        Log("[focus] trampoline stubs out of rel32 reach: fix not installed");
+        return false;
+    }
     WriteAbsJump(stubH, reinterpret_cast<const void*>(&HandlerHook));
     WriteAbsJump(stubS, reinterpret_cast<const void*>(&SetterHook));
     memcpy(trampH, kFirstInsn, 5);
     WriteAbsJump(trampH + 5, handler + 5);
     memcpy(trampS, kFirstInsn, 5);
     WriteAbsJump(trampS + 5, setter + 5);
-    DWORD old;
-    VirtualProtect(region, kRegion, PAGE_EXECUTE_READ, &old);
-    FlushInstructionCache(GetCurrentProcess(), region, kRegion);
+    if (!rollback::SealExecMemoryOrFree(region, kRegion, "focus")) {
+        return false;
+    }
     g_handlerOrig = reinterpret_cast<HandlerFn>(trampH);
     g_setterOrig = reinterpret_cast<MenuSetterFn>(trampS);
     g_fsrCvarSlot = fsrSlot;
@@ -426,12 +426,19 @@ bool ApplyFocusRestoreFix(bool beforeGameCode)
     g_freeze = freeze;
     g_region = region;
     // the setter first: until the handler is detoured nothing is pending, so a half-installed fix does nothing
-    if (!PatchEntry(setter, stubS, beforeGameCode)) {
+    const rollback::RollbackOutcome setterOut = PatchEntry(setter, stubS, beforeGameCode, region);
+    if (!setterOut.applied) {
+        if (setterOut.canClearOriginals) {
+            g_handlerOrig = nullptr;
+            g_setterOrig = nullptr;
+            g_region = nullptr;
+        }
         Log("[focus] could not patch the menu-visibility function at exe+0x%llX: fix not installed",
             static_cast<unsigned long long>(setter - game.base));
         return false;
     }
-    if (!PatchEntry(handler, stubH, beforeGameCode)) {
+    // setter is already live and references region: pass codeBase=nullptr so handler failure never frees region.
+    if (!PatchEntry(handler, stubH, beforeGameCode, nullptr).applied) {
         Log("[focus] could not patch the focus handler at exe+0x%llX: fix not active", static_cast<unsigned long long>(handler - game.base));
         return false;
     }

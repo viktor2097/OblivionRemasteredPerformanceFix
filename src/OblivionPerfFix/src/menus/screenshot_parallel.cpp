@@ -25,6 +25,7 @@
 // Only copies of at least 4 MB use the helpers (everything smaller goes straight to memcpy), one job at a time (a
 // second caller meanwhile copies on its own thread). The ini switches it live: 0 = the game's behaviour everywhere.
 #include "common.h"
+#include "rollback_safe.h"
 
 #include <emmintrin.h>
 
@@ -272,14 +273,6 @@ uint8_t* FindOne(const char* pattern, const char* what)
     return hits[0];
 }
 
-bool Retarget(uint8_t* call, const uint8_t* to)
-{
-    const int64_t rel = to - (call + 5);
-    if (rel != static_cast<int32_t>(rel)) return false;
-    const int32_t rel32 = static_cast<int32_t>(rel);
-    return WriteCode(call + 1, std::span<const uint8_t>(reinterpret_cast<const uint8_t*>(&rel32), 4));
-}
-
 void Put64(uint8_t* at, const void* p) { memcpy(at, &p, 8); }
 
 // CopyImage (same format): ... imul r8,rax; movsxd rax,[r15]; imul r8,rax; call memcpy; jmp
@@ -393,24 +386,35 @@ bool ApplyScreenshotParallelFix(bool beforeGameCode)
     memcpy(ms, memsetStub, sizeof memsetStub);
     Put64(ms + 2, &g_stub);
     Put64(ms + 41, memsetThunk);
-    DWORD old;
-    VirtualProtect(region, 256, PAGE_EXECUTE_READ, &old);
-    FlushInstructionCache(GetCurrentProcess(), region, 256);
     auto reach = [](const uint8_t* from, const uint8_t* to) {
         const int64_t rel = to - (from + 5);
         return rel == static_cast<int32_t>(rel);
     };
     for (int i = 0; i < n; ++i)
-        if (!reach(memcpyCalls[i], region)) return Fail("stubs out of reach");
-    if (!reach(row, rs) || !reach(zf + kZeroFillCall, ms)) return Fail("stubs out of reach");
+        if (!reach(memcpyCalls[i], region)) { FreeOwnCode(region); return Fail("stubs out of reach"); }
+    if (!reach(row, rs) || !reach(zf + kZeroFillCall, ms)) { FreeOwnCode(region); return Fail("stubs out of reach"); }
+    if (!rollback::SealExecMemoryOrFree(region, 256, "shotpar"))
+        return Fail("could not make stubs executable");
 
-    for (int i = 0; i < n; ++i)
-        if (!Retarget(memcpyCalls[i], region)) return Fail("could not patch a copy call");  // (start-up: nothing runs yet)
+    rollback::PatchSite patchSites[10]{};
+    size_t siteCount = 0;
+    for (int i = 0; i < n; ++i) {
+        const int32_t rel32 = static_cast<int32_t>(region - (memcpyCalls[i] + 5));
+        patchSites[siteCount++] = rollback::PatchSite::MakeCode(memcpyCalls[i] + 1, &rel32, 4);
+    }
     uint8_t jmp[5] = {0xE9};
     const int32_t relRow = static_cast<int32_t>(rs - (row + 5));
     memcpy(jmp + 1, &relRow, 4);
-    if (!WriteCode(row, jmp)) return Fail("could not patch the row loop");
-    if (!Retarget(zf + kZeroFillCall, ms)) return Fail("could not patch the zero fill");
+    patchSites[siteCount++] = rollback::PatchSite::MakeCode(row, jmp, sizeof jmp);
+    const int32_t relZf = static_cast<int32_t>(ms - (zf + kZeroFillCall + 5));
+    patchSites[siteCount++] = rollback::PatchSite::MakeCode(zf + kZeroFillCall + 1, &relZf, 4);
+    const rollback::RollbackOutcome outcome = rollback::ApplyPatchTransaction(
+        std::span<const rollback::PatchSite>(patchSites, siteCount), region, {}, /*liveExposed=*/false, "shotpar");
+    if (!outcome.applied) {
+        if (outcome.failedSite < static_cast<size_t>(n)) return Fail("could not patch a copy call");
+        if (outcome.failedSite == static_cast<size_t>(n)) return Fail("could not patch the row loop");
+        return Fail("could not patch the zero fill");
+    }
     g_sites = n;
     g_rowSite = row;
     g_rowStub = rs;

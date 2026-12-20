@@ -18,6 +18,7 @@
 // Each site becomes `call stub` + 16 bytes of nops; the stub is a leaf (no stack use but its return address), so a stack
 // walk from inside it goes back through the world update as it would from the game's add.
 #include "common.h"
+#include "rollback_safe.h"
 
 #include <atomic>
 #include <cstring>
@@ -146,19 +147,15 @@ bool InstallSceneClockCarry(bool beforeGameCode)
     // one 8 KB allocation: the stub's page (read-execute; both sites call the one stub) and the data page
     uint8_t* const mem = AllocNearGame(0x2000);
     if (!mem) return Fail("no free memory near the game's code");
-    Data* const data = reinterpret_cast<Data*>(mem + 0x1000);
-    data->on = 0;
-    data->from = kFrom;
-    data->last = 0.0f;
-    const size_t len = SceneClockCarryBuildStub(mem, data, d.t);
-    DWORD old;
-    if (len != kStubLen || !VirtualProtect(mem, 0x1000, PAGE_EXECUTE_READ, &old)) {
-        FreeOwnCode(mem);
-        return Fail("stub");
-    }
-    FlushInstructionCache(GetCurrentProcess(), mem, 0x1000);
     static const uint8_t kNops[16] = {0x66, 0x0F, 0x1F, 0x84, 0x00, 0x00, 0x00, 0x00, 0x00, 0x0F, 0x1F, 0x80, 0x00, 0x00, 0x00, 0x00};
     uint8_t patch[2][kSiteLen];
+    const uint8_t* const tAddr = reinterpret_cast<const uint8_t*>(d.t);
+    const int64_t relT0 = tAddr - mem;
+    const int64_t relT1 = tAddr - (mem + kStubLen);
+    if (relT0 != static_cast<int32_t>(relT0) || relT1 != static_cast<int32_t>(relT1)) {
+        FreeOwnCode(mem);
+        return Fail("the stub is out of reach");
+    }
     for (int i = 0; i < 2; ++i) {
         const int64_t rel = mem - (d.sites[i] + 5);
         if (rel != static_cast<int32_t>(rel)) {
@@ -169,16 +166,26 @@ bool InstallSceneClockCarry(bool beforeGameCode)
         Put32(patch[i] + 1, static_cast<int32_t>(rel));
         memcpy(patch[i] + 5, kNops, 16);
     }
-    uint8_t orig0[kSiteLen];
-    memcpy(orig0, d.sites[0], kSiteLen);
-    if (!WriteCode(d.sites[0], patch[0])) {
+    Data* const data = reinterpret_cast<Data*>(mem + 0x1000);
+    data->on = 0;
+    data->from = kFrom;
+    data->last = 0.0f;
+    const size_t len = SceneClockCarryBuildStub(mem, data, d.t);
+    if (len != kStubLen) {
         FreeOwnCode(mem);
-        return Fail("could not write the first add site");
+        return Fail("stub");
     }
-    if (!WriteCode(d.sites[1], patch[1])) {
-        WriteCode(d.sites[0], orig0);
-        FreeOwnCode(mem);
-        return Fail("could not write the second add site");
+    if (!rollback::SealExecMemoryOrFree(mem, 0x1000, "sceneclock")) {
+        return Fail("stub");
+    }
+    const rollback::PatchSite sites[2] = {
+        rollback::PatchSite::MakeCode(d.sites[0], patch[0], kSiteLen),
+        rollback::PatchSite::MakeCode(d.sites[1], patch[1], kSiteLen),
+    };
+    const rollback::RollbackOutcome outcome = rollback::ApplyPatchTransaction(
+        sites, mem, {}, /*liveExposed=*/!beforeGameCode, "sceneclock");
+    if (!outcome.applied) {
+        return Fail(outcome.failedSite == 0 ? "could not write the first add site" : "could not write the second add site");
     }
     s.sites[0] = d.sites[0];
     s.sites[1] = d.sites[1];

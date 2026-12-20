@@ -11,6 +11,7 @@
 //    32-byte constant it loads must be {-1 x4, 0 x4};
 //  - EVEX vmovups {k1}: k1 comes from r10d, which must be set by `mov r10b, 0Fh` (4 lanes).
 #include "common.h"
+#include "../core/rollback_safe.h"
 
 #include <array>
 #include <cstring>
@@ -103,8 +104,12 @@ bool ApplyBoneUploadFix()
             }
             if (!maskOk) { ++rejected; Log("[bone]   exe+0x%X: mask not verified, skipped", rva); continue; }
 
-            if (WriteCode(store, to.bytes)) { ++patched; Log("[bone]   exe+0x%X patched", rva); }
-            else { ++rejected; Log("[bone]   exe+0x%X: VirtualProtect failed", rva); }
+            const rollback::PatchSite patchSite = rollback::PatchSite::MakeCode(store, to.bytes);
+            const rollback::RollbackOutcome ro = rollback::ApplyPatchTransaction(
+                std::span<const rollback::PatchSite>(&patchSite, 1), nullptr, {},
+                CurrentLoadStage() == LoadStage::Late, "bone");
+            if (ro.applied) { ++patched; Log("[bone]   exe+0x%X patched", rva); }
+            else { ++rejected; Log("[bone]   exe+0x%X: patch failed (allRestored=%d)", rva, ro.allRestored ? 1 : 0); }
         }
     }
     Log("[bone] done: %d patched, %d already patched, %d skipped", patched, already, rejected);

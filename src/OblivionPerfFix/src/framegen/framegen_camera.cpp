@@ -28,6 +28,7 @@
 // table entry, at load, before the game looks it up) to a counter that passes every call on unchanged: it counts the
 // prepare calls and those with a camera desc linked. Nothing else changes: the same calls, the same values.
 #include "common.h"
+#include "../core/rollback_safe.h"
 
 #include <atomic>
 #include <cmath>
@@ -276,22 +277,33 @@ bool HookDispatch(uint8_t* base, uint32_t sizeOfImage)
     }
     uint8_t* const stub = AllocNear(base, sizeOfImage, 16);
     if (!stub || stub <= base || static_cast<uint64_t>(stub - base) > 0xFFFFFFF0ull) {
+        if (stub) FreeOwnCode(stub);
         Log("[fgcam] no memory above amd_fidelityfx_dx12.dll for the counter: calls not counted");
         return false;
     }
-    g_dispatch = reinterpret_cast<DispatchFn>(base + *slot);
     const void* const hook = reinterpret_cast<const void*>(&DispatchCounter);
     stub[0] = 0xFF;  // jmp [rip+0]
     stub[1] = 0x25;
     memset(stub + 2, 0, 4);
     memcpy(stub + 6, &hook, sizeof hook);
-    DWORD old;
-    VirtualProtect(stub, 16, PAGE_EXECUTE_READ, &old);
-    FlushInstructionCache(GetCurrentProcess(), stub, 16);
+    if (!rollback::SealExecMemoryOrFree(stub, 16, "fgcam")) {
+        return false;
+    }
+    g_dispatch = reinterpret_cast<DispatchFn>(base + *slot);
     const auto rva = static_cast<uint32_t>(stub - base);
-    if (!VirtualProtect(slot, sizeof *slot, PAGE_READWRITE, &old)) return false;
+    DWORD old = 0;
+    if (!VirtualProtect(slot, sizeof *slot, PAGE_READWRITE, &old)) {
+        FreeOwnCode(stub);
+        g_dispatch.store(nullptr, std::memory_order_release);
+        return false;
+    }
     InterlockedExchange(reinterpret_cast<volatile LONG*>(slot), static_cast<LONG>(rva));
-    VirtualProtect(slot, sizeof *slot, old, &old);
+    if (!VirtualProtect(slot, sizeof *slot, old, &old)) {
+        // Export slot already points at stub; retain stub, g_dispatch, and g_library permanently.
+        g_library = base;
+        Log("[fgcam] could not restore export slot protection for ffxDispatch (error %lu)", GetLastError());
+        return false;
+    }
     g_library = base;
     Log("[fgcam] amd_fidelityfx_dx12.dll ffxDispatch (+0x%X) counted through +0x%X", static_cast<unsigned>(
         reinterpret_cast<uint8_t*>(g_dispatch.load()) - base), rva);
@@ -368,6 +380,11 @@ bool ApplyFrameGenCameraInfo(bool beforeGameCode)
     if (memcmp(g_site, expected, 3) != 0) return Fail("the site was changed by something else");
     uint8_t* const stub = AllocNearGame(kStubSize);
     if (!stub) return Fail("no memory near the game's code for the stub");
+    const int64_t rel64 = stub - (g_site + 5);
+    if (rel64 != static_cast<int32_t>(rel64)) {
+        FreeOwnCode(stub);
+        return Fail("the stub is out of rel32 reach");
+    }
     uint8_t code[kStubSize] = {};
     memcpy(code, kStubCode, sizeof kStubCode);
     memcpy(code + kStubStoreDisp, g_site + 3, 4);  // the game's own displacement (pNext)
@@ -375,9 +392,16 @@ bool ApplyFrameGenCameraInfo(bool beforeGameCode)
     const void* const fn = reinterpret_cast<const void*>(&AttachCamera);
     memcpy(code + kStubFn, &fn, sizeof fn);
     memcpy(stub, code, sizeof code);
-    DWORD old;
-    VirtualProtect(stub, kStubSize, PAGE_EXECUTE_READ, &old);
-    FlushInstructionCache(GetCurrentProcess(), stub, kStubSize);
+    if (!rollback::SealExecMemoryOrFree(stub, kStubSize, "fgcam"))
+        return Fail("could not make the stub executable");
+
+    uint8_t call[kStoreLen] = {0xE8, 0, 0, 0, 0, 0x66, 0x90};  // call stub; 2-byte nop
+    const auto rel = static_cast<int32_t>(rel64);
+    memcpy(call + 1, &rel, 4);
+    const rollback::PatchSite site = rollback::PatchSite::MakeCode(g_site, call, sizeof call);
+    const rollback::RollbackOutcome outcome = rollback::ApplyPatchTransaction(
+        std::span<const rollback::PatchSite>(&site, 1), stub, {}, /*liveExposed=*/false, "fgcam");
+    if (!outcome.applied) return Fail("could not write the call to the stub");
 
     // The ffxDispatch counter: only if AMD's library is not loaded yet (the game looks the export up when it loads it).
     if (GetModuleHandleW(kLibrary)) {
@@ -387,10 +411,6 @@ bool ApplyFrameGenCameraInfo(bool beforeGameCode)
         Log("[fgcam] no DLL load notification: frame generation calls not counted");
     }
 
-    uint8_t call[kStoreLen] = {0xE8, 0, 0, 0, 0, 0x66, 0x90};  // call stub; 2-byte nop
-    const auto rel = static_cast<int32_t>(stub - (g_site + 5));
-    memcpy(call + 1, &rel, 4);
-    if (!WriteCode(g_site, call)) return Fail("could not write the call to the stub");
     g_stub = stub;
     g_on = true;
     Log("[fgcam] frame generation camera info installed: the prepare desc's pNext store at exe+0x%X calls the stub",

@@ -57,6 +57,7 @@
 // an entry detour of FlushInternal (found through the step's swap: call FlushAsync; cmp [cvar],1; jne; call
 // FlushInternal); PhysicsFlushParallel's FlushAsync hook calls in here. Then both keys switch live.
 #include "common.h"
+#include "rollback_safe.h"
 
 #include <algorithm>
 #include <atomic>
@@ -553,14 +554,15 @@ bool PrepareDetour(uint8_t* fn, const uint8_t* prologue, size_t n, void* hook, u
 }
 
 
-bool PatchDetour(uint8_t* fn, size_t n, uint8_t* slot)
+bool MakeDetourSite(uint8_t* fn, size_t n, uint8_t* slot, rollback::PatchSite* out)
 {
     const int64_t rel = (slot + 32) - (fn + 5);
     if (rel != static_cast<int32_t>(rel) || n < 5 || n > 8) return false;
     uint8_t jmp[8] = {0xE9, 0, 0, 0, 0, 0x90, 0x90, 0x90};
     const int32_t rel32 = static_cast<int32_t>(rel);
     memcpy(jmp + 1, &rel32, sizeof rel32);
-    return WriteCode(fn, std::span<const uint8_t>(jmp, n));  // start-up only (before the game's code runs)
+    *out = rollback::PatchSite::MakeCode(fn, jmp, n);
+    return out->snapshotOk;
 }
 
 bool Fail(const char* what)
@@ -640,8 +642,11 @@ bool InstallBulkIndexInsert(bool beforeGameCode)
     if (!g_parGo || !g_parDone) return Fail("no events");
     g_region = AllocNearGame(0x1000);
     if (!g_region) return Fail("no free memory near the game's code");
-    if (!PrepareDetour(fi, kFiPrologue, sizeof kFiPrologue, reinterpret_cast<void*>(&FiHook), g_region))
+    if (!PrepareDetour(fi, kFiPrologue, sizeof kFiPrologue, reinterpret_cast<void*>(&FiHook), g_region)) {
+        FreeOwnCode(g_region);
+        g_region = nullptr;
         return Fail("FlushInternal's first instructions changed");
+    }
     // the game thread's catch-up of a new game-thread structure (optional: without it only the step's passes are batched)
     uint8_t* ext = nullptr;
     const auto exts = FindAll(game.text, ParsePattern(kExtEntry));
@@ -658,24 +663,46 @@ bool InstallBulkIndexInsert(bool beforeGameCode)
         memcpy(g_region + 0x200, jmpAbs, sizeof jmpAbs);
         memcpy(g_region + 0x200 + sizeof jmpAbs, &hook, sizeof hook);
     }
-    DWORD old;
-    VirtualProtect(g_region, 0x1000, PAGE_EXECUTE_READ, &old);
-    FlushInstructionCache(GetCurrentProcess(), g_region, 0x1000);
+    rollback::PatchSite fiSite{};
+    if (!MakeDetourSite(fi, sizeof kFiPrologue, g_region, &fiSite)) {
+        FreeOwnCode(g_region);
+        g_region = nullptr;
+        return Fail("could not place the detour");
+    }
+    if (!rollback::SealExecMemoryOrFree(g_region, 0x1000, "bulk")) {
+        g_region = nullptr;
+        return Fail("could not make detour region executable");
+    }
     g_fiOriginal = reinterpret_cast<FlushFn>(g_region);
     g_fiNum = queue + 8;
     g_fiCvar = reinterpret_cast<const volatile int32_t*>(cvar);
     g_fi = fi;
-    if (!PatchDetour(fi, sizeof kFiPrologue, g_region)) return Fail("could not place the detour");
+    const rollback::RollbackOutcome fiOut = rollback::ApplyPatchTransaction(
+        std::span<const rollback::PatchSite>(&fiSite, 1), g_region, {}, /*liveExposed=*/false, "bulk");
+    if (!fiOut.applied) {
+        if (fiOut.canClearOriginals) {
+            g_fiOriginal = nullptr;
+            g_region = nullptr;
+        }
+        return Fail("could not place the detour");
+    }
     g_parThread = CreateThread(nullptr, 0, ParHelper, nullptr, 0, nullptr);
     if (ext) {
         g_extOriginal = reinterpret_cast<ExtFn>(g_region + 128);
-        if (!PatchDetour(ext, sizeof kExtPrologue, g_region + 128)) ext = nullptr;
+        rollback::PatchSite extSite{};
+        const rollback::RollbackOutcome extOut = MakeDetourSite(ext, sizeof kExtPrologue, g_region + 128, &extSite)
+            ? rollback::ApplyPatchTransaction(std::span<const rollback::PatchSite>(&extSite, 1), nullptr, {}, /*liveExposed=*/false, "bulk")
+            : rollback::RollbackOutcome{};
+        if (!extOut.applied) ext = nullptr;
     }
     if (ext && shrinkCall) {
         const int64_t rel = (g_region + 0x200) - (shrinkCall + 5);
         const int32_t rel32 = static_cast<int32_t>(rel);
         g_shrinkReal = reinterpret_cast<ShrinkFn>(shrinkFn);
-        if (rel == rel32 && WriteCode(shrinkCall + 1, std::span<const uint8_t>(reinterpret_cast<const uint8_t*>(&rel32), 4))) {
+        const rollback::PatchSite shrinkSite =
+            rel == rel32 ? rollback::PatchSite::MakeCode(shrinkCall + 1, &rel32, 4) : rollback::PatchSite{};
+        if (rel == rel32 &&
+            rollback::ApplyPatchTransaction(std::span<const rollback::PatchSite>(&shrinkSite, 1), nullptr, {}, /*liveExposed=*/false, "bulk").applied) {
             g_shrinkInstalled = true;
             g_shrinkSite = shrinkCall;
             Log("[bulk] PhysicsQueueShrinkOnce: the catch-up's queue shrink exe+0x%X (call at exe+0x%X) redirected",

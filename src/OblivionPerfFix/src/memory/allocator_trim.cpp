@@ -63,6 +63,7 @@
 //  - ReleaseCommandAllocator (exe+0x252E2E0): the Reset helper (exe+0x2505EC0: [this+0x10]->Reset, vtable +0x40), then
 //    the same queue/pool arithmetic and the push.
 #include "common.h"
+#include "rollback_safe.h"
 
 #include <d3d12.h>
 
@@ -290,42 +291,37 @@ bool Fail(const char* what)
 }
 
 // A 5-byte entry detour (the first instruction is the 5-byte mov [rsp+8],rbx): trampoline at region+slot*64, stub at
-// region+slot*64+32; the jump is written as one atomic qword store when the 5 bytes share an aligned qword.
+// region+slot*64+32; the jump is written via CommitSingleSiteAtomic when the 5 bytes share an aligned qword.
 bool DetourWith(uint8_t* fn, const uint8_t (&prologue)[5], void* hook, int slot, void** trampolineOut, bool beforeGameCode)
 {
-    if (memcmp(fn, prologue, sizeof prologue) != 0) return false;
+    if (!fn || !trampolineOut || memcmp(fn, prologue, sizeof prologue) != 0) return false;
     uint8_t* const trampoline = g.region + slot * 64;
     uint8_t* const stub = trampoline + 32;
+    const int64_t rel = stub - (fn + 5);
+    if (rel != static_cast<int32_t>(rel)) return false;
     const uint8_t jmpAbs[6] = {0xFF, 0x25, 0, 0, 0, 0};
     uint8_t* const resume = fn + sizeof prologue;
     DWORD old;
-    VirtualProtect(g.region, 0x1000, PAGE_READWRITE, &old);
+    if (!VirtualProtect(g.region, 0x1000, PAGE_EXECUTE_READWRITE, &old)) return false;
     memcpy(trampoline, prologue, sizeof prologue);
     memcpy(trampoline + sizeof prologue, jmpAbs, sizeof jmpAbs);
     memcpy(trampoline + sizeof prologue + sizeof jmpAbs, &resume, sizeof resume);
     memcpy(stub, jmpAbs, sizeof jmpAbs);
     memcpy(stub + sizeof jmpAbs, &hook, sizeof hook);
-    VirtualProtect(g.region, 0x1000, PAGE_EXECUTE_READ, &old);
-    FlushInstructionCache(GetCurrentProcess(), g.region, 0x1000);
-    *trampolineOut = trampoline;
-    const int64_t rel = stub - (fn + 5);
-    if (rel != static_cast<int32_t>(rel)) return false;
+    if (!rollback::SealExecMemory(g.region, 0x1000)) return false;
     uint8_t jmp[5] = {0xE9};
     const int32_t rel32 = static_cast<int32_t>(rel);
     memcpy(jmp + 1, &rel32, sizeof rel32);
-    const uintptr_t at = reinterpret_cast<uintptr_t>(fn);
-    if ((at & 7) <= 3) {
-        auto* q = reinterpret_cast<volatile LONG64*>(at & ~uintptr_t{7});
-        if (!CodeSiteProtect(const_cast<LONG64*>(q), 8, &old)) return false;
-        const LONG64 before = *q;
-        LONG64 after = before;
-        memcpy(reinterpret_cast<uint8_t*>(&after) + (at & 7), jmp, sizeof jmp);
-        const bool ok = InterlockedCompareExchange64(q, after, before) == before;
-        VirtualProtect(const_cast<LONG64*>(q), 8, old, &old);
-        FlushInstructionCache(GetCurrentProcess(), const_cast<LONG64*>(q), 8);
-        return ok;
+    void* const prev = *trampolineOut;
+    *trampolineOut = trampoline;  // publish durable callback BEFORE any EXE write
+    // codeBase=nullptr: g.region is shared across up to 4 detour slots.
+    const rollback::RollbackOutcome outcome = rollback::CommitSingleSiteAtomic(
+        fn, prologue, jmp, sizeof jmp, beforeGameCode, nullptr, {}, "alloc");
+    if (!outcome.applied) {
+        if (outcome.canClearOriginals) *trampolineOut = prev;
+        return false;
     }
-    return beforeGameCode && WriteCode(fn, jmp);
+    return true;
 }
 
 bool Detour(uint8_t* fn, void* hook, int slot, void** trampolineOut, bool beforeGameCode)
@@ -545,20 +541,18 @@ bool InstallAllocatorTrim(bool beforeGameCode)
     if (!g.found && !FindAllocatorTrim()) return false;
     if (!g.region) g.region = AllocNearGame(0x1000);
     if (!g.region) return Fail("no free memory near the game's code");
-    void *t0 = nullptr, *t1 = nullptr, *t2 = nullptr;
     // Constructor first (it only counts), then release, then obtain (which may call the constructor's trampoline).
-    if (!Detour(g.ctor, reinterpret_cast<void*>(&CtorHook), 0, &t0, beforeGameCode)) return Fail("constructor detour");
-    g.ctorOrig = reinterpret_cast<CtorFn>(t0);
-    if (!Detour(g.release, reinterpret_cast<void*>(&ReleaseHook), 1, &t1, beforeGameCode)) return Fail("release detour");
-    g.releaseOrig = reinterpret_cast<ReleaseFn>(t1);
-    if (!Detour(g.obtain, reinterpret_cast<void*>(&ObtainHook), 2, &t2, beforeGameCode)) return Fail("obtain detour");
-    g.obtainOrig = reinterpret_cast<ObtainFn>(t2);
+    if (!Detour(g.ctor, reinterpret_cast<void*>(&CtorHook), 0, reinterpret_cast<void**>(&g.ctorOrig), beforeGameCode))
+        return Fail("constructor detour");
+    if (!Detour(g.release, reinterpret_cast<void*>(&ReleaseHook), 1, reinterpret_cast<void**>(&g.releaseOrig), beforeGameCode))
+        return Fail("release detour");
+    if (!Detour(g.obtain, reinterpret_cast<void*>(&ObtainHook), 2, reinterpret_cast<void**>(&g.obtainOrig), beforeGameCode))
+        return Fail("obtain detour");
     g.installed = true;
     if (g.finalizeFound) {
         // Finalize's first 5 bytes are three pushes (push rbx; push rsi; push r15): relocatable like the others.
-        void* t3 = nullptr;
-        if (DetourWith(g.finalize, kFinalizePrologue, reinterpret_cast<void*>(&FinalizeHook), 3, &t3, beforeGameCode)) {
-            g.finalizeOrig = reinterpret_cast<FinalizeFn>(t3);
+        if (DetourWith(g.finalize, kFinalizePrologue, reinterpret_cast<void*>(&FinalizeHook), 3,
+                       reinterpret_cast<void**>(&g.finalizeOrig), beforeGameCode)) {
             g.finalizeInstalled = true;
             Log("[alloc] immediate allocator reuse available: Finalize exe+0x%X (allocator +0x%X, queue type +0x%X, default "
                 "flag +0x%X)", static_cast<unsigned>(g.finalize - game.base), g.allocOff, g.queueTypeOff, g.defaultFlagOff);

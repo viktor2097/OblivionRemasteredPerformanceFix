@@ -249,31 +249,31 @@ static void RunAsync()
     OsPageCacheTestHold(false);
     Check(OsPageCacheTestWaitIdle(3000) && g_osFrees >= f2 + 8, "evictions released by the thread");
     SetOsPageCache(1, 64, 5, false);
-    // the count bound: 4,096 queued, the next one released at once; then the off switch with the full queue drains it
+    // the count bound: 8,192 queued, the next one released at once; then the off switch with the full queue drains it
     OsPageCacheTestHold(true);
     std::vector<void*> many;
-    for (int i = 0; i < 4097; ++i) many.push_back(OsPageCacheTestAlloc(4096, false));
+    for (int i = 0; i < 8193; ++i) many.push_back(OsPageCacheTestAlloc(4096, false));
     const uint64_t f3 = g_osFrees;
     for (void* x : many) OsPageCacheTestRelease(x, 4096);
-    Check(A().queuedNow == 4096 && A().fullBlocks == 1 && g_osFrees == f3 + 1, "count bound: 4,096 queued, the 4,097th released at once");
+    Check(A().queuedNow == 8192 && A().fullBlocks == 1 && g_osFrees == f3 + 1, "count bound: 8,192 queued, the 8,193rd released at once");
     SetOsPageCacheAsyncRelease(0);
     SetOsPageCache(1, 64, 5, false);
-    Check(!OsPageCacheTestAsyncOn() && A().queuedNow == 0 && g_osFrees == f3 + 4097 && A().drained >= 4096,
+    Check(!OsPageCacheTestAsyncOn() && A().queuedNow == 0 && g_osFrees == f3 + 8193 && A().drained >= 8192,
           "key off with a full queue: all of it released at once by the switch");
     OsPageCacheTestHold(false);
     SetOsPageCacheAsyncRelease(1);
     SetOsPageCache(1, 64, 5, false);
-    // the byte bound: 4 x 16 MB queued, the fifth released at once; MemoryRelief drains and turns it off
+    // the byte bound: 8 x 16 MB (128 MB) queued, the ninth released at once; MemoryRelief drains and turns it off
     OsPageCacheTestHold(true);
-    void* m[5];
+    void* m[9];
     for (auto& x : m) x = OsPageCacheTestAlloc(4096, false);
     const uint64_t f4 = g_osFrees;
     for (auto& x : m) OsPageCacheTestRelease(x, M16);
-    Check(A().queuedNow == 4 && A().fullBytes == 1 && g_osFrees == f4 + 1 && A().maxBytes == 4 * M16,
-          "byte bound: 64 MB queued, the next block released at once");
+    Check(A().queuedNow == 8 && A().fullBytes == 1 && g_osFrees == f4 + 1 && A().maxBytes == 8 * M16,
+          "byte bound: 128 MB queued, the next block released at once");
     const uint64_t dr4 = A().drained;
     SetOsPageCache(1, 64, 5, true);
-    Check(!OsPageCacheTestAsyncOn() && A().queuedNow == 0 && A().drained == dr4 + 4, "MemoryRelief: queue drained, async off");
+    Check(!OsPageCacheTestAsyncOn() && A().queuedNow == 0 && A().drained == dr4 + 8, "MemoryRelief: queue drained, async off");
     void* r = OsPageCacheTestAlloc(4096, false);
     const uint64_t f4b = g_osFrees;
     OsPageCacheTestRelease(r, 4096);
@@ -394,5 +394,143 @@ static void RunAsync()
     printf("      (async release: 4 threads, %llu queued, %llu at once (lock busy %llu), largest queue %llu)\n",
            static_cast<unsigned long long>(queued), static_cast<unsigned long long>(atOnce),
            static_cast<unsigned long long>(a1.busy - a0.busy), static_cast<unsigned long long>(a1.maxBlocks));
+
+    // ---- sharded cache: async queue salvage (FIFO preserved), 64 KB protection, and 16-thread contention stress ----
+    {
+        constexpr size_t K128 = 128 << 10, M2 = 2 << 20, M3 = 3 << 20, M4 = 4 << 20;
+        OsPageCacheTestInit(&FakeAlloc, &FakeFree, &FakeNow);
+        const size_t baseOs = g_os.size();
+        SetOsPageCacheAsyncRelease(1);
+        SetOsPageCache(1, 64, 5, false);
+        OsPageCacheTestHold(true);
+        std::vector<void*> sq;
+        for (int i = 0; i < 4; ++i) sq.push_back(OsPageCacheTestAlloc(K128, false));
+        for (void* x : sq) OsPageCacheTestRelease(x, K128);
+        const uint64_t allocsBefore = g_osAllocs;
+        void* salvaged = OsPageCacheTestAlloc(K128, true);
+        Check(salvaged == sq[3] && g_osAllocs == allocsBefore && OsPageCacheTestSalvaged() == 1 && A().queuedNow == 3,
+              "async salvage: newest matching block recycled from async queue without calling OS alloc");
+        void* nonCache = OsPageCacheTestAlloc(K128, false);
+        Check(nonCache != nullptr && g_osAllocs == allocsBefore + 1 && A().queuedNow == 3,
+              "async salvage: non-cache-path caller does not salvage from async queue");
+        {
+            std::lock_guard<std::mutex> l(g_m);
+            g_freeOrder.clear();
+            g_recordOrder = true;
+        }
+        OsPageCacheTestHold(false);
+        Check(OsPageCacheTestWaitIdle(3000), "async salvage: remaining queued blocks released by thread");
+        {
+            std::lock_guard<std::mutex> l(g_m);
+            g_recordOrder = false;
+            const std::vector<void*> expectRemaining = {sq[0], sq[1], sq[2]};
+            Check(g_freeOrder == expectRemaining, "async salvage: remaining entries released in exact FIFO order");
+        }
+        OsPageCacheTestFree(salvaged, K128);
+        OsPageCacheTestFree(nonCache, K128);
+        SetOsPageCacheAsyncRelease(0);
+        SetOsPageCache(0, 64, 5, false);
+        Check(g_os.size() == baseOs && g_badFrees == 0, "async salvage: every block returned cleanly, none twice");
+
+        // 64 KB working-set protection under cap >= 64 MB
+        OsPageCacheTestInit(&FakeAlloc, &FakeFree, &FakeNow);
+        SetOsPageCache(1, 64, 5, false);
+        void* k64[8];
+        for (auto& x : k64) x = OsPageCacheTestAlloc(K64, true);
+        for (auto& x : k64) OsPageCacheTestFree(x, K64);
+        // Allocate distinct multi-MB blocks first, then free all (> 64 MB total, each size <= 32 MB per-size limit)
+        std::vector<void*> v2, v3, v4;
+        for (int i = 0; i < 14; ++i) v2.push_back(OsPageCacheTestAlloc(M2, true));
+        for (int i = 0; i < 10; ++i) v3.push_back(OsPageCacheTestAlloc(M3, true));
+        for (int i = 0; i < 7; ++i) v4.push_back(OsPageCacheTestAlloc(M4, true));
+        for (void* x : v2) OsPageCacheTestFree(x, M2);
+        for (void* x : v3) OsPageCacheTestFree(x, M3);
+        for (void* x : v4) OsPageCacheTestFree(x, M4);
+        Check(S().held <= (64ull << 20) && S().evictCap > 0, "64KB protection: cap strictly enforced with evictions");
+        const uint64_t allocsPre64 = g_osAllocs;
+        void* got64[8];
+        for (auto& x : got64) x = OsPageCacheTestAlloc(K64, true);
+        Check(g_osAllocs == allocsPre64, "64KB protection: all 8 hot 64 KB pages survived multi-MB over-cap eviction");
+        for (auto& x : got64) OsPageCacheTestFree(x, K64);
+        SetOsPageCache(0, 64, 5, false);
+        Check(g_os.size() == baseOs && g_badFrees == 0, "64KB protection: every block returned cleanly");
+
+        // 16-thread contention stress test: 64 size classes + async release + salvage + concurrent trim ticks
+        OsPageCacheTestInit(&FakeAlloc, &FakeFree, &FakeNow);
+        SetOsPageCacheAsyncRelease(1);
+        SetOsPageCache(1, 16, 5, false);
+        std::mutex ownM;
+        std::set<void*> live;
+        std::atomic<int> dup16{0};
+        std::atomic<bool> stressDone{false};
+        LARGE_INTEGER freq{}, t0{}, t1{};
+        QueryPerformanceFrequency(&freq);
+        QueryPerformanceCounter(&t0);
+        constexpr int kThreads16 = 16;
+        constexpr int kOpsPerThread = 12000;
+        std::vector<std::thread> st16;
+        st16.reserve(kThreads16 + 1);
+        for (int tid = 0; tid < kThreads16; ++tid) {
+            st16.emplace_back([&, tid] {
+                uint32_t rng = static_cast<uint32_t>(tid + 1) * 2654435761u ^ 0xA5A55A5Au;
+                std::vector<std::pair<void*, size_t>> mine;
+                mine.reserve(16);
+                for (int i = 0; i < kOpsPerThread; ++i) {
+                    rng = rng * 1664525u + 1013904223u;
+                    if (mine.size() < 12 && (rng >> 28) < 9) {
+                        // Mix hot 64 KB small-pool pages + 63 other multi-page sizes (4 KB .. 1 MB)
+                        const size_t sz = ((rng >> 24) & 3) == 0 ? K64 : static_cast<size_t>(4096) * (1 + ((rng >> 8) % 256));
+                        void* blk = OsPageCacheTestAlloc(sz, true);
+                        {
+                            std::lock_guard<std::mutex> l(ownM);
+                            if (!live.insert(blk).second) ++dup16;
+                        }
+                        mine.push_back({blk, sz});
+                    } else if (!mine.empty()) {
+                        const size_t idx = (rng >> 4) % mine.size();
+                        {
+                            std::lock_guard<std::mutex> l(ownM);
+                            live.erase(mine[idx].first);
+                        }
+                        OsPageCacheTestFree(mine[idx].first, mine[idx].second);
+                        mine[idx] = mine.back();
+                        mine.pop_back();
+                    }
+                }
+                for (auto& m : mine) {
+                    {
+                        std::lock_guard<std::mutex> l(ownM);
+                        live.erase(m.first);
+                    }
+                    OsPageCacheTestFree(m.first, m.second);
+                }
+            });
+        }
+        // Concurrent monitor-thread simulation: periodic cap/trim ticks while 16 workers hammer the cache
+        st16.emplace_back([&] {
+            while (!stressDone.load(std::memory_order_relaxed)) {
+                Sleep(5);
+                SetOsPageCache(1, 16, 5, false);
+            }
+        });
+        for (int t = 0; t < kThreads16; ++t) st16[static_cast<size_t>(t)].join();
+        stressDone.store(true, std::memory_order_relaxed);
+        st16.back().join();
+        QueryPerformanceCounter(&t1);
+        const double stressMs = freq.QuadPart ? 1000.0 * static_cast<double>(t1.QuadPart - t0.QuadPart) / static_cast<double>(freq.QuadPart) : 0.0;
+        const OsPageCacheStatsOut s16 = S();
+        const uint64_t salv16 = OsPageCacheTestSalvaged();
+        Check(dup16 == 0, "16-thread sharded stress: zero double-alloc across 192,000 ops");
+        Check(s16.hits > 10000 && s16.held <= (16ull << 20) && s16.evictCap > 0,
+              "16-thread sharded stress: high reuse, 16 MB cap strictly held");
+        SetOsPageCacheAsyncRelease(0);
+        SetOsPageCache(0, 64, 5, false);
+        Check(OsPageCacheTestWaitIdle(5000), "16-thread sharded stress: async queue drained cleanly");
+        Check(g_os.size() == baseOs && g_badFrees == 0, "16-thread sharded stress: zero leaks, zero double-frees");
+        printf("      (sharded 16-thread stress: %.1f ms, %llu hits, %llu misses, %llu salvaged, %llu over cap, peak-safe held %llu)\n",
+               stressMs, static_cast<unsigned long long>(s16.hits), static_cast<unsigned long long>(s16.misses),
+               static_cast<unsigned long long>(salv16), static_cast<unsigned long long>(s16.evictCap),
+               static_cast<unsigned long long>(s16.held));
+    }
 }
 }  // namespace osc

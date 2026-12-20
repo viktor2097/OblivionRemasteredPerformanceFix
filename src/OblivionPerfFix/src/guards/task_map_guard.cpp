@@ -45,6 +45,7 @@
 // function; with 2 copies every site of the first copy before every site of the second); else not installed, one log line.
 // Start-up only (before game code runs; nothing executes these sites then).
 #include "common.h"
+#include "rollback_safe.h"
 
 namespace opf {
 namespace {
@@ -292,6 +293,23 @@ bool TaskMapGuardDiscover(const GameModule& game, TaskMapGuardInfo* out)
     return true;
 }
 
+static rollback::RollbackOutcome PatchTaskMapSites(std::span<const rollback::PatchSite> sites,
+                                                   uint8_t* mem, PRUNTIME_FUNCTION table, int nt,
+                                                   bool liveExposed, const rollback::RollbackOps& ops,
+                                                   bool* unwindAddFailed)
+{
+    if (unwindAddFailed) *unwindAddFailed = false;
+    rollback::RollbackOutcome out{};
+    const bool needUnwind = nt > 0;
+    if (needUnwind && !rollback::RegisterUnwindOrFree(mem, table, static_cast<DWORD>(nt), "taskguard", ops)) {
+        if (unwindAddFailed) *unwindAddFailed = true;
+        out.codeFreed = (mem != nullptr);
+        out.canClearOriginals = true;
+        return out;
+    }
+    return rollback::ApplyPatchTransaction(sites, mem, {table, needUnwind}, liveExposed, "taskguard", ops);
+}
+
 bool InstallTaskMapReadGuard(bool beforeGameCode)
 {
     if (g_installed) return true;
@@ -301,7 +319,6 @@ bool InstallTaskMapReadGuard(bool beforeGameCode)
     uint8_t* const mem = AllocNearGame(kMemSize);
     if (!mem) return Fail("no memory near the game's code");
     memset(mem, 0xCC, kMemSize);
-    g_assign = reinterpret_cast<AssignFn>(d.assign);  // before any site can reach the guard
     const void* const fn = reinterpret_cast<const void*>(&TaskMapAssignIfLive);
     const void* const fnReplace = reinterpret_cast<const void*>(&TaskMapReplaceIfLive);
     auto* const table = reinterpret_cast<RUNTIME_FUNCTION*>(mem + kTableAt);
@@ -330,49 +347,42 @@ bool InstallTaskMapReadGuard(bool beforeGameCode)
         d.thunk[i] = p;
         d.thunkReplace[i] = p + 0x20;
     }
-    DWORD old;
-    if (!VirtualProtect(mem, kMemSize, PAGE_EXECUTE_READ, &old)) {
-        FreeOwnCode(mem);
-        return Fail("stub protection");
-    }
-    FlushInstructionCache(GetCurrentProcess(), mem, kMemSize);
-    // crash stacks walk through the stubs (a crash inside the assignment's release)
-    const bool unwind = nt > 0 && RtlAddFunctionTable(table, static_cast<DWORD>(nt), reinterpret_cast<DWORD64>(mem));
-    if (!unwind || unwindMissing)
-        Log("[taskguard] unwind info for %d of %d stubs (stacks through the others will not walk)", unwind ? nt : 0,
-            nt + unwindMissing);
-    auto undo = [&](const char* why) {
-        if (unwind) RtlDeleteFunctionTable(table);
-        FreeOwnCode(mem);
-        return Fail(why);
-    };
-    // the patches: every rel32 in reach first, then the writes (all or nothing)
-    struct Patch { uint8_t* at; uint8_t bytes[5]; uint8_t old[5]; };
-    Patch patches[TaskMapGuardInfo::kMaxSites];
-    int np = 0;
+    // Validate every rel32 displacement and snapshot all original bytes BEFORE sealing, registering unwind, or writing EXE code.
+    rollback::PatchSite sites[TaskMapGuardInfo::kMaxSites]{};
+    size_t np = 0;
     auto add = [&](uint8_t* at, uint8_t op, const uint8_t* to) {
         const int64_t rel = to - (at + 5);
         if (rel != static_cast<int32_t>(rel)) return false;
-        Patch& p = patches[np++];
-        p.at = at;
-        p.bytes[0] = op;
+        uint8_t bytes[5]{op};
         const int32_t r32 = static_cast<int32_t>(rel);
-        memcpy(p.bytes + 1, &r32, 4);
-        memcpy(p.old, at, 5);
-        return true;
+        memcpy(bytes + 1, &r32, 4);
+        sites[np++] = rollback::PatchSite::MakeCode(at, bytes, 5);
+        return sites[np - 1].snapshotOk;
     };
     for (int i = 0; i < d.copies; ++i)
         if (!add(d.callSite[i], 0xE8, d.thunk[i]) || !add(d.blockFound[i], 0xE9, d.stubFound[i]) ||
             !add(d.blockNext[i], 0xE9, d.stubNext[i]) || !add(d.blockGetAt[i], 0xE9, d.stubGetAt[i]) ||
-            !add(d.replaceSite[i], 0xE8, d.thunkReplace[i]))
-            return undo("stub out of reach");
-    for (int k = 0; k < np; ++k)
-        if (!WriteCode(patches[k].at, patches[k].bytes)) {
-            for (int j = 0; j < k; ++j) WriteCode(patches[j].at, patches[j].old);  // put back what was written
-            return undo("could not write a copy site");
+            !add(d.replaceSite[i], 0xE8, d.thunkReplace[i])) {
+            FreeOwnCode(mem);
+            return Fail("stub out of reach");
         }
+    if (!rollback::SealExecMemoryOrFree(mem, kMemSize, "taskguard")) {
+        return Fail("stub protection");
+    }
+    if (unwindMissing)
+        Log("[taskguard] unwind info for %d of %d stubs (stacks through the others will not walk)", nt, nt + unwindMissing);
+    g_assign = reinterpret_cast<AssignFn>(d.assign);  // before any site can reach the guard
+    bool unwindAddFailed = false;
+    const rollback::RollbackOutcome outcome = PatchTaskMapSites(
+        std::span<const rollback::PatchSite>(sites, np), mem, table, nt,
+        /*liveExposed=*/!beforeGameCode, rollback::RollbackOps{}, &unwindAddFailed);
+    if (!outcome.applied) {
+        if (outcome.canClearOriginals) g_assign = nullptr;
+        if (unwindAddFailed) return Fail("the stubs' unwind info could not be registered");
+        return Fail("could not write a copy site");
+    }
     d.stubs = mem;
-    d.unwindStubs = unwind ? nt : 0;
+    d.unwindStubs = nt;
     g_info = d;
     g_installed = true;
     const uint8_t* const b = Game().base;
@@ -400,6 +410,20 @@ bool TaskMapGuardState(TaskMapGuardInfo* out, int64_t* skips)
 int64_t TaskMapGuardReplaceCalls() { return g_replaces; }
 
 void TaskMapGuardTestSetAssign(void* assign) { g_assign = reinterpret_cast<AssignFn>(assign); }
+
+rollback::RollbackOutcome TaskMapGuardTestRollback(std::span<const rollback::PatchSite> sites,
+                                                   uint8_t* mem, PRUNTIME_FUNCTION table, int nt,
+                                                   bool liveExposed, const rollback::RollbackOps& ops,
+                                                   bool* unwindAddFailed, bool* originalsKept)
+{
+    const AssignFn prev = g_assign;
+    g_assign = reinterpret_cast<AssignFn>(uintptr_t{0x4440});
+    const rollback::RollbackOutcome out = PatchTaskMapSites(sites, mem, table, nt, liveExposed, ops, unwindAddFailed);
+    if (!out.applied && out.canClearOriginals) g_assign = nullptr;
+    if (originalsKept) *originalsKept = (g_assign != nullptr);
+    g_assign = prev;
+    return out;
+}
 
 void LogTaskMapGuardStats()
 {

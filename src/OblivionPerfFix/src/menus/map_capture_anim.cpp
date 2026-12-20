@@ -45,6 +45,7 @@
 //
 // Ini [Fixes] MapCaptureAnimWakeFix: 0 = off (nothing installed), 1 = on; installed at start-up if on, then live.
 #include "common.h"
+#include "rollback_safe.h"
 
 #include <intrin.h>
 
@@ -280,35 +281,99 @@ void AbsJmp(uint8_t* p, const void* target)
     memcpy(p + 6, &target, 8);
 }
 
-// A 5-byte jmp rel32 at fn to `to`: one aligned qword compare-exchange when the 5 bytes share one, else before the game's code
-bool WriteJmp5(uint8_t* fn, const uint8_t* to, bool beforeGameCode)
-{
-    const int64_t rel = to - (fn + 5);
-    if (rel != static_cast<int32_t>(rel)) return false;
-    uint8_t jmp[5] = {0xE9, 0, 0, 0, 0};
-    const int32_t rel32 = static_cast<int32_t>(rel);
-    memcpy(jmp + 1, &rel32, sizeof rel32);
-    const uintptr_t at = reinterpret_cast<uintptr_t>(fn);
-    if ((at & 7) + sizeof jmp <= 8) {
-        DWORD old;
-        auto* q = reinterpret_cast<volatile LONG64*>(at & ~uintptr_t{7});
-        if (!CodeSiteProtect(const_cast<LONG64*>(q), 8, &old)) return false;
-        const LONG64 was = *q;
-        LONG64 now = was;
-        memcpy(reinterpret_cast<uint8_t*>(&now) + (at & 7), jmp, sizeof jmp);
-        const bool ok = InterlockedCompareExchange64(q, now, was) == was;
-        VirtualProtect(const_cast<LONG64*>(q), 8, old, &old);
-        FlushInstructionCache(GetCurrentProcess(), const_cast<LONG64*>(q), 8);
-        if (ok) RecordOwnWrite(fn, sizeof jmp);
-        return ok;
-    }
-    return beforeGameCode && WriteCode(fn, std::span<const uint8_t>(jmp, sizeof jmp));
-}
-
 bool Fail(const char* why)
 {
     Log("[mapanim] MapCaptureAnimWakeFix not installed: %s", why);
     return false;
+}
+
+bool CommitMapCaptureAnimPatch(const MapCaptureAnimSites& s, const rollback::RollbackOps& ops = {},
+                               rollback::RollbackOutcome* outRo = nullptr, const char** errOut = nullptr)
+{
+    // page 0: code (stub +0, CaptureScene trampoline +128, its hook jump +160, the deferred call's jump +192); page 1: data
+    uint8_t* const region = AllocNearGame(8192);
+    if (!region) {
+        if (errOut) *errOut = "no free memory near the game's code";
+        return false;
+    }
+    const auto freeFn = ops.freeCode ? ops.freeCode : &FreeOwnCode;
+    uint8_t* const code = region;
+    auto* const data = reinterpret_cast<StubData*>(region + 4096);
+    data->depth = 0;
+    data->pad = 0;
+    data->skipped = 0;
+    for (auto& t : data->times) t = kNoTime;
+
+    const int64_t rtRel = (code + 192) - (s.rtCall + 5);
+    const int64_t lrtRel = code - (s.lrt + 5);
+    const int64_t lrtBackRel = (s.lrt + kLrtFirst) - (code + 9 + kLrtFirst + 5);
+    const int64_t capRel = (code + 160) - (s.capture + 5);
+    const int32_t rtRel32 = static_cast<int32_t>(rtRel);
+    const int32_t lrtRel32 = static_cast<int32_t>(lrtRel);
+    const int32_t capRel32 = static_cast<int32_t>(capRel);
+    if (rtRel != rtRel32 || lrtRel != lrtRel32 || lrtBackRel != static_cast<int32_t>(lrtBackRel) || capRel != capRel32) {
+        (void)freeFn(region);
+        if (errOut) *errOut = "our code is out of reach of a hook site";
+        return false;
+    }
+
+    const size_t n = BuildLrtStub(code, s.lrt, data);
+    if (n > 120) {
+        (void)freeFn(region);
+        if (errOut) *errOut = "stub too long";
+        return false;
+    }
+    memcpy(code + 128, kCapturePrologue, sizeof kCapturePrologue);
+    AbsJmp(code + 133, s.capture + sizeof kCapturePrologue);
+    AbsJmp(code + 160, reinterpret_cast<const void*>(&CaptureHook));
+    AbsJmp(code + 192, reinterpret_cast<const void*>(&DeferredHook));
+
+    // Seal only page 0 (code == region, 4096 bytes) as RX; page 1 (data == region + 4096) remains PAGE_READWRITE.
+    // On failure SealExecMemoryOrFree releases the entire allocation at `region`.
+    if (!rollback::SealExecMemoryOrFree(region, 4096, "mapanim", ops)) {
+        if (errOut) *errOut = "could not seal stub memory";
+        return false;
+    }
+
+    g.data = data;
+    g.s = s;
+    g.trigRet[0] = s.trigCall[0] + 5;
+    g.trigRet[1] = s.trigCall[1] + 5;
+    g.captureOrig = reinterpret_cast<CaptureFn>(code + 128);
+    g.deferredOrig = reinterpret_cast<DeferredFn>(s.deferred);
+    memcpy(g.lrtOrig, s.lrt, sizeof g.lrtOrig);
+
+    // Order: the render-thread wrapper and the stub first (inert until CaptureScene notes a time), then CaptureScene.
+    uint8_t lrtJmp[5] = {0xE9, 0, 0, 0, 0};
+    memcpy(lrtJmp + 1, &lrtRel32, sizeof lrtRel32);
+    uint8_t capJmp[5] = {0xE9, 0, 0, 0, 0};
+    memcpy(capJmp + 1, &capRel32, sizeof capRel32);
+    const rollback::PatchSite sites[3] = {
+        rollback::PatchSite::MakeCode(s.rtCall + 1, &rtRel32, sizeof rtRel32),
+        rollback::PatchSite::MakeCode(s.lrt, lrtJmp, sizeof lrtJmp),
+        rollback::PatchSite::MakeCode(s.capture, capJmp, sizeof capJmp),
+    };
+    const rollback::RollbackOutcome ro =
+        rollback::ApplyPatchTransaction(sites, region, {}, /*liveExposed=*/false, "mapanim", ops);
+    if (outRo) *outRo = ro;
+    if (!ro.applied) {
+        if (ro.canClearOriginals) {
+            g.data = nullptr;
+            g.captureOrig = nullptr;
+            g.deferredOrig = nullptr;
+            g.trigRet[0] = nullptr;
+            g.trigRet[1] = nullptr;
+            g.s = MapCaptureAnimSites{};
+            memset(g.lrtOrig, 0, sizeof g.lrtOrig);
+        }
+        if (errOut) {
+            *errOut = ro.failedSite == 0   ? "the capture call could not be written (another mod hooks it?)"
+                      : ro.failedSite == 1 ? "UpdateComponentLastRenderTime's entry could not be written (another mod hooks it?)"
+                                           : "CaptureScene's entry could not be written (another mod hooks it?)";
+        }
+        return false;
+    }
+    return true;
 }
 
 }  // namespace
@@ -379,54 +444,9 @@ bool InstallMapCaptureAnim(bool beforeGameCode)
     if (!g.fname) return Fail("FName look-up not found");
     g_freezeFound = FindFreezeSubsystem();
     if (!g_freezeFound) Log("[mapanim] the freeze subsystem was not found: only the map menu's own captures count (by call site)");
-    // page 0: code (stub +0, CaptureScene trampoline +128, its hook jump +160, the deferred call's jump +192); page 1: data
-    uint8_t* const region = AllocNearGame(8192);
-    if (!region) return Fail("no free memory near the game's code");
-    uint8_t* const code = region;
-    g.data = reinterpret_cast<StubData*>(region + 4096);
-    g.data->depth = 0;
-    for (auto& t : g.data->times) t = kNoTime;
-    const size_t n = BuildLrtStub(code, s.lrt, g.data);
-    // the region is released on a failure before anything points at it; after the capture call was written it stays (8 KB)
-    if (n > 120) {
-        VirtualFree(region, 0, MEM_RELEASE);
-        g.data = nullptr;
-        return Fail("stub too long");
-    }
-    memcpy(code + 128, kCapturePrologue, sizeof kCapturePrologue);
-    AbsJmp(code + 133, s.capture + sizeof kCapturePrologue);
-    AbsJmp(code + 160, reinterpret_cast<const void*>(&CaptureHook));
-    AbsJmp(code + 192, reinterpret_cast<const void*>(&DeferredHook));
-    DWORD old;
-    VirtualProtect(code, 4096, PAGE_EXECUTE_READ, &old);
-    FlushInstructionCache(GetCurrentProcess(), code, 4096);
-    g.s = s;
-    g.trigRet[0] = s.trigCall[0] + 5;
-    g.trigRet[1] = s.trigCall[1] + 5;
-    g.captureOrig = reinterpret_cast<CaptureFn>(code + 128);
-    g.deferredOrig = reinterpret_cast<DeferredFn>(s.deferred);
-    // order: the render-thread wrapper and the stub first (they do nothing until CaptureScene notes a time)
-    const int32_t back = static_cast<int32_t>(s.deferred - (s.rtCall + 5));
-    const int32_t to = static_cast<int32_t>((code + 192) - (s.rtCall + 5));
-    if ((code + 192) - (s.rtCall + 5) != to) {
-        VirtualFree(region, 0, MEM_RELEASE);
-        g.data = nullptr;
-        return Fail("our code is out of reach of the capture call");
-    }
-    if (!WriteCode(s.rtCall + 1, std::span<const uint8_t>(reinterpret_cast<const uint8_t*>(&to), 4))) {
-        VirtualFree(region, 0, MEM_RELEASE);
-        g.data = nullptr;
-        return Fail("the capture call could not be written (another mod hooks it?)");
-    }
-    memcpy(g.lrtOrig, s.lrt, sizeof g.lrtOrig);
-    if (!WriteJmp5(s.lrt, code, beforeGameCode)) {
-        WriteCode(s.rtCall + 1, std::span<const uint8_t>(reinterpret_cast<const uint8_t*>(&back), 4));
-        return Fail("UpdateComponentLastRenderTime's entry could not be written (another mod hooks it?)");
-    }
-    if (!WriteJmp5(s.capture, code + 160, beforeGameCode)) {
-        WriteCode(s.lrt, std::span<const uint8_t>(g.lrtOrig, sizeof g.lrtOrig));
-        WriteCode(s.rtCall + 1, std::span<const uint8_t>(reinterpret_cast<const uint8_t*>(&back), 4));
-        return Fail("CaptureScene's entry could not be written (another mod hooks it?)");
+    const char* err = nullptr;
+    if (!CommitMapCaptureAnimPatch(s, {}, nullptr, &err)) {
+        return Fail(err ? err : "could not install hooks");
     }
     g.installed = true;
     auto rel = [&](const uint8_t* p) { return static_cast<unsigned long long>(p - game.base); };
@@ -513,9 +533,10 @@ int MapCaptureAnimTestStub()
     const int32_t rel = static_cast<int32_t>(mem - (fn + 5));
     fn[0] = 0xE9;
     memcpy(fn + 1, &rel, 4);
-    DWORD old;
-    VirtualProtect(mem, 4096, PAGE_EXECUTE_READ, &old);
-    FlushInstructionCache(GetCurrentProcess(), mem, 4096);
+    if (!rollback::SealExecMemory(mem, 4096)) {
+        VirtualFree(mem, 0, MEM_RELEASE);
+        return 0x40000000;
+    }
     const LrtFn call = reinterpret_cast<LrtFn>(fn);
     alignas(16) uint8_t comp[0x400] = {};
     alignas(16) float owner = 0;
@@ -568,9 +589,11 @@ int MapCaptureAnimTestLogic()
     const int32_t rel = static_cast<int32_t>(mem - (fn + 5));
     fn[0] = 0xE9;
     memcpy(fn + 1, &rel, 4);
-    DWORD old;
-    VirtualProtect(mem, 4096, PAGE_EXECUTE_READ, &old);
-    FlushInstructionCache(GetCurrentProcess(), mem, 4096);
+    if (!rollback::SealExecMemory(mem, 4096)) {
+        g.data = nullptr;
+        VirtualFree(mem, 0, MEM_RELEASE);
+        return 0x40000000;
+    }
     g_testing = true;
     g_testMs = 100000;
     g_testLrt = reinterpret_cast<LrtFn>(fn);
@@ -699,6 +722,188 @@ int MapCaptureAnimTestLogic()
     g_noted = g_renders = g_bracketed = g_other = 0;
     VirtualFree(mem, 0, MEM_RELEASE);
     return fails;
+}
+
+const char* MapCaptureAnimTestRollback()
+{
+    const State savedState = g;
+    struct Mock {
+        bool failProtect = false;
+        bool failFlush = false;
+        int failWriteAt = 0;
+        size_t partialBytes = 0;  // 0 = complete write before returning false
+        bool failRestore = false;
+        int writeCalls = 0;
+        int freeCalls = 0;
+        int tornCalls = 0;
+    };
+    static Mock* s_mock = nullptr;
+    auto protFn = +[](void* a, size_t sz, DWORD prot, DWORD* old) -> BOOL {
+        if (s_mock && s_mock->failProtect) return FALSE;
+        return VirtualProtect(a, sz, prot, old);
+    };
+    auto flushFn = +[](HANDLE h, const void* a, size_t sz) -> BOOL {
+        if (s_mock && s_mock->failFlush) return FALSE;
+        return FlushInstructionCache(h, a, sz);
+    };
+    auto freeFn = +[](void* base) -> BOOL {
+        if (s_mock) ++s_mock->freeCalls;
+        return FreeOwnCode(base);
+    };
+    auto tornFn = +[](const char*, const void*, size_t, void*) {
+        if (s_mock) ++s_mock->tornCalls;
+    };
+    auto writeFn = +[](void* at, std::span<const uint8_t> bytes) -> bool {
+        const int call = s_mock ? ++s_mock->writeCalls : 0;
+        if (s_mock && s_mock->failWriteAt > 0 && call == s_mock->failWriteAt) {
+            const size_t n = (s_mock->partialBytes > 0 && s_mock->partialBytes < bytes.size()) ? s_mock->partialBytes : bytes.size();
+            memcpy(at, bytes.data(), n);
+            return false;
+        }
+        if (s_mock && s_mock->failWriteAt > 0 && call > s_mock->failWriteAt && s_mock->failRestore) return false;
+        memcpy(at, bytes.data(), bytes.size());
+        return true;
+    };
+
+    uint8_t* const fakeExe = AllocNearGame(4096);
+    if (!fakeExe) return "mapanim rollback: alloc failed";
+    MapCaptureAnimSites sites{};
+    sites.rtCall = fakeExe + 0x00;
+    sites.deferred = fakeExe + 0x100;
+    sites.lrt = fakeExe + 0x20;
+    sites.capture = fakeExe + 0x40;
+    sites.trigCall[0] = fakeExe + 0x60;
+    sites.trigCall[1] = fakeExe + 0x80;
+
+    static constexpr uint8_t kOrigRt[5] = {0xE8, 0x11, 0x22, 0x33, 0x00};
+    static constexpr uint8_t kOrigLrt[7] = {0x48, 0x8B, 0x81, 0x88, 0x01, 0x00, 0x00};
+    auto resetSites = [&]() {
+        memcpy(sites.rtCall, kOrigRt, sizeof kOrigRt);
+        memcpy(sites.lrt, kOrigLrt, sizeof kOrigLrt);
+        memcpy(sites.capture, kCapturePrologue, sizeof kCapturePrologue);
+        g.data = nullptr;
+        g.captureOrig = nullptr;
+        g.deferredOrig = nullptr;
+        g.trigRet[0] = nullptr;
+        g.trigRet[1] = nullptr;
+        g.s = MapCaptureAnimSites{};
+        memset(g.lrtOrig, 0, sizeof g.lrtOrig);
+    };
+    auto sitesStock = [&]() {
+        return memcmp(sites.rtCall, kOrigRt, sizeof kOrigRt) == 0 &&
+               memcmp(sites.lrt, kOrigLrt, sizeof kOrigLrt) == 0 &&
+               memcmp(sites.capture, kCapturePrologue, sizeof kCapturePrologue) == 0;
+    };
+
+    const char* fail = nullptr;
+
+    // (a) Failed private RX VirtualProtect aborts before any EXE write, frees region, leaves g.data null
+    {
+        resetSites();
+        Mock m{};
+        m.failProtect = true;
+        s_mock = &m;
+        rollback::RollbackOps ops{};
+        ops.protectMem = protFn;
+        ops.flushCache = flushFn;
+        ops.freeCode = freeFn;
+        ops.writeCode = writeFn;
+        ops.onTornInstruction = tornFn;
+        const bool ok = CommitMapCaptureAnimPatch(sites, ops);
+        s_mock = nullptr;
+        if (ok || m.writeCalls != 0 || m.freeCalls != 1 || g.data != nullptr || g.captureOrig != nullptr || !sitesStock()) {
+            fail = "mapanim rollback: RX VirtualProtect failure must abort before write, free region, and leave g.data null";
+        }
+    }
+
+    // (b) Failed FlushInstructionCache during sealing aborts before any EXE write, frees region, leaves g.data null
+    if (!fail) {
+        resetSites();
+        Mock m{};
+        m.failFlush = true;
+        s_mock = &m;
+        rollback::RollbackOps ops{};
+        ops.protectMem = protFn;
+        ops.flushCache = flushFn;
+        ops.freeCode = freeFn;
+        ops.writeCode = writeFn;
+        ops.onTornInstruction = tornFn;
+        const bool ok = CommitMapCaptureAnimPatch(sites, ops);
+        s_mock = nullptr;
+        if (ok || m.writeCalls != 0 || m.freeCalls != 1 || g.data != nullptr || g.captureOrig != nullptr || !sitesStock()) {
+            fail = "mapanim rollback: FlushInstructionCache failure must abort before write, free region, and leave g.data null";
+        }
+    }
+
+    // (c) Complete rtCall write followed by post-write protect/flush failure where repair succeeds -> restores rtCall, frees region, clears g.data
+    if (!fail) {
+        resetSites();
+        Mock m{};
+        m.failWriteAt = 1;
+        m.partialBytes = 0;
+        m.failRestore = false;
+        s_mock = &m;
+        rollback::RollbackOps ops{};
+        ops.freeCode = freeFn;
+        ops.writeCode = writeFn;
+        ops.onTornInstruction = tornFn;
+        rollback::RollbackOutcome ro{};
+        const bool ok = CommitMapCaptureAnimPatch(sites, ops, &ro);
+        s_mock = nullptr;
+        if (ok || !ro.allRestored || !ro.codeFreed || !ro.canClearOriginals || ro.tornInstruction ||
+            m.freeCalls != 1 || m.tornCalls != 0 || g.data != nullptr || g.captureOrig != nullptr || !sitesStock()) {
+            fail = "mapanim rollback: clean repair after rtCall post-write failure must restore rtCall, free region, and clear g.data";
+        }
+    }
+
+    // (d) Complete rtCall write followed by failed repair -> retains region and g.data, never frees reachable code
+    if (!fail) {
+        resetSites();
+        Mock m{};
+        m.failWriteAt = 1;
+        m.partialBytes = 0;
+        m.failRestore = true;
+        s_mock = &m;
+        rollback::RollbackOps ops{};
+        ops.freeCode = freeFn;
+        ops.writeCode = writeFn;
+        ops.onTornInstruction = tornFn;
+        rollback::RollbackOutcome ro{};
+        const bool ok = CommitMapCaptureAnimPatch(sites, ops, &ro);
+        s_mock = nullptr;
+        if (ok || ro.allRestored || ro.codeFreed || ro.canClearOriginals || ro.tornInstruction ||
+            m.freeCalls != 0 || m.tornCalls != 0 || g.data == nullptr || g.captureOrig == nullptr ||
+            memcmp(sites.rtCall + 1, kOrigRt + 1, 4) == 0) {
+            fail = "mapanim rollback: failed repair after complete rtCall write must retain region and g.data";
+        }
+        if (g.data) FreeOwnCode(reinterpret_cast<uint8_t*>(g.data) - 4096);
+    }
+
+    // (e) Partial code write + failed repair -> triggers onTornInstruction and retains region + g.data
+    if (!fail) {
+        resetSites();
+        Mock m{};
+        m.failWriteAt = 2;
+        m.partialBytes = 2;
+        m.failRestore = true;
+        s_mock = &m;
+        rollback::RollbackOps ops{};
+        ops.freeCode = freeFn;
+        ops.writeCode = writeFn;
+        ops.onTornInstruction = tornFn;
+        rollback::RollbackOutcome ro{};
+        const bool ok = CommitMapCaptureAnimPatch(sites, ops, &ro);
+        s_mock = nullptr;
+        if (ok || ro.allRestored || ro.codeFreed || ro.canClearOriginals || !ro.tornInstruction ||
+            m.freeCalls != 0 || m.tornCalls != 1 || g.data == nullptr) {
+            fail = "mapanim rollback: partial code write with failed repair must invoke onTornInstruction and retain region";
+        }
+        if (g.data) FreeOwnCode(reinterpret_cast<uint8_t*>(g.data) - 4096);
+    }
+
+    FreeOwnCode(fakeExe);
+    g = savedState;
+    return fail;
 }
 
 }  // namespace opf

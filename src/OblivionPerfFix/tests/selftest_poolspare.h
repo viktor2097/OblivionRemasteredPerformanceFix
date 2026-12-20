@@ -263,7 +263,8 @@ inline void PoolSpareSelfTest(const opf::GameModule& game)
     }
     Drain();
 
-    // 13. the game's end (review S1): the first allocator deletion stops all game calls of ours; spares die with their allocator
+    // 13. the game's end : first allocator deletion waits unconditionally until in-flight worker completes
+    //     (no timeout-to-free race), drains ALL ready spares across ALL allocators (no stranded spares), then runs OrigDtor
     GpuPoolSpareTestSetup(reinterpret_cast<void*>(&FakeCreate), g_vtbl, reinterpret_cast<void*>(&FakeAllocDtor));
     SetGpuPoolSpare(true, 256, 0);
     FakeAlloc c(32 * M, 1), d(32 * M, 1);
@@ -272,37 +273,64 @@ inline void PoolSpareSelfTest(const opf::GameModule& game)
     Drain();
     {
         const int destroyBefore2 = g_destroyCalls, dtorBefore = g_allocDtorCalls, createsBefore3 = g_createCalls;
-        GpuPoolSpareTestBusy(true);  // as if our thread were making a spare (the wait is 50 ms in the self-test)
+        GpuPoolSpareTestBusy(true);  // simulate active worker inside OrigCreate; helper clears after 50 ms
+        struct ReleaseBusyHelper {
+            static DWORD WINAPI Run(void*)
+            {
+                Sleep(50);
+                opf::GpuPoolSpareTestBusy(false);
+                return 0;
+            }
+        };
+        HANDLE relTh = CreateThread(nullptr, 0, &ReleaseBusyHelper::Run, nullptr, 0, nullptr);
         const uint64_t t0 = GetTickCount64();
         void* const r = GpuPoolSpareTestDtor(a.b, 1);
         const uint64_t waitedMs = GetTickCount64() - t0;
-        Check(r == a.b && g_allocDtorCalls == dtorBefore + 1 && GpuPoolSpareTestEnding() && g_destroyCalls == destroyBefore2 + 1 &&
-                  GpuPoolSpareTestReady(a.b) == 0 && GpuPoolSpareTestReady(b.b) == 1 && GpuPoolSpareBytes() == 32 * M && waitedMs >= 30 &&
-                  GpuPoolSpareTestEndTimedOut(),
-              "poolspare: deleting an allocator waits (bounded) for our thread, destroys its spare, then calls the game's destructor");
+        if (relTh) {
+            WaitForSingleObject(relTh, 5000);
+            CloseHandle(relTh);
+        }
+        Check(r == a.b && g_allocDtorCalls == dtorBefore + 1 && GpuPoolSpareTestEnding() && g_destroyCalls == destroyBefore2 + 2 &&
+                  GpuPoolSpareTestReady(nullptr) == 0 && GpuPoolSpareBytes() == 0 && waitedMs >= 35 && !GpuPoolSpareTestEndTimedOut(),
+              "poolspare: deleting an allocator waits unconditionally for in-flight work, drains all ready spares, then calls OrigDtor");
         got[n++] = GpuPoolSpareTestCall(b.b, 13, 4096, 1);
-        Check(got[n - 1] && g_createCalls == createsBefore3 + 1 && GpuPoolSpareTestReady(b.b) == 1 && !GpuPoolSpareTestWork(),
+        Check(got[n - 1] && g_createCalls == createsBefore3 + 1 && GpuPoolSpareTestReady(nullptr) == 0 && !GpuPoolSpareTestWork(),
               "poolspare: after the end every new pool is the game's call, nothing is requested, our thread does nothing");
         const uint64_t t1 = GetTickCount64();
-        GpuPoolSpareTestDtor(b.b, 1);  // our thread still "stuck": the run-out wait is latched (review2 F1)
+        GpuPoolSpareTestDtor(b.b, 1);
         Check(GetTickCount64() - t1 < 30 && GpuPoolSpareTestReady(nullptr) == 0 && GpuPoolSpareBytes() == 0 &&
                   g_destroyCalls == destroyBefore2 + 2 && g_allocDtorCalls == dtorBefore + 2,
-              "poolspare: after one run-out wait the next deletions do not wait again; their spares go with them");
-        GpuPoolSpareTestBusy(false);
+              "poolspare: subsequent allocator deletions complete immediately with zero duplicate destroys");
     }
-    // 14. the end while our thread makes a spare for another allocator: the spare is parked, and destroyed with its allocator
+    // 14. the end while our thread makes a spare for another allocator (two threads, ): deleting d waits until c's
+    //     in-flight create finishes, retires c's fresh pool before OrigDtor(d), and c's later deletion does 0 duplicate destroys
     GpuPoolSpareTestSetup(reinterpret_cast<void*>(&FakeCreate), g_vtbl, reinterpret_cast<void*>(&FakeAllocDtor));
     SetGpuPoolSpare(true, 256, 0);
     got[n++] = GpuPoolSpareTestCall(c.b, 0, 4096, 1);
     {
         const int destroyBefore3 = g_destroyCalls;
-        g_dtorDuringCreate = d.b;  // d is deleted while c's spare is being made (same thread here: the wait runs out after 50 ms)
-        Drain();
-        Check(GpuPoolSpareTestEnding() && GpuPoolSpareTestReady(c.b) == 1 && g_destroyCalls == destroyBefore3,
-              "poolspare: a spare finished after the end is parked (our thread calls no game code to destroy it)");
+        g_createEntered = CreateEventW(nullptr, TRUE, FALSE, nullptr);
+        HANDLE release = CreateEventW(nullptr, TRUE, FALSE, nullptr);
+        g_createRelease = release;
+        HANDLE worker = CreateThread(nullptr, 0, &DrainThread, nullptr, 0, nullptr);
+        const bool entered = worker && WaitForSingleObject(g_createEntered, 2000) == WAIT_OBJECT_0;
+        HANDLE releaser = entered ? CreateThread(nullptr, 0, &ReleaseAfter10ms, release, 0, nullptr) : nullptr;
+        void* const rd = entered && releaser ? GpuPoolSpareTestDtor(d.b, 1) : nullptr;
+        if (!releaser) SetEvent(release);
+        if (worker) WaitForSingleObject(worker, 5000);
+        if (releaser) WaitForSingleObject(releaser, 5000);
+        Check(entered && rd == d.b && GpuPoolSpareTestEnding() && GpuPoolSpareTestReady(nullptr) == 0 &&
+                  GpuPoolSpareBytes() == 0 && g_destroyCalls == destroyBefore3 + 1,
+              "poolspare: a spare finished during another allocator's teardown is retired immediately (0 stranded spares)");
         GpuPoolSpareTestDtor(c.b, 1);
         Check(GpuPoolSpareTestReady(nullptr) == 0 && GpuPoolSpareBytes() == 0 && g_destroyCalls == destroyBefore3 + 1,
-              "poolspare: ... and destroyed when its allocator is deleted");
+              "poolspare: ... and its allocator's subsequent teardown performs zero duplicate destroys");
+        if (worker) CloseHandle(worker);
+        if (releaser) CloseHandle(releaser);
+        CloseHandle(release);
+        CloseHandle(g_createEntered);
+        g_createEntered = nullptr;
+        g_createRelease = nullptr;
     }
     // 15. the normal end (review2 F4), two threads: our thread is inside the game's call for a spare of e; e is deleted on the main
     // thread; our thread leaves its call during the wait (10 ms), parks the spare; the deletion then destroys it, without a time-out
@@ -663,7 +691,8 @@ inline void PoolSpareSelfTest(const opf::GameModule& game)
             Check(g_createCalls == cbt + 1 && got[n - 1] != touched && brokenT && GpuPoolSpareUploadAhead(bytes) == 3,
                   "spareup (review S3-8): a ready upload pool found touched at the take is left alone, the game makes its own, all off");
             FakeDelete(touched, 1);  // the test's own clean-up of the pool left alone
-            // review S3-8: the game's end while ours is being made: parked as made (no game call after the end), left as it is
+            // review S3-8 (two-thread teardown): the game's end while OPF-PoolAhead is making the upload spare:
+            // DtorHook waits unconditionally until Orig() finishes, then retires the newly-made upload pool before OrigDtor (0 leaked spares).
             GpuPoolSpareTestSetup(reinterpret_cast<void*>(&FakeCreate), g_vtbl, reinterpret_cast<void*>(&FakeAllocDtor));
             SetGpuPoolSpare(true, 256, 0);
             SetGpuPoolSpareUploadAhead(true, false, false);
@@ -671,13 +700,26 @@ inline void PoolSpareSelfTest(const opf::GameModule& game)
             FakeAlloc dev(32 * M, 1);
             got[n++] = GpuPoolSpareTestCall(uw.b, 5, 13824u * 1440u, 1);
             GpuPoolSpareUploadAhead(3440u * 1440u * 4u);
-            g_dtorDuringCreate = dev.b;  // a device's pool allocator deleted mid-make: the end
             const int dE = g_destroyCalls;
-            Drain();
-            void* const parked = g_lastMade;
-            Check(GpuPoolSpareTestEnding() && GpuPoolSpareUploadState() == 2 && g_destroyCalls == dE && !GpuPoolSpareTestWork(),
-                  "spareup (review S3-8): the end while ours is being made: parked, no game call after the end (left as it is)");
-            FakeDelete(parked, 1);
+            g_createEntered = CreateEventW(nullptr, TRUE, FALSE, nullptr);
+            HANDLE upRelease = CreateEventW(nullptr, TRUE, FALSE, nullptr);
+            g_createRelease = upRelease;
+            HANDLE upWorker = CreateThread(nullptr, 0, &DrainThread, nullptr, 0, nullptr);
+            const bool upEntered = upWorker && WaitForSingleObject(g_createEntered, 2000) == WAIT_OBJECT_0;
+            HANDLE upReleaser = upEntered ? CreateThread(nullptr, 0, &ReleaseAfter10ms, upRelease, 0, nullptr) : nullptr;
+            void* const rDev = upEntered && upReleaser ? GpuPoolSpareTestDtor(dev.b, 1) : nullptr;
+            if (!upReleaser) SetEvent(upRelease);
+            if (upWorker) WaitForSingleObject(upWorker, 5000);
+            if (upReleaser) WaitForSingleObject(upReleaser, 5000);
+            if (upWorker) CloseHandle(upWorker);
+            if (upReleaser) CloseHandle(upReleaser);
+            CloseHandle(upRelease);
+            CloseHandle(g_createEntered);
+            g_createEntered = nullptr;
+            g_createRelease = nullptr;
+            Check(upEntered && rDev == dev.b && GpuPoolSpareTestEnding() && GpuPoolSpareUploadState() == 0 &&
+                      g_destroyCalls == dE + 1 && !GpuPoolSpareTestWork(),
+                  "spareup (review S3-8): the end while ours is being made waits for Orig(), retires the upload pool before OrigDtor (0 leaked)");
         }
         // the allocator deleted with a ready one (defensive: not a vtable call in the game, review S3-1)
         GpuPoolSpareTestSetup(reinterpret_cast<void*>(&FakeCreate), g_vtbl, reinterpret_cast<void*>(&FakeAllocDtor));

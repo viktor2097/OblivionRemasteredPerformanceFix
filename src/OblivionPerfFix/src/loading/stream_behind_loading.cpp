@@ -92,6 +92,7 @@
 // time and calls it. Not usable (seen in play): who arms the gate (the timer, the old engine's level change
 // and the doors' path each carried both loads and doors), and a menu just before the arming (also before doors).
 #include "common.h"
+#include "rollback_safe.h"
 
 
 #include <algorithm>
@@ -182,12 +183,19 @@ using GetIntFn = int32_t (*)(void* cvar);
 using SetFn = void (*)(void* cvar, const wchar_t* value, int32_t flags);
 using UpdateFn = void (*)(void* manager, float delta, bool processEverything);
 using ArmFn = uint64_t (*)(void* transition);
+using SetCheckTimerFn = void (*)(void*, void*, void*, float, bool, float);
 
 struct State {
     bool found = false, installed = false;
     uint8_t* gateBody = nullptr;
     uint8_t* arm = nullptr;
     ArmFn origArm = nullptr;
+    uint8_t* checkTimerCall = nullptr;
+    SetCheckTimerFn setCheckTimer = nullptr;
+    bool checkInstalled = false;
+    std::atomic<bool> earlier{false};
+    uint8_t* insideArm = nullptr;  // game thread, only during the specific gate arm
+    uint32_t typeOffset = 0;
     uint32_t getWorldSlot = 0, poolOffset = 0, poolSetOffset = 0, timerOffset = 0;
     BoolOfFn travelPending = nullptr;
     BoolFn* asyncLoading = nullptr;  // the global function pointer the gate calls
@@ -302,6 +310,68 @@ uint8_t* ExecByName(const char* name, const char* shape)
     }
     return pairs == 1 ? fn : nullptr;
 }
+
+// VLevelChangeData's two adjacent native BoolProperty registrations name their
+// set-bit thunks. Require both names and both tiny setters on this layout.
+// The map can request a same-world trip without the fade-delay thunk. On
+// 19115871 the direct fast-travel byte is set when that timer is armed.
+bool TravelFlagsMatch(const GameModule& game)
+{
+    const auto& data = game.rdata;
+    constexpr char fast[] = "bIsFastTravelling";
+    constexpr char seamless[] = "bIsSeamlessTravelling";
+    const auto* const end = data.end;
+    const auto* const name = std::search(data.begin, data.end, fast, fast + sizeof fast);
+    if (name == end) return false;
+    const uint8_t* match = nullptr;
+    for (const uint8_t* p = data.begin; p + 128 <= end; p += 8) {
+        if (*reinterpret_cast<const uint8_t* const*>(p) != name) continue;
+        const auto* const next = *reinterpret_cast<const uint8_t* const*>(p + 64);
+        if (!data.Contains(next) || static_cast<size_t>(end - next) < sizeof seamless ||
+            memcmp(next, seamless, sizeof seamless) != 0) continue;
+        auto setter = [&](unsigned off, uint32_t field) {
+            const auto* const fn = *reinterpret_cast<const uint8_t* const*>(p + off + 56);
+            return game.text.Contains(fn) && game.text.Contains(fn + 7) && fn[0] == 0xC6 && fn[1] == 0x81 &&
+                Disp32(fn + 2) == field && fn[6] == 1 && fn[7] == 0xC3;
+        };
+        if (!setter(0, 0xB8) || !setter(64, 0xB9)) continue;
+        if (match) return false;
+        match = p;
+    }
+    return match != nullptr;
+}
+
+// An optional site inside the identified gate arm. Resolve the specific looping timer,
+// the handle it writes, the transition kind and the setter independently. The rest of
+// the loading optimisations remain available on a miss.
+void LocateCheckTimer(const GameModule& game)
+{
+    if (!g.arm || !game.text.Contains(g.arm + 0x500)) return;
+    const auto kind = ParsePattern("44 8B 86 ?? ?? 00 00 41 8B C8 48 8B 93 ?? ?? 00 00 45 85 C0");
+    const auto timer = ParsePattern(
+        "F3 0F 10 1D ?? ?? ?? ?? 4C 8D 45 80 F3 0F 11 74 24 28 48 8D 96 ?? ?? 00 00 48 8B CF "
+        "4C 89 75 90 4C 89 75 98 4C 89 75 A0 4C 89 75 B0 C6 44 24 20 01 E8 ?? ?? ?? ??");
+    const auto setter = ParsePattern("48 8B C4 55 53 41 54 41 56 48 8D 68 D8 48 81 EC 08 01 00 00");
+    uint8_t* k = nullptr;
+    uint8_t* p = nullptr;
+    for (uint8_t* x = g.arm; x < g.arm + 0x480; ++x) {
+        if (MatchesAt(x, kind)) { if (k) return; k = x; }
+        if (MatchesAt(x, timer)) { if (p) return; p = x; }
+    }
+    if (!k || !p || k >= p || Disp32(k + 3) != 0x20C || Disp32(p + 21) != g.timerOffset ||
+        PrimaryFunction(game, k) != g.arm || PrimaryFunction(game, p) != g.arm) return;
+    auto* const rate = RipTarget(p, 4, 8);
+    auto* const call = p + 49;
+    auto* const target = RipTarget(call, 1, 5);
+    if (!game.rdata.Contains(rate) || !game.rdata.Contains(rate + 3) || Disp32(rate) != 0x3F000000 ||
+        !game.text.Contains(target) || !game.text.Contains(target + 20) ||
+        PrimaryFunction(game, target) != target || !MatchesAt(target, setter)) return;
+    if (!TravelFlagsMatch(game)) return;
+    g.typeOffset = Disp32(k + 3);
+    g.checkTimerCall = call;
+    g.setCheckTimer = reinterpret_cast<SetCheckTimerFn>(target);
+}
+
 
 bool Find(const GameModule& game)
 {
@@ -418,6 +488,7 @@ bool Find(const GameModule& game)
                 slf, slfs.size());
         }
     }
+    LocateCheckTimer(game);
     g.found = true;
     Log("[streamload] gate-arming exe+0x%X, fade gate exe+0x%X (travel exe+0x%X, async-loading pointer exe+0x%X), pool TOptional "
         "+0x%X, cvar static exe+0x%X, streaming manager exe+0x%X (update exe+0x%X)", Rva(g.arm), Rva(body),
@@ -578,8 +649,12 @@ void InstallLoadGameHook()
         return;
     }
     g.origLoadGame = reinterpret_cast<LoadGameFn>(vt[kLoadGameSlot]);
-    if (!WritePointer(&vt[kLoadGameSlot], reinterpret_cast<void*>(&LoadGameHook))) {
-        g.origLoadGame = nullptr;
+    const rollback::PatchSite loadSite =
+        rollback::PatchSite::MakePointer(&vt[kLoadGameSlot], reinterpret_cast<void*>(&LoadGameHook));
+    const rollback::RollbackOutcome loadOutcome = rollback::ApplyPatchTransaction(
+        std::span<const rollback::PatchSite>(&loadSite, 1), nullptr, {}, /*liveExposed=*/true, "streamload");
+    if (!loadOutcome.applied) {
+        if (loadOutcome.canClearOriginals) g.origLoadGame = nullptr;
         Log("[streamload] the save system's LoadGame slot could not be written: save loads keep the door hold");
         return;
     }
@@ -628,29 +703,6 @@ void WriteAbsJump(uint8_t* at, const void* target)
     const uint8_t jmp[6] = {0xFF, 0x25, 0, 0, 0, 0};
     memcpy(at, jmp, sizeof jmp);
     memcpy(at + sizeof jmp, &target, sizeof target);
-}
-
-// The function's first 5 bytes become "jmp rel32 stub" in one atomic 8-byte write.
-bool PatchEntry(uint8_t* fn, uint8_t* stub, bool beforeGameCode)
-{
-    const int64_t rel = stub - (fn + 5);
-    if (rel != static_cast<int32_t>(rel)) return false;
-    uint8_t insn[5] = {0xE9};
-    const int32_t rel32 = static_cast<int32_t>(rel);
-    memcpy(insn + 1, &rel32, sizeof rel32);
-    if ((reinterpret_cast<uintptr_t>(fn) & 7) == 0) {
-        auto* q = reinterpret_cast<volatile LONG64*>(fn);
-        DWORD old;
-        if (!CodeSiteProtect(fn, 8, &old)) return false;
-        const LONG64 before = *q;
-        LONG64 after = before;
-        memcpy(&after, insn, sizeof insn);
-        const bool ok = InterlockedCompareExchange64(q, after, before) == before;
-        VirtualProtect(fn, 8, old, &old);
-        FlushInstructionCache(GetCurrentProcess(), fn, 8);
-        return ok;
-    }
-    return beforeGameCode && WriteCode(fn, insn);
 }
 
 // DrawBehindLoadingScreen helpers (game thread; SEH-guarded reads/writes of the viewport field and the loading flag)
@@ -797,9 +849,42 @@ bool DrawOnlyStart(uint32_t* flag, const uint8_t* lcd, uint64_t startUs)
 }
 
 // The gate-arming function: the game's own work first, then remember the transition (game thread).
+// Only the first wake-up changes. In particular do not reduce the loop period:
+// a delayed timer can run multiple times in one frame. The first successful
+// check already queues a fade for the following tick.
+float InitialDelay(uint32_t type, float rate, bool loop, float first, bool ready, bool save, bool travel)
+{
+    if (!ready || save || travel || rate != 0.5f || !loop) return first;
+    if (type == 1 && first == 1.5f) return 0.80f;
+    if ((type == 0 || type == 2) && first == 1.0f) return 0.35f;
+    return first;
+}
+
+void CheckTimerHook(void* manager, void* handle, void* delegate, float rate, bool loop, float first)
+{
+    auto* const lcd = g.insideArm;
+    if (lcd && handle == lcd + g.timerOffset && g.earlier.load(std::memory_order_relaxed)) {
+        const uint32_t type = Disp32(lcd + g.typeOffset);
+        const uint64_t ft = g.ftFadeUs.load(std::memory_order_relaxed);
+        const bool travel = lcd[0xB8] != 0 || (ft && NowUs() - ft < kFastTravelUs);
+        const bool save = g.saveReadUs.load(std::memory_order_relaxed) > g.doneUs;
+        const bool ready = g.doneUs && g.on.load(std::memory_order_relaxed) && !g.lcd && g.origLoadGame &&
+            g.ftHandler && !g.tradeOffs && !g.drawBehind.load(std::memory_order_relaxed);
+        const float initial = InitialDelay(type, rate, loop, first, ready, save, travel);
+        Log("[earlydoor] type %u, first %.3f -> %.3f, repeat %.3f, eligible %d, save %d, map %d",
+            type, first, initial, rate, int(ready), int(save), int(travel));
+        first = initial;
+    }
+    g.setCheckTimer(manager, handle, delegate, rate, loop, first);
+}
+
+
 uint64_t ArmHook(void* transition)
 {
+    auto* const previous = g.insideArm;
+    g.insideArm = previous ? nullptr : static_cast<uint8_t*>(transition);
     const uint64_t result = g.origArm(transition);
+    g.insideArm = previous;
     if (g.on.load(std::memory_order_relaxed) && transition && transition != g.lcd) {
         DrawOnlyArmReset();
         g.lcd = static_cast<uint8_t*>(transition);
@@ -820,6 +905,36 @@ uint64_t ArmHook(void* transition)
     return result;
 }
 
+// Installs the fast-travel request thunk redirect strictly at start-up (the 5-byte call straddles a qword boundary,
+// so a late live install must never issue a non-atomic code rewrite).
+bool InstallFastTravelThunkPatch(bool beforeGameCode, uint8_t* ft, uint8_t* ftTarget, uint8_t* ftStub,
+                                 const rollback::RollbackOps& ops)
+{
+    if (!beforeGameCode) {
+        Log("[streamload] UnfreezeBehindLoadingScreenFastTravel: start-up only (loaded late here), not available");
+        return false;
+    }
+    const int64_t ftRel = (ft && ftStub) ? (ftStub - (ft + kFastTravelCall + 5)) : 0;
+    if (ft && ftTarget && ftStub && ftRel == static_cast<int32_t>(ftRel)) {
+        g.ftHandler = reinterpret_cast<FastTravelDelayFn>(ftTarget);
+        uint8_t call[5] = {0xE8};
+        const int32_t rel32 = static_cast<int32_t>(ftRel);
+        memcpy(call + 1, &rel32, sizeof rel32);
+        const rollback::PatchSite ftSite = rollback::PatchSite::MakeCode(ft + kFastTravelCall, call, 5);
+        const rollback::RollbackOutcome ftOutcome = rollback::ApplyPatchTransaction(
+            std::span<const rollback::PatchSite>(&ftSite, 1), nullptr, {}, /*liveExposed=*/false, "streamload", ops);
+        if (ftOutcome.applied) {
+            Log("[streamload] fast travel recognised by the map's request thunk exe+0x%X (function exe+0x%X)", Rva(ft), Rva(ftTarget));
+            return true;
+        }
+        if (ftOutcome.canClearOriginals) g.ftHandler = nullptr;
+        Log("[streamload] the fast-travel thunk could not be redirected: UnfreezeBehindLoadingScreenFastTravel not available");
+        return false;
+    }
+    Log("[streamload] the map's fast-travel request thunk not found: UnfreezeBehindLoadingScreenFastTravel not available");
+    return false;
+}
+
 }  // namespace
 
 bool FindStreamBehindLoading(StreamBehindLoadingInfo* out)
@@ -828,6 +943,8 @@ bool FindStreamBehindLoading(StreamBehindLoadingInfo* out)
     if (out) {
         out->gateBody = g.gateBody;
         out->arm = g.arm;
+        out->checkTimerCall = g.checkTimerCall;
+        out->checkTimerTarget = reinterpret_cast<uint8_t*>(g.setCheckTimer);
         out->platformGet = reinterpret_cast<void*>(g.platformGet);
         out->cvarStatic = g.cvarStatic;
         out->singleton = g.singleton;
@@ -846,7 +963,7 @@ bool FindStreamBehindLoading(StreamBehindLoadingInfo* out)
     return true;
 }
 
-bool InstallStreamBehindLoading(bool beforeGameCode, bool tradeOffs)
+bool InstallStreamBehindLoading(bool beforeGameCode, bool tradeOffs, bool early)
 {
     if (g.installed) return true;
     if (!FindStreamBehindLoading(nullptr)) return false;
@@ -856,58 +973,106 @@ bool InstallStreamBehindLoading(bool beforeGameCode, bool tradeOffs)
         Log("[streamload] no free memory near the game's code: not installed");
         return false;
     }
+    const int64_t armRel = region - (g.arm + 5);
+    if (armRel != static_cast<int32_t>(armRel)) {
+        FreeOwnCode(region);
+        Log("[streamload] gate-arming stub out of rel32 range: not installed");
+        return false;
+    }
     WriteAbsJump(region, reinterpret_cast<const void*>(&ArmHook));
     memcpy(region + 0x20, g.arm, kArmPrologue);
     WriteAbsJump(region + 0x20 + kArmPrologue, g.arm + kArmPrologue);
     constexpr size_t kFastTravelStub = 0x80;
     WriteAbsJump(region + kFastTravelStub, reinterpret_cast<const void*>(&FastTravelFadeHook));
-    DWORD old;
-    VirtualProtect(region, kRegion, PAGE_EXECUTE_READ, &old);
-    FlushInstructionCache(GetCurrentProcess(), region, kRegion);
-    g.origArm = reinterpret_cast<ArmFn>(region + 0x20);
-    if (!PatchEntry(g.arm, region, beforeGameCode)) {
-        Log("[streamload] could not detour the gate-arming function at exe+0x%X: not installed", Rva(g.arm));
+    constexpr size_t kCheckTimerStub = 0xC0;
+    const bool wantEarly = early && beforeGameCode && !tradeOffs && g.checkTimerCall && g.setCheckTimer && g.platformGet;
+    if (wantEarly) WriteAbsJump(region + kCheckTimerStub, reinterpret_cast<const void*>(&CheckTimerHook));
+    // Win64 UNWIND_INFO for the non-leaf gate-arming trampoline (mov r11,rsp; push rbp [4]; push rsi [5]; push r14 [7]).
+    constexpr DWORD kArmTrampOff = 0x20;
+    constexpr DWORD kArmTrampLen = static_cast<DWORD>(kArmPrologue + 14);
+    constexpr DWORD kArmRfOff = 0x100;
+    constexpr DWORD kArmUnwindOff = 0x110;
+    static constexpr uint8_t kArmUnwind[12] = {
+        0x01,  // Version 1, Flags 0
+        0x07,  // SizeOfProlog = 7 bytes (mov r11,rsp [3] + push rbp [1] + push rsi [1] + push r14 [2])
+        0x03,  // CountOfCodes = 3
+        0x00,  // FrameRegister = 0 (RSP-based)
+        0x07, 0xE0,  // CodeOffset 7: UWOP_PUSH_NONVOL R14 (14)
+        0x05, 0x60,  // CodeOffset 5: UWOP_PUSH_NONVOL RSI (6)
+        0x04, 0x50,  // CodeOffset 4: UWOP_PUSH_NONVOL RBP (5)
+        0x00, 0x00,  // Alignment pad
+    };
+    memcpy(region + kArmUnwindOff, kArmUnwind, sizeof kArmUnwind);
+    auto* const armRf = reinterpret_cast<PRUNTIME_FUNCTION>(region + kArmRfOff);
+    armRf->BeginAddress = kArmTrampOff;
+    armRf->EndAddress = kArmTrampOff + kArmTrampLen;
+    armRf->UnwindData = kArmUnwindOff;
+    if (!rollback::SealExecMemoryOrFree(region, kRegion, "streamload")) {
         return false;
     }
-    // The trade-off's redirections (the gate delegate's two slots and the fast-travel thunk's call) only when
-    // UnfreezeBehindLoadingScreen is on at start-up: with the default the changes to the game's code are the gate-arming
+    if (!rollback::RegisterUnwindOrFree(region, armRf, 1, "streamload")) {
+        return false;
+    }
+    g.origArm = reinterpret_cast<ArmFn>(region + 0x20);
+    static constexpr uint8_t kArmEntry[5] = {0x4C, 0x8B, 0xDC, 0x55, 0x56};
+    uint8_t armInsn[5] = {0xE9};
+    const int32_t armRel32 = static_cast<int32_t>(armRel);
+    memcpy(armInsn + 1, &armRel32, sizeof armRel32);
+    const rollback::RollbackOutcome armOutcome = rollback::CommitSingleSiteAtomic(
+        g.arm, kArmEntry, armInsn, sizeof armInsn, beforeGameCode, region, rollback::UnwindReg{armRf, true}, "streamload");
+    if (!armOutcome.applied) {
+        if (armOutcome.canClearOriginals) g.origArm = nullptr;
+        Log("[streamload] could not detour the gate-arming function at exe+0x%X (lostCas=%d, restored=%d): not installed",
+            Rva(g.arm), armOutcome.lostCas ? 1 : 0, armOutcome.allRestored ? 1 : 0);
+        return false;
+    }
+    // EarlierDoorCheck needs the map's fast-travel marker only. Gate delegate slots are exclusive to the unfreeze
+    // option. With defaults the changes to game code are the gate-arming
     // detour above and, on the first frame, the save system's LoadGame slot (it only notes the time of a save's read, so
     // the log's count of save loads is right in play; it used to come with the trade-off, so the count stayed 0).
     g.tradeOffs = tradeOffs;
     g.loadHookTried = false;
-    if (!tradeOffs) {
+    if (!tradeOffs && !wantEarly) {
         g.installed = true;
         Log("[streamload] installed: textures of a new area stream behind the loading screen once its loading is done "
             "(UnfreezeBehindLoadingScreen 0 at start-up: its other hooks not installed; takes a restart to switch on)");
         return true;
     }
-    if (g.drawFound) {  // pass-through until UnfreezeBehindLoadingScreen holds a tick
-        if (WritePointer(g.execSlot, reinterpret_cast<void*>(&ExecHook)) &&
-            WritePointer(g.execIfSafeSlot, reinterpret_cast<void*>(&ExecIfSafeHook))) {
+    if (tradeOffs && g.drawFound) {  // pass-through until UnfreezeBehindLoadingScreen holds a tick
+        const rollback::PatchSite drawSites[2] = {
+            rollback::PatchSite::MakePointer(g.execSlot, reinterpret_cast<void*>(&ExecHook)),
+            rollback::PatchSite::MakePointer(g.execIfSafeSlot, reinterpret_cast<void*>(&ExecIfSafeHook)),
+        };
+        if (rollback::ApplyPatchTransaction(drawSites, nullptr, {}, !beforeGameCode, "streamload").applied) {
             g.drawHooked = true;
         } else {
-            WritePointer(g.execSlot, reinterpret_cast<void*>(g.origExec));
             Log("[streamload] UnfreezeBehindLoadingScreen: writing the gate delegate's slots failed: not available");
         }
     }
-    // UnfreezeBehindLoadingScreenFastTravel: the map's fast-travel request thunk, its call to the function via the stub
-    uint8_t* const ft = FindExecByName("DelayFastTravelRequestUntilFadeEnd", kFastTravelExec);
-    uint8_t* const ftTarget = ft ? RipTarget(ft + kFastTravelCall, 1, 5) : nullptr;
-    const int64_t ftRel = ft ? (region + kFastTravelStub) - (ft + kFastTravelCall + 5) : 0;
-    if (ftTarget && Game().text.Contains(ftTarget) && ftRel == static_cast<int32_t>(ftRel)) {
-        g.ftHandler = reinterpret_cast<FastTravelDelayFn>(ftTarget);
-        uint8_t call[5] = {0xE8};
-        const int32_t rel32 = static_cast<int32_t>(ftRel);
-        memcpy(call + 1, &rel32, sizeof rel32);
-        if (WriteCode(ft + kFastTravelCall, call)) {
-            Log("[streamload] fast travel recognised by the map's request thunk exe+0x%X (function exe+0x%X)", Rva(ft), Rva(ftTarget));
-        } else {
-            g.ftHandler = nullptr;
-            Log("[streamload] the fast-travel thunk could not be redirected: UnfreezeBehindLoadingScreenFastTravel not available");
-        }
+    // UnfreezeBehindLoadingScreenFastTravel: the map's fast-travel request thunk (5-byte call straddling a qword boundary).
+    // Strictly start-up only so a live late install never executes a non-atomic code rewrite.
+    if (beforeGameCode) {
+        uint8_t* const ft = FindExecByName("DelayFastTravelRequestUntilFadeEnd", kFastTravelExec);
+        uint8_t* const ftTarget = ft ? RipTarget(ft + kFastTravelCall, 1, 5) : nullptr;
+        (void)InstallFastTravelThunkPatch(true, ft, (ftTarget && Game().text.Contains(ftTarget)) ? ftTarget : nullptr,
+                                          region + kFastTravelStub, rollback::RollbackOps{});
     } else {
-        Log("[streamload] the map's fast-travel request thunk not found: UnfreezeBehindLoadingScreenFastTravel not available");
+        (void)InstallFastTravelThunkPatch(false, nullptr, nullptr, nullptr, rollback::RollbackOps{});
     }
+    if (wantEarly && g.ftHandler) {
+        const int64_t delta = (region + kCheckTimerStub) - (g.checkTimerCall + 5);
+        if (delta == static_cast<int32_t>(delta) && g.checkTimerCall[0] == 0xE8 &&
+            RipTarget(g.checkTimerCall, 1, 5) == reinterpret_cast<uint8_t*>(g.setCheckTimer)) {
+            uint8_t call[5] = {0xE8};
+            const int32_t rel32 = static_cast<int32_t>(delta);
+            memcpy(call + 1, &rel32, sizeof rel32);
+            const rollback::PatchSite checkSite = rollback::PatchSite::MakeCode(g.checkTimerCall, call, 5);
+            g.checkInstalled = rollback::ApplyPatchTransaction(
+                std::span<const rollback::PatchSite>(&checkSite, 1), nullptr, {}, !beforeGameCode, "earlydoor").applied;
+            if (g.checkInstalled) Log("[earlydoor] installed at exe+0x%X", Rva(g.checkTimerCall));
+        }
+    }
+
     g.installed = true;
     Log("[streamload] installed: textures of a new area stream behind the loading screen once its loading is done");
     return true;
@@ -941,6 +1106,29 @@ void SetUnfreezeBehindLoadingFastTravel(int ms)
 // values up to 60 are gone; more hidden draws = more chance of one more gate tick). 1 counts as off.
 int CleanDrawBehind(int mode) { return mode < 2 ? 0 : (mode > kDrawBehindMax ? kDrawBehindMax : mode); }
 
+void SetEarlierDoorCheck(int mode)
+{
+    if (g.earlier.exchange(mode == 1) != (mode == 1))
+        Log("[earlydoor] EarlierDoorCheck %s", mode != 1 ? "off" : g.checkInstalled ?
+            "on (requires working load detectors and DrawBehindLoadingScreen off)" :
+            "not installed. Requires the startup option, version.dll, recognised sites and standard freeze.");
+}
+
+bool EarlierDoorCheckSelfTest()
+{
+    auto check = [](uint32_t t, float delay, bool eligible, bool save, bool ft) {
+        return InitialDelay(t, 0.5f, true, delay, eligible, save, ft);
+    };
+    return check(0, 1, true, false, false) == 0.35f && check(2, 1, true, false, false) == 0.35f &&
+           check(1, 1.5f, true, false, false) == 0.80f && check(1, 1, true, false, false) == 1 &&
+           check(0, 1, false, false, false) == 1 && check(1, 1.5f, true, true, false) == 1.5f &&
+           check(2, 1, true, false, true) == 1 && check(99, 1, true, false, false) == 1 &&
+           check(0, -1, true, false, false) == -1 && check(1, 5, true, false, false) == 5 &&
+           InitialDelay(0, 0.5f, false, 1, true, false, false) == 1 &&
+           InitialDelay(0, 1, true, 1, true, false, false) == 1;
+}
+
+
 void SetDrawBehindLoading(int mode)
 {
     mode = CleanDrawBehind(mode);
@@ -952,7 +1140,12 @@ void SetDrawBehindLoading(int mode)
 
 bool StreamBehindDestinationUp() { return g.installed && g.lcd && g.started; }
 
-void StreamBehindLoadingFrameEnd()
+uint32_t StreamBehindLoadingUpdatesFor(const void* lcd)
+{
+    return (g.installed && g.lcd == lcd && g.started) ? g.updates : 0u;
+}
+
+static void StreamBehindLoadingFrameEndInner()
 {
     if (g.installed && !g.loadHookTried) InstallLoadGameHook();
     if (g.drawOnly && !g.lcd) EndDrawOnly("the transition was left to the game");
@@ -1048,6 +1241,12 @@ void StreamBehindLoadingFrameEnd()
         g.updateUs += NowUs() - t0;
         ++g.updates;
     }
+}
+
+void StreamBehindLoadingFrameEnd()
+{
+    StreamBehindLoadingFrameEndInner();
+    LoadFastFrameEnd();
 }
 
 void LogStreamBehindLoadingStats()
@@ -1192,6 +1391,34 @@ bool DrawBehindLoadingSelfTest(char* err, size_t n)
     g.drawLcd = nullptr;
     g.drawOnly = false;
     return ok;
+}
+
+// Self-test: verifies late (!beforeGameCode) fast-travel installation refuses the cross-word 5-byte code rewrite
+// with zero writes and leaves g.ftHandler null.
+bool StreamBehindLoadingTestFastTravelLate()
+{
+    const FastTravelDelayFn savedFt = g.ftHandler;
+    static int writeCalls = 0;
+    writeCalls = 0;
+    auto writeForbidden = +[](void*, std::span<const uint8_t>) -> bool {
+        ++writeCalls;
+        return false;
+    };
+    alignas(16) uint8_t fakeThunk[0x100]{};
+    // Place kFastTravelCall (0x6E) so fakeThunk + 0x6E straddles an 8-byte boundary (0x6E..0x72), matching EXE 468AD5E.
+    static constexpr uint8_t kOrigCall[5] = {0xE8, 0xCD, 0xDA, 0x28, 0x00};
+    memcpy(fakeThunk + kFastTravelCall, kOrigCall, 5);
+    uint8_t fakeStub[16]{};
+    uint8_t fakeTarget[16]{};
+
+    g.ftHandler = nullptr;
+    rollback::RollbackOps ops{};
+    ops.writeCode = writeForbidden;
+    const bool lateOk = InstallFastTravelThunkPatch(/*beforeGameCode=*/false, fakeThunk, fakeTarget, fakeStub, ops);
+    const bool untouched = (memcmp(fakeThunk + kFastTravelCall, kOrigCall, 5) == 0);
+    const bool pass = !lateOk && writeCalls == 0 && untouched && g.ftHandler == nullptr;
+    g.ftHandler = savedFt;
+    return pass;
 }
 
 }  // namespace opf

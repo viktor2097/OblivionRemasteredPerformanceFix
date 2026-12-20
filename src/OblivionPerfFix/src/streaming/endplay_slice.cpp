@@ -42,6 +42,7 @@
 // != 0 (lab: always), then live. Chained after BodyRemovalSpread's stub on the same call (both in the lab and the public
 // build); any other target there, or a site / loop that does not match, installs nothing (log line).
 #include "common.h"
+#include "rollback_safe.h"
 
 #include <atomic>
 
@@ -270,17 +271,22 @@ bool InstallStreamOutEndPlaySlice(bool beforeGameCode, int key)
     memcpy(mem, jmpAbs, sizeof jmpAbs);
     memcpy(mem + sizeof jmpAbs, &hook, sizeof hook);
     const int64_t d = mem - (f.site + 5);
-    if (d != static_cast<int32_t>(d)) { Log("[endplayslice] StreamOutEndPlaySlice not installed: stub out of reach"); return false; }
-    DWORD old;
-    VirtualProtect(mem, 16, PAGE_EXECUTE_READ, &old);
-    FlushInstructionCache(GetCurrentProcess(), mem, 16);
+    if (d != static_cast<int32_t>(d)) { FreeOwnCode(mem); Log("[endplayslice] StreamOutEndPlaySlice not installed: stub out of reach"); return false; }
+    if (!rollback::SealExecMemoryOrFree(mem, 16, "endplayslice")) {
+        Log("[endplayslice] StreamOutEndPlaySlice not installed: could not make stub executable");
+        return false;
+    }
     g_next = reinterpret_cast<UnregFn>(f.current);
     g_route = reinterpret_cast<RouteFn>(f.route);
     g_dataOff = f.dataOff;
     g_numOff = f.numOff;
     g_gran = key;
     const int32_t rel = static_cast<int32_t>(d);
-    if (!WriteCode(f.site + 1, std::span<const uint8_t>(reinterpret_cast<const uint8_t*>(&rel), 4))) {
+    const rollback::PatchSite site = rollback::PatchSite::MakeCode(f.site + 1, &rel, 4);
+    const rollback::RollbackOutcome outcome =
+        rollback::ApplyPatchTransaction(std::span<const rollback::PatchSite>(&site, 1), mem, {}, /*liveExposed=*/false, "endplayslice");
+    if (!outcome.applied) {
+        if (outcome.canClearOriginals) g_next = nullptr;
         Log("[endplayslice] StreamOutEndPlaySlice not installed: could not patch the call");
         return false;
     }

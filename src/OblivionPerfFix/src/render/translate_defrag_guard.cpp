@@ -121,28 +121,34 @@ void SetPoolDefragPaused(bool paused)
     if (!g_defrag) return;
     if (g_paused.load() == paused) {
         // The engine sets the variable from Engine.ini ([SystemSettings]) after we paused it at start-up: keep that
-        // value as the game's setting and pause again.
-        const LONG now = *g_defrag;
-        if (paused && now != 0) {
-            g_defragOriginal = now;
-            InterlockedExchange(g_defrag, 0);
-            Log("[rdg] D3D12 buffer pool defragmentation was set to %ld by the game's settings: paused again", now);
+        // value as the game's setting, pause again, and start a fresh pause interval for any in-flight defrag pass.
+        if (paused && *g_defrag != 0) {
+            const LONG prev = InterlockedExchange(g_defrag, 0);
+            if (prev != 0) {
+                g_defragOriginal = prev;
+                g_pausedAtMs.store(NowMs());
+                Log("[rdg] D3D12 buffer pool defragmentation was set to %ld by the game's settings: paused again", prev);
+            }
         }
         return;
     }
     if (paused) {
         g_defragOriginal = InterlockedExchange(g_defrag, 0);  // the game's setting now (it may have changed since)
-        g_pausedAtMs = NowMs();
+        g_pausedAtMs.store(NowMs());
+        g_paused.store(true);
     } else {
+        g_paused.store(false);
         InterlockedExchange(g_defrag, g_defragOriginal);
     }
-    g_paused = paused;
     Log("[rdg] D3D12 buffer pool defragmentation %s", paused ? "paused (parallel translate on)" : "back to the game's setting");
 }
 
 bool PoolDefragPausedFor(int ms)
 {
-    return g_defrag && g_paused.load() && NowMs() - g_pausedAtMs.load() >= ms;
+    if (!g_defrag || !g_paused.load() || *g_defrag != 0) return false;
+    const LONGLONG now = NowMs();
+    const LONGLONG since = g_pausedAtMs.load();
+    return now >= since && now - since >= ms;
 }
 
 bool PoolDefragSwitchFound() { return g_defrag != nullptr; }

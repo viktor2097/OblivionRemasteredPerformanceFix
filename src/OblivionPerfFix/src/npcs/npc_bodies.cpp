@@ -37,6 +37,7 @@
 // Key: [Fixes] NpcBodiesOneLock 0 off / 1 on (default): the call is redirected at start-up when it is on (lab builds:
 // always), then the key is live.
 #include "common.h"
+#include "rollback_safe.h"
 
 #include <atomic>
 #include <cstring>
@@ -216,14 +217,22 @@ bool InstallNpcBodiesOneLock(bool beforeGameCode)
     void* hook = reinterpret_cast<void*>(&IpaHook);
     memcpy(stub, jmpAbs, sizeof jmpAbs);
     memcpy(stub + sizeof jmpAbs, &hook, sizeof hook);
-    DWORD old;
-    VirtualProtect(stub, 16, PAGE_EXECUTE_READ, &old);
-    FlushInstructionCache(GetCurrentProcess(), stub, 16);
     const int64_t rel = stub - (site + 5);
-    if (rel != static_cast<int32_t>(rel)) return Fail("stub out of reach");
+    if (rel != static_cast<int32_t>(rel)) {
+        FreeOwnCode(stub);
+        return Fail("stub out of reach");
+    }
+    if (!rollback::SealExecMemoryOrFree(stub, 16, "npcbodies"))
+        return Fail("could not make stub executable");
     const int32_t rel32 = static_cast<int32_t>(rel);
     g_orig = fn;
-    if (!WriteCode(site + 1, std::span<const uint8_t>(reinterpret_cast<const uint8_t*>(&rel32), 4))) return Fail("could not redirect the call");
+    const rollback::PatchSite patchSite = rollback::PatchSite::MakeCode(site + 1, &rel32, 4);
+    const rollback::RollbackOutcome outcome =
+        rollback::ApplyPatchTransaction(std::span<const rollback::PatchSite>(&patchSite, 1), stub, {}, /*liveExposed=*/false, "npcbodies");
+    if (!outcome.applied) {
+        if (outcome.canClearOriginals) g_orig = nullptr;
+        return Fail("could not redirect the call");
+    }
     g_site = site;
     g_installed = true;
     Log("[npcbodies] installed: InitArticulated's InstantiatePhysicsAsset_Internal call exe+0x%X -> exe+0x%X (call tree pinned to "

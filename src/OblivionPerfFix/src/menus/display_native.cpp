@@ -23,6 +23,7 @@
 // What changes: the resolution lists and the borderless value the Graphics page shows (and so what the player can pick).
 // Nothing else. Installed at start-up only, on in the shipped ini.
 #include "common.h"
+#include "../core/rollback_safe.h"
 
 #include <atomic>
 #include <cstring>
@@ -316,20 +317,6 @@ void GetMonitorsInfoHook(void* monitors)
     g_hookTicks.fetch_add(Qpc() - t0, std::memory_order_relaxed);
 }
 
-uint8_t* JumpStub(const void* target)
-{
-    uint8_t* const stub = AllocNearGame(32);
-    if (!stub) return nullptr;
-    memset(stub, 0xCC, 32);
-    const uint8_t jmp[6] = {0xFF, 0x25, 0, 0, 0, 0};  // jmp [rip+0]; dq target
-    memcpy(stub, jmp, sizeof jmp);
-    memcpy(stub + 6, &target, 8);
-    DWORD old;
-    if (!VirtualProtect(stub, 32, PAGE_EXECUTE_READ, &old)) return nullptr;
-    FlushInstructionCache(GetCurrentProcess(), stub, 32);
-    return stub;
-}
-
 }  // namespace
 
 bool FindDisplayNative(DisplayNativeInfoOut* out)
@@ -356,16 +343,32 @@ bool InstallMonitorNativeFromWindows()
     DisplayNativeInfoOut i{};
     FindDisplayNative(&i);
     if (!i.callSite) return Fail("MonitorNativeFromWindows", "RebuildDisplayMetrics' GetMonitorsInfo call not found");
-    uint8_t* const stub = JumpStub(reinterpret_cast<const void*>(&GetMonitorsInfoHook));
+    uint8_t* const stub = AllocNearGame(32);
     if (!stub) return Fail("MonitorNativeFromWindows", "no memory near the game's code");
     const int64_t rel = stub - (i.callSite + 5);
-    if (rel != static_cast<int32_t>(rel)) return Fail("MonitorNativeFromWindows", "the stub is out of reach");
+    if (rel != static_cast<int32_t>(rel)) {
+        FreeOwnCode(stub);
+        return Fail("MonitorNativeFromWindows", "the stub is out of reach");
+    }
+    memset(stub, 0xCC, 32);
+    const uint8_t jmp[6] = {0xFF, 0x25, 0, 0, 0, 0};  // jmp [rip+0]; dq target
+    const void* const target = reinterpret_cast<const void*>(&GetMonitorsInfoHook);
+    memcpy(stub, jmp, sizeof jmp);
+    memcpy(stub + 6, &target, 8);
+    if (!rollback::SealExecMemoryOrFree(stub, 32, "display"))
+        return Fail("MonitorNativeFromWindows", "could not make the stub executable");
     Api();  // the Windows functions MonitorNativeCache uses, before the first redirected call
     g_getMonitorsInfo = reinterpret_cast<GetMonitorsInfoFn>(i.getMonitorsInfo);
     uint8_t patch[5] = {0xE8, 0, 0, 0, 0};
     const int32_t rel32 = static_cast<int32_t>(rel);
     memcpy(patch + 1, &rel32, 4);
-    if (!WriteCode(i.callSite, patch)) return Fail("MonitorNativeFromWindows", "the call could not be redirected");
+    const rollback::PatchSite site = rollback::PatchSite::MakeCode(i.callSite, patch, sizeof patch);
+    const rollback::RollbackOutcome ro = rollback::ApplyPatchTransaction(
+        std::span<const rollback::PatchSite>(&site, 1), stub, {}, CurrentLoadStage() == LoadStage::Late, "display");
+    if (!ro.applied) {
+        if (ro.canClearOriginals) g_getMonitorsInfo = nullptr;
+        return Fail("MonitorNativeFromWindows", "the call could not be redirected");
+    }
     g_callSite = i.callSite;
     g_nativeInstalled = true;
     Log("[display] MonitorNativeFromWindows: GetMonitorsInfo's call exe+0x%llX redirected (GetMonitorsInfo exe+0x%llX): monitors' "
@@ -387,7 +390,10 @@ bool InstallFullscreenAllResolutions()
     uint8_t patch[6] = {0xE9, 0, 0, 0, 0, 0x90};
     const int32_t rel32 = static_cast<int32_t>(rel);
     memcpy(patch + 1, &rel32, 4);
-    if (!WriteCode(i.filterJump, patch)) return Fail("FullscreenAllResolutions", "the filter could not be patched");
+    const rollback::PatchSite site = rollback::PatchSite::MakeCode(i.filterJump, patch, sizeof patch);
+    const rollback::RollbackOutcome ro = rollback::ApplyPatchTransaction(
+        std::span<const rollback::PatchSite>(&site, 1), nullptr, {}, CurrentLoadStage() == LoadStage::Late, "display");
+    if (!ro.applied) return Fail("FullscreenAllResolutions", "the filter could not be patched");
     g_filter = i.filterJump;
     g_allInstalled = true;
     Log("[display] FullscreenAllResolutions: the fullscreen resolution filter at exe+0x%llX skipped: every mode of the monitor is "

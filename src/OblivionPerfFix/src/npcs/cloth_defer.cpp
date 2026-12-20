@@ -59,6 +59,7 @@
 //     (bRenderTransformDirty); jmp MarkForNeededEndOfFrameUpdate (exe+0x2FE78A0: bNeverNeedsRenderUpdate test first).
 //     Called, not patched.
 #include "common.h"
+#include "rollback_safe.h"
 
 #include <algorithm>
 #include <atomic>
@@ -423,20 +424,17 @@ bool InstallClothBuildDefer(bool beforeGameCode)
 
     g_region = AllocNearGame(256);
     if (!g_region) return Fail("no memory near the game for the trampolines");
-    // From here on a failure puts back what was written and gives the region back (nothing points at it then)
-    uint8_t suspBefore[5], enabledBefore[5];
-    memcpy(suspBefore, g_suspendedCall, sizeof suspBefore);
-    memcpy(enabledBefore, g_enabledThunk, sizeof enabledBefore);
-    void* const slotBefore = *g_unregSlot;
-    int written = 0;   // 1 = the suspended call, 2 = and the enabled thunk, 3 = and OnUnregister's slot
-    auto undo = [&](const char* why) {
-        if (written >= 3) WritePointer(g_unregSlot, slotBefore);
-        if (written >= 2) WriteCode(g_enabledThunk, enabledBefore);
-        if (written >= 1) WriteCode(g_suspendedCall, suspBefore);
+    auto failUnpublished = [&](const char* why) {
         FreeOwnCode(g_region);
         g_region = nullptr;
         return Fail(why);
     };
+    auto rel = [](const uint8_t* to, const uint8_t* insn) { return static_cast<int64_t>(to - (insn + 5)); };
+    const int64_t relEntry = rel(g_region + 32, recreate), relSusp = rel(g_region + 96, g_suspendedCall),
+                  relEn = rel(g_region + 160, g_enabledThunk);
+    if (relEntry != static_cast<int32_t>(relEntry) || relSusp != static_cast<int32_t>(relSusp) ||
+        relEn != static_cast<int32_t>(relEn))
+        return failUnpublished("trampolines out of reach");
     // [0] trampoline: the 6 prologue bytes + jmp [rip] -> recreate+6; [32] jmp [rip] -> RecreateHook; [96] -> SuspendedHook;
     // [128] trampoline: execIsSimulationEnabled's 5 prologue bytes + jmp [rip] -> +5; [160] -> EnabledHook
     const uint8_t jmpAbs[6] = {0xFF, 0x25, 0, 0, 0, 0};
@@ -455,32 +453,43 @@ bool InstallClothBuildDefer(bool beforeGameCode)
         memcpy(g_region + hookAt[i], jmpAbs, 6);
         memcpy(g_region + hookAt[i] + 6, &hooks[i], 8);
     }
-    DWORD old;
-    if (!VirtualProtect(g_region, 256, PAGE_EXECUTE_READ, &old)) return undo("trampoline protection");
-    FlushInstructionCache(GetCurrentProcess(), g_region, 256);
-    auto rel = [](const uint8_t* to, const uint8_t* insn) { return static_cast<int64_t>(to - (insn + 5)); };
-    const int64_t relEntry = rel(g_region + 32, recreate), relSusp = rel(g_region + 96, g_suspendedCall),
-                  relEn = rel(g_region + 160, g_enabledThunk);
-    if (relEntry != static_cast<int32_t>(relEntry) || relSusp != static_cast<int32_t>(relSusp) ||
-        relEn != static_cast<int32_t>(relEn))
-        return undo("trampolines out of reach");
+    if (!rollback::SealExecMemoryOrFree(g_region, 256, "clothdefer")) {
+        g_region = nullptr;
+        return Fail("trampoline protection");
+    }
     g_recreateOrig = reinterpret_cast<RecreateFn>(g_region);
     g_enabledOrig = reinterpret_cast<ThunkFn>(g_region + 128);
     g_unregOrig = reinterpret_cast<UnregisterFn>(*g_unregSlot);   // the game's OnUnregister, or ClothRegisterLite's hook of it
-    auto rel32 = [](uint8_t op, int64_t r) {
-        std::vector<uint8_t> b(5, op);
+    auto makeRel5 = [](uint8_t* at, uint8_t op, int64_t r) {
+        uint8_t b[5]{op};
         const int32_t r32 = static_cast<int32_t>(r);
-        memcpy(b.data() + 1, &r32, 4);
-        return b;
+        memcpy(b + 1, &r32, 4);
+        return rollback::PatchSite::MakeCode(at, b, 5);
     };
     // the readers and OnUnregister first: a waiting build can only exist once the entry detour is in
-    if (!WriteCode(g_suspendedCall, rel32(0xE8, relSusp))) return undo("execIsSimulationSuspended's call patch failed");
-    written = 1;
-    if (!WriteCode(g_enabledThunk, rel32(0xE9, relEn))) return undo("execIsSimulationEnabled patch failed");
-    written = 2;
-    if (!WritePointer(g_unregSlot, reinterpret_cast<void*>(&UnregisterHook))) return undo("OnUnregister slot patch failed");
-    written = 3;
-    if (!WriteCode(recreate, rel32(0xE9, relEntry))) return undo("entry patch failed");
+    const rollback::PatchSite sites[4] = {
+        makeRel5(g_suspendedCall, 0xE8, relSusp),
+        makeRel5(g_enabledThunk, 0xE9, relEn),
+        rollback::PatchSite::MakePointer(g_unregSlot, reinterpret_cast<void*>(&UnregisterHook)),
+        makeRel5(recreate, 0xE9, relEntry),
+    };
+    const rollback::RollbackOutcome outcome = rollback::ApplyPatchTransaction(
+        sites, g_region, {}, /*liveExposed=*/!beforeGameCode, "clothdefer");
+    if (!outcome.applied) {
+        if (outcome.canClearOriginals) {
+            g_recreateOrig = nullptr;
+            g_enabledOrig = nullptr;
+            g_unregOrig = nullptr;
+            g_region = nullptr;
+        }
+        static const char* const kFailWhy[4] = {
+            "execIsSimulationSuspended's call patch failed",
+            "execIsSimulationEnabled patch failed",
+            "OnUnregister slot patch failed",
+            "entry patch failed",
+        };
+        return Fail(outcome.failedSite < 4 ? kFailWhy[outcome.failedSite] : "patch failed");
+    }
     g_recreateSite = recreate;
     g_installed = true;
     Log("[clothdefer] RecreateClothSimulationProxy exe+0x%X, OnUnregister slot exe+0x%X%s, execIsSimulationSuspended's call "
@@ -532,12 +541,17 @@ uint64_t ClothDeferFrame(uint64_t frame, bool flushAll, uint64_t spentUs, uint64
         else if (!StillDistant(owner)) why = kSeen;
         else if (age >= 2 * kForceFrames) why = kLag;   // the hard bound: whatever the frame holds
         else if (frame - last >= quiet || age >= kForceFrames) {
-            // due: as the frame's first unit, or inside the budget (which grows with the wait, as pacing's does), one
-            // build after another, so builds that came due together still spread over frames
-            const uint64_t scale = 1 + (age > kScaleFrom ? (age - kScaleFrom + 3) / 4 : 0);
+            // due: before kForceFrames, never stack onto a frame that already ran an NPC unit, cloth build, or burned
+            // its budget in pair_ms; wait 1-2 frames for a calm frame. At age >= kForceFrames, grow the budget with
+            // wait time so queued builds still drain cleanly well before the 2*kForceFrames hard bound.
             const uint64_t spent = spentUs + used;
-            if ((!unitsRan && ran == 0) || spent + static_cast<uint64_t>(g_estUs) <= budgetUs * scale)
-                why = frame - last >= quiet ? kQuiet : kLag;
+            if (age < kForceFrames) {
+                if (!unitsRan && ran == 0 && spent < budgetUs) why = kQuiet;
+            } else {
+                const uint64_t scale = 1 + (age > kScaleFrom ? (age - kScaleFrom + 3) / 4 : 0);
+                if ((!unitsRan && ran == 0) || spent + static_cast<uint64_t>(g_estUs) <= budgetUs * scale)
+                    why = frame - last >= quiet ? kQuiet : kLag;
+            }
         }
         if (why < 0) continue;
         uint8_t* const comp = const_cast<uint8_t*>(c);

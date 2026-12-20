@@ -44,6 +44,7 @@
 // AddToWorld detour is installed by BodyAddProbe (both on), its hook calls StreamGranBeforeAdd instead.)
 // The monitor thread only passes the key (SetStreamRegisterGranularity); all reads and writes are on the game thread.
 #include "common.h"
+#include "rollback_safe.h"
 
 #include <algorithm>
 #include <atomic>
@@ -257,6 +258,53 @@ uint64_t AddHook(uint64_t world, uint64_t level, uint64_t xform, uint64_t a4, ui
     return r;
 }
 
+bool InstallAddToWorldDetour(uint8_t* fn, const rollback::RollbackOps& ops, rollback::RollbackOutcome* outRo = nullptr)
+{
+    const Pattern pro = ParsePattern(kAddPrologue);
+    const size_t n = pro.bytes.size();
+    uint8_t* const slot = AllocNearGame(96);
+    if (!slot) {
+        Log("[streamgran] no memory near the game's code: not installed");
+        return false;
+    }
+    const int64_t rel = (slot + 64) - (fn + 5);
+    if (rel != static_cast<int32_t>(rel)) {
+        const auto freeFn = ops.freeCode ? ops.freeCode : &FreeOwnCode;
+        (void)freeFn(slot);
+        Log("[streamgran] the hook is out of reach: not installed");
+        return false;
+    }
+    // Trampoline: first n leaf bytes (mov rax,rsp; mov [rax+10h],rbx — zero RSP change), then jump back; at +64 jump to hook.
+    const uint8_t jmpAbs[6] = {0xFF, 0x25, 0, 0, 0, 0};
+    uint8_t* const resume = fn + n;
+    void* const hook = reinterpret_cast<void*>(&AddHook);
+    memcpy(slot, fn, n);
+    memcpy(slot + n, jmpAbs, 6);
+    memcpy(slot + n + 6, &resume, 8);
+    memcpy(slot + 64, jmpAbs, 6);
+    memcpy(slot + 64 + 6, &hook, 8);
+    if (!rollback::SealExecMemoryOrFree(slot, 96, "streamgran", ops)) {
+        return false;
+    }
+    // Publish trampoline pointer BEFORE patching fn so a surviving redirect always has a valid callback.
+    g_add = reinterpret_cast<Fn8>(slot);
+    uint8_t code[8];
+    memset(code, 0x90, sizeof code);
+    code[0] = 0xE9;
+    const int32_t rel32 = static_cast<int32_t>(rel);
+    memcpy(code + 1, &rel32, 4);
+    const rollback::PatchSite site = rollback::PatchSite::MakeCode(fn, code, n);
+    const rollback::RollbackOutcome ro = rollback::ApplyPatchTransaction(
+        std::span<const rollback::PatchSite>(&site, 1), slot, {}, /*liveExposed=*/false, "streamgran", ops);
+    if (outRo) *outRo = ro;
+    if (!ro.applied) {
+        if (ro.canClearOriginals) g_add = nullptr;
+        Log("[streamgran] patch failed (restored=%d): not installed", ro.allRestored ? 1 : 0);
+        return false;
+    }
+    return true;
+}
+
 }  // namespace
 
 int32_t* FindStreamRegisterGranularityVar()
@@ -334,31 +382,7 @@ bool InstallStreamRegisterGranularity(bool beforeGameCode, const uint8_t* probeA
             static_cast<unsigned>(fn - Game().base));
         return true;
     }
-    const Pattern pro = ParsePattern(kAddPrologue);
-    const size_t n = pro.bytes.size();
-    uint8_t* const slot = AllocNearGame(96);
-    if (!slot) { Log("[streamgran] no memory near the game's code: not installed"); return false; }
-    // trampoline: the first n bytes, then a jump back; at +64 the jump to the hook
-    const uint8_t jmpAbs[6] = {0xFF, 0x25, 0, 0, 0, 0};
-    uint8_t* const resume = fn + n;
-    void* const hook = reinterpret_cast<void*>(&AddHook);
-    memcpy(slot, fn, n);
-    memcpy(slot + n, jmpAbs, 6);
-    memcpy(slot + n + 6, &resume, 8);
-    memcpy(slot + 64, jmpAbs, 6);
-    memcpy(slot + 64 + 6, &hook, 8);
-    DWORD old;
-    VirtualProtect(slot, 96, PAGE_EXECUTE_READ, &old);
-    FlushInstructionCache(GetCurrentProcess(), slot, 96);
-    g_add = reinterpret_cast<Fn8>(slot);
-    const int64_t rel = (slot + 64) - (fn + 5);
-    if (rel != static_cast<int32_t>(rel)) { Log("[streamgran] the hook is out of reach: not installed"); return false; }
-    uint8_t code[8];
-    memset(code, 0x90, sizeof code);
-    code[0] = 0xE9;
-    const int32_t rel32 = static_cast<int32_t>(rel);
-    memcpy(code + 1, &rel32, 4);
-    if (!WriteCode(fn, std::span<const uint8_t>(code, n))) { Log("[streamgran] patch failed: not installed"); return false; }
+    if (!InstallAddToWorldDetour(fn, rollback::RollbackOps{})) return false;
     g_active = true;
     Log("[streamgran] StreamRegisterGranularity: AddToWorld hooked (exe+0x%X); the game's 10 while the loading mode's time "
         "limit (>= %.0f ms) is set", static_cast<unsigned>(fn - Game().base), kLoadingLimitMs);
@@ -847,6 +871,118 @@ void StreamGranTestSetup(void* gran, void* limit)
     g_loading = false;
     g_key.store(0);
     g_loggedKey = 0;
+}
+
+// Self-test: exercises real InstallAddToWorldDetour RX/flush fail-closed behavior, verified rollback, and torn-code policy.
+const char* StreamGranularityTestRollback()
+{
+    const Fn8 savedAdd = g_add;
+    struct SgMock {
+        bool failProtect = false;
+        bool failFlush = false;
+        bool failWrite = false;
+        bool tearPartial = false;
+        bool failRestore = false;
+        int writeCalls = 0;
+        int freeCalls = 0;
+        int tornCalls = 0;
+    };
+    static SgMock* s_m = nullptr;
+    auto protFn = +[](void* a, size_t sz, DWORD p, DWORD* old) -> BOOL {
+        if (s_m && s_m->failProtect) return FALSE;
+        return VirtualProtect(a, sz, p, old);
+    };
+    auto flushFn = +[](HANDLE h, const void* a, size_t sz) -> BOOL {
+        if (s_m && s_m->failFlush) return FALSE;
+        return FlushInstructionCache(h, a, sz);
+    };
+    auto freeFn = +[](void* b) -> BOOL {
+        if (s_m) ++s_m->freeCalls;
+        return FreeOwnCode(b);
+    };
+    auto tornFn = +[](const char*, const void*, size_t, void*) {
+        if (s_m) ++s_m->tornCalls;
+    };
+    auto writeFn = +[](void* at, std::span<const uint8_t> bytes) -> bool {
+        const int n = s_m ? ++s_m->writeCalls : 0;
+        if (s_m && s_m->failWrite && n == 1) {
+            if (s_m->tearPartial && bytes.size() >= 4) memcpy(at, bytes.data(), 4);
+            return false;
+        }
+        if (s_m && s_m->failRestore && n > 1) return false;
+        memcpy(at, bytes.data(), bytes.size());
+        return true;
+    };
+
+    uint8_t* const fakeFn = AllocNearGame(4096);
+    if (!fakeFn) return "streamgran rollback: alloc failed";
+    static constexpr uint8_t kOrig[7] = {0x48, 0x8B, 0xC4, 0x48, 0x89, 0x58, 0x10};
+    const char* fail = nullptr;
+
+    // 1. VirtualProtect(PAGE_EXECUTE_READ) & FlushInstructionCache failures abort before EXE write, free slot, leave g_add null
+    for (int mode = 0; mode < 2 && !fail; ++mode) {
+        memcpy(fakeFn, kOrig, sizeof kOrig);
+        g_add = nullptr;
+        SgMock m{};
+        m.failProtect = (mode == 0);
+        m.failFlush = (mode == 1);
+        s_m = &m;
+        rollback::RollbackOps ops{};
+        ops.protectMem = protFn;
+        ops.flushCache = flushFn;
+        ops.freeCode = freeFn;
+        ops.writeCode = writeFn;
+        ops.onTornInstruction = tornFn;
+        const bool ok = InstallAddToWorldDetour(fakeFn, ops);
+        s_m = nullptr;
+        if (ok || g_add != nullptr || m.writeCalls != 0 || m.freeCalls != 1 || memcmp(fakeFn, kOrig, sizeof kOrig) != 0)
+            fail = "streamgran rollback: RX/flush failure must abort before EXE write, free slot, and keep g_add null";
+    }
+
+    // 2. Partial tear + clean restore recovers original 7 bytes, frees slot, clears g_add
+    if (!fail) {
+        memcpy(fakeFn, kOrig, sizeof kOrig);
+        g_add = nullptr;
+        SgMock m{};
+        m.failWrite = true;
+        m.tearPartial = true;
+        s_m = &m;
+        rollback::RollbackOps ops{};
+        ops.freeCode = freeFn;
+        ops.writeCode = writeFn;
+        ops.onTornInstruction = tornFn;
+        rollback::RollbackOutcome ro{};
+        const bool ok = InstallAddToWorldDetour(fakeFn, ops, &ro);
+        s_m = nullptr;
+        if (ok || !ro.allRestored || !ro.codeFreed || !ro.canClearOriginals || g_add != nullptr ||
+            m.freeCalls != 1 || m.tornCalls != 0 || memcmp(fakeFn, kOrig, sizeof kOrig) != 0)
+            fail = "streamgran rollback: clean restore must recover prologue, clear g_add, and free slot";
+    }
+
+    // 3. Partial tear + failed restore triggers onTornInstruction and retains slot + g_add
+    if (!fail) {
+        memcpy(fakeFn, kOrig, sizeof kOrig);
+        g_add = nullptr;
+        SgMock m{};
+        m.failWrite = true;
+        m.tearPartial = true;
+        m.failRestore = true;
+        s_m = &m;
+        rollback::RollbackOps ops{};
+        ops.freeCode = freeFn;
+        ops.writeCode = writeFn;
+        ops.onTornInstruction = tornFn;
+        rollback::RollbackOutcome ro{};
+        const bool ok = InstallAddToWorldDetour(fakeFn, ops, &ro);
+        s_m = nullptr;
+        if (ok || ro.allRestored || !ro.tornInstruction || m.tornCalls != 1 || m.freeCalls != 0 || g_add == nullptr)
+            fail = "streamgran rollback: unrepairable torn prologue must trigger onTornInstruction and retain slot";
+        if (g_add) FreeOwnCode(reinterpret_cast<void*>(g_add));
+    }
+
+    FreeOwnCode(fakeFn);
+    g_add = savedAdd;
+    return fail;
 }
 
 }  // namespace opf

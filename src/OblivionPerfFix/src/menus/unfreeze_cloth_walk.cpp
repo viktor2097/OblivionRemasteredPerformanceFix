@@ -67,6 +67,7 @@
 // game's walk runs; the registry's set is computed beside it and every component the walk really changes must be in it: a
 // missing one is logged with its own, its owner's and its mesh's names), UnfreezeWalkProbe = 1 logs a line per restore call.
 #include "common.h"
+#include "rollback_safe.h"
 
 #include <atomic>
 #include <cstdio>
@@ -664,31 +665,31 @@ bool InstallUnfreezeClothSkip(bool beforeGameCode, int mode, bool probe, int car
     if (!g_objArray) return Fail("GUObjectArray not found");
     uint8_t* const region = AllocNearGame(96);
     if (!region) return Fail("no memory near the game's code");
+    uint8_t* const recStub = region + 32;
+    uint8_t* const gateStub = region + 48;
+    uint8_t* const walkStub = region + 72;
+    const int64_t relR = recStub - (s.recreate + 5), relG = gateStub - (s.gate + 5), relW = walkStub - (s.walkCall + 5);
+    if (relR != static_cast<int32_t>(relR) || relG != static_cast<int32_t>(relG) || relW != static_cast<int32_t>(relW)) {
+        FreeOwnCode(region);
+        return Fail("stub out of reach");
+    }
     const uint8_t jmpAbs[6] = {0xFF, 0x25, 0, 0, 0, 0};
     // region+0: the 8 relocated bytes + jmp back; +32: jmp RecreateHook; +48: mov rcx,rax + jmp GateDecide; +72: jmp WalkCallHook
     memcpy(region, s.recreate, 8);
     memcpy(region + 8, jmpAbs, 6);
     uint8_t* const back = s.recreate + 8;
     memcpy(region + 14, &back, 8);
-    uint8_t* const recStub = region + 32;
     memcpy(recStub, jmpAbs, 6);
     void* const rh = reinterpret_cast<void*>(&RecreateHook);
     memcpy(recStub + 6, &rh, 8);
-    uint8_t* const gateStub = region + 48;
     gateStub[0] = 0x48; gateStub[1] = 0x8B; gateStub[2] = 0xC8;  // mov rcx,rax (the world)
     memcpy(gateStub + 3, jmpAbs, 6);
     void* const gh = reinterpret_cast<void*>(&GateDecide);
     memcpy(gateStub + 9, &gh, 8);
-    uint8_t* const walkStub = region + 72;
     memcpy(walkStub, jmpAbs, 6);
     void* const wh = reinterpret_cast<void*>(&WalkCallHook);
     memcpy(walkStub + 6, &wh, 8);
-    DWORD old;
-    if (!VirtualProtect(region, 96, PAGE_EXECUTE_READ, &old)) return Fail("stub protection");
-    FlushInstructionCache(GetCurrentProcess(), region, 96);
-    const int64_t relR = recStub - (s.recreate + 5), relG = gateStub - (s.gate + 5), relW = walkStub - (s.walkCall + 5);
-    if (relR != static_cast<int32_t>(relR) || relG != static_cast<int32_t>(relG) || relW != static_cast<int32_t>(relW))
-        return Fail("stub out of reach");
+    if (!rollback::SealExecMemoryOrFree(region, 96, "unfreeze")) return Fail("stub protection");
     g_recreateOrig = reinterpret_cast<RecreateFn>(region);
     g_getMesh = reinterpret_cast<GetMeshFn>(s.getMesh);
     g_makeWeak = reinterpret_cast<MakeWeakFn>(s.makeWeak);
@@ -713,23 +714,36 @@ bool InstallUnfreezeClothSkip(bool beforeGameCode, int mode, bool probe, int car
     uint8_t jr[5] = {0xE9};
     const int32_t r32 = static_cast<int32_t>(relR);
     memcpy(jr + 1, &r32, 4);
-    if (!WriteCode(s.recreate, jr)) return Fail("RecreateClothingActors patch");
-    g_recreate = s.recreate;
     uint8_t gc[7] = {0xE8, 0, 0, 0, 0, 0x84, 0xC0};  // call stub; test al,al (the game's je follows)
     const int32_t g32 = static_cast<int32_t>(relG);
     memcpy(gc + 1, &g32, 4);
-    if (!WriteCode(s.gate, gc)) return Fail("walk gate patch");  // the entry hook alone only keeps the registry
-    g_gate = s.gate;
-    {   // the walk's call (UnfreezeClothCarry / CreateAheadMenuKeep decide per component; lab counts)
-        uint8_t wc[5] = {0xE8};
-        const int32_t w32 = static_cast<int32_t>(relW);
-        memcpy(wc + 1, &w32, 4);
-        g_walkPatched = WriteCode(s.walkCall, wc);
-        if (!g_walkPatched) {
-            g_ownerOff = 0;
-            Log("[unfreeze] the walk's call could not be redirected: UnfreezeClothCarry off");
+    uint8_t wc[5] = {0xE8};
+    const int32_t w32 = static_cast<int32_t>(relW);
+    memcpy(wc + 1, &w32, 4);
+    const rollback::PatchSite sites[3] = {
+        rollback::PatchSite::MakeCode(s.recreate, jr, sizeof jr),
+        rollback::PatchSite::MakeCode(s.gate, gc, sizeof gc),
+        rollback::PatchSite::MakeCode(s.walkCall, wc, sizeof wc),
+    };
+    const rollback::RollbackOutcome ro = rollback::ApplyPatchTransaction(
+        sites, region, {}, /*liveExposed=*/!beforeGameCode, "unfreeze");
+    if (!ro.applied) {
+        if (ro.canClearOriginals) {
+            g_recreateOrig = nullptr;
+            g_recreate = nullptr;
+            g_gate = nullptr;
+            g_walkPatched = false;
+        } else {
+            g_mode.store(0);
+            g_carry.store(0);
         }
+        return Fail(ro.failedSite == 0 ? "RecreateClothingActors patch"
+                    : ro.failedSite == 1 ? "walk gate patch"
+                                         : "walk call patch");
     }
+    g_recreate = s.recreate;
+    g_gate = s.gate;
+    g_walkPatched = true;
     // UnfreezeClothCarry needs its reads, the walk's call and the fade-to-game hook (a loading screen's end: no carry at that
     // unfreeze); the hook is put in when the key is first on (here or live)
     if (carry) {

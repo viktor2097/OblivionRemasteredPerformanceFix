@@ -85,6 +85,7 @@ struct Config {
     bool atmosphereDirtyFilter = true; // AtmosphereDirtyFilter
     bool atmosphereLightFastPath = true; // AtmosphereLightFastPath (light fast path; needs AtmosphereDirtyFilter)
     bool atmosphereLightCloudPath = true; // AtmosphereLightFastPath: the sun's/moon's cloud values into their render proxy
+    bool atmosphereSkyChoiceSmart = true; // AtmosphereSkyChoiceSmart: only rebuild contested atmosphere lights when brightest winner changes
     int rdgParallelTranslate = 2;      // RdgParallelTranslate: translate all RDG pass sets on worker threads (1 on, 0 off, 2 auto = on unless
                                        // the GPU has less than 9.5 GB: there video memory is the limit)
     bool rdgFrameFence = true;         // not in the shipped ini: RdgParallelTranslate orders each frame's start before its translates, so
@@ -93,7 +94,8 @@ struct Config {
     int viewRenameGuard = 1;           // ViewRenameGuard: view creation vs pool defragmentation (UE-217692), installed at
                                        // start-up; 0 off, 1 on (lab: 2 count only, 3 repair counter UAVs too)
     int rdgSubmitBatch = 32;           // RdgSubmitBatch: command lists per GPU submission while parallel translate is on (0 = off)
-    int rdgSubmitMaxAgeUs = 1000;      // not in the shipped ini: longest time a command list is held back
+    int rdgSubmitMaxAgeUs = 6000;      // not in the shipped ini: safety holdback cap (Two-Wave kicks off GPU via wave1Target on RHIThread)
+    bool rdgSubmitBatchAlways = true;  // RdgSubmitBatchAlways: keep batching even when RdgParallelTranslate is off
     int rdgSubmitBatchMacOff = 1;      // RdgSubmitBatchMacOff (S-128): 1 = RdgSubmitBatch acts as 0 under Wine on a Mac (or an unknown
                                        // host); start-up only. Public default 0 until release prep
     bool clothConfigCache = true;      // ClothConfigCache: skip the per-frame cloth config copy when nothing changed
@@ -476,6 +478,17 @@ struct Config {
     bool waterCaptureFsrSkip = true;   // WaterCaptureFsrSkip: render/water_info.cpp, no FSR3 pre-alpha copy in water-info renderers
     bool waterCaptureNoRhiFlush = true;  // WaterCaptureNoRhiFlush: water-info renderers skip the RHI-thread flush
     bool waterCaptureNoOcclusionWait = true;  // WaterCaptureNoOcclusionWait: water-info renderers skip the occlusion-fence wait
+    int vtPrimitiveScan = 1;        // Default on (matches config.cpp); live toggleable.
+    int vtPageLookup = 1;           // Default on (matches config.cpp); live toggleable.
+    int rdgBufferPoolHoldFrames = 0; // 0=stock 30 frames, >=30 overrides TickPoolElements age (live)
+    int rvtDeferredInstanceCull = 0; // 1=batched FInstanceCullingManager in RenderPages (live)
+    int rvtLandTrimMode = 0;         // 0=off, 1=probe, 2=trim+1quad, 3=trim+drop0 (live)
+    int gpuDefaultCvars = 1;         // universal zero-visual-loss GPU/RDG/Nanite/VSM defaults via IConsoleManager (0=off, 1=on; respects Engine.ini) (start-up/live)
+    int primTransformDedup = 2;      // FScene::UpdatePrimitiveTransform dedup (0=off, 1=measure only, 2=skip bit-identical unchanged transforms+bounds) (live)
+    int chaosQueryFast = 1;          // SIMD TAABBTree::OverlapFast, Sweep & Raycast traversal (0=off, 1=on) (live)
+    int stateCondFast = 1;           // direct native dispatch for UVStateCondition::CheckCondition (0=off, 1=on, 2=verify) (live)
+    int waterCaptureSharedVT = 0;
+    int waterCaptureNoDecals = 0;      // Local experiment. Requires opt-in at startup.
     int waterCaptureFastMeshScan = 1;  // WaterCaptureFastMeshScan: FEnableWaterInfoMeshesScoped scans the packed component ids
                                        // (1; lab: 2 = and checks against the stock scan; the public build reads 2 as 1).
                                        // The four water keys: installed at start-up (version.dll route) when any is on, then live
@@ -562,6 +575,12 @@ struct Config {
     int psoPrecompileColdQueue = 1000;   // PsoPrecompileColdQueue: once this many pipelines wait (a cold driver cache), the game's own
                                          // pace for the rest of the precompile (0 = no cold-cache guard at all: no queue,
                                          // driver-thread or 60 s limit; live)
+    int psoPrecompileLoadingBatch = 400; // PsoPrecompileLoadingBatch: warm-cache PSO BatchSize behind opaque loading screens (0 = off; live)
+    bool loadFastPsoWatchdog = true;     // LoadFastPsoWatchdog: fix stuck 5.0 s PSO watchdog after precompile finishes (live)
+    bool loadFastReadinessGate = true;   // LoadFastReadinessGate: quiescence-driven readiness fade gate (exact mip + WP + Chaos check; live)
+    bool loadFastKeepTextures = true;    // LoadFastKeepTextures: skip PoolSize=1 + 2 GB eviction when VRAM >= 2 GB free & tighten 10->1 ms drain sleep (live)
+    bool loadFastSkipStaleBarrier = true;// LoadFastSkipStaleBarrier: skip stale WP Barrier #1 before Reverse_Post_Seamless on L_Tamriel (live)
+    bool loadFastInterleaveFlush = true; // LoadFastInterleaveFlush: interleave ProcessAsyncLoading with UpdateLevelStreaming inside FlushLevelStreaming (live)
     bool psoPrecompileFastInGameMenus = false;  // PsoPrecompileFastInGameMenus: also Fast in menus once play has started
                                          // (inventory, map, dialogue, pause); 0 = the game's pace there (live)
     int physicsPushParallel = 1;       // PhysicsPushParallel: the physics side of the push of new static bodies: 0 off, 1 batch creation +
@@ -754,6 +773,7 @@ struct Config {
                                        // menus/map_spread.cpp, an open on the local map page: its markers wait while the game sets
                                        // up the other map and are built once, not twice; needs MapPopupSpread with 1 + 4 + 16
                                        // (the second part also MapLocalCaptureLazy or MapLocalCaptureOnce at the start); live
+    int earlierDoorCheck = 0;          // 1 = ask the game sooner. Requires StreamBehindLoadingScreen and the standard freeze.
     int drawBehindLoading = 3;         // DrawBehindLoadingScreen (loadreveal; public 1.3.0): the still-frozen world is drawn for
                                        // this many frames behind the opaque loading screen from StreamBehindLoadingScreen's
                                        // start (no unfreeze, no gate hold; 0 off, 2..10; live; needs StreamBehindLoadingScreen,
@@ -950,6 +970,12 @@ int NavLinkFastTestOriginal(void* nav, const double* va, const double* vb, void*
                             void* cons);  // self-test only
 int NavLinkFastTestSkip(const uint8_t* tile, const uint8_t* target, int side);  // self-test only: 0 = the call is made
 uint8_t* NavLinkFastTestSite(int which);   // self-test only: -1 the findConnectingPolys call, 0-3 addTile's connectExtLinks calls
+bool NavLinkFastTestCoordsUnit();          // self-test
+bool NavLinkFastTestUnconnectOffMeshUnit(); // self-test
+// ---- streaming/io_cell_flush.cpp (IoCellFlush) ----
+bool InstallIoCellFlush(bool beforeGameCode);
+void LogIoCellFlushStats();
+bool IoCellFlushTestUnit();
 // ---- framegen/frame_cap_start.cpp (FrameRateLimitAtStart, game bug) ----
 bool FindFrameCapStart();
 uint8_t* AltarCommandSetter();  // Altar's command setter, bool (const {FString name, FString value}*, bool force); nullptr if not found
@@ -969,6 +995,33 @@ void SetWaterCaptureFsrSkip(bool on);
 void SetWaterCaptureNoRhiFlush(bool on);
 void SetWaterCaptureNoOcclusionWait(bool on);
 void SetWaterCaptureFastMeshScan(int mode);
+bool InstallVtPageLookup(bool beforeGameCode, int mode);
+void SetVtPageLookup(int mode);
+bool TestVtPageLookup();
+bool InstallVtPrimitiveScan(bool beforeGameCode, int mode);
+void SetVtPrimitiveScan(int mode);
+bool TestVtPrimitiveScan();
+bool InstallRvtAndRtFast(bool beforeGameCode);
+void SetRvtAndRtFastConfig(int holdFrames, int deferredCull, int landTrimMode, int gpuDefaultCvars, int primTransformDedup);
+void RvtAndRtFastGameThreadTick();
+void LogRvtAndRtFastStats();
+bool InstallChaosQueryFast(bool beforeGameCode);
+void SetChaosQueryFast(int on);
+void LogChaosQueryFastStats();
+bool InstallWaterQuadTreeFast(bool beforeGameCode);
+void LogWaterQuadTreeFastStats();
+bool InstallIsmTransformFast(bool beforeGameCode);
+void LogIsmTransformFastStats();
+bool InstallEndPlayDelegateFast(bool beforeGameCode);
+void LogEndPlayDelegateFastStats();
+bool InstallStateCondFast(bool beforeGameCode);
+void SetStateCondFast(int mode);
+void LogStateCondFastStats();
+bool InstallWaterCaptureSharedVT(bool,int);
+void SetWaterCaptureSharedVT(int);
+void LogWaterPageProbe();
+bool InstallWaterCaptureNoDecals(bool beforeGameCode);
+bool SetWaterCaptureNoDecals(bool on);
 void LogWaterCaptureStats();
 const char* WaterInfoTestScan();
 bool WaterInfoTestOccTrampoline();
@@ -1151,6 +1204,9 @@ BOOL CodeSiteProtect(void* at, size_t size, DWORD* old);
 bool WriteCodeAtomicFits(const void* at, size_t size);
 bool WriteCodeAtomic(void* at, std::span<const uint8_t> bytes);
 uint64_t CodeWriteRetries();  // WriteCode copies retried because the page's protection changed under them
+using MemProtectHookFn = BOOL (*)(void* addr, size_t size, DWORD newProt, DWORD* oldProt);
+using MemFlushHookFn = BOOL (*)(HANDLE proc, const void* addr, size_t size);
+void SetMemWriteFaultHooksForTest(MemProtectHookFn protectHook, MemFlushHookFn flushHook);
 // ---- mem.cpp: load stage (obseparity, 2026-11-21) ----
 // Where in the game's start OblivionPerfFix was initialised. InDllMain: as version.dll, from DllMain, before any game code
 // (every start-up-only fix may install). BeforeWinMain: as an OBSE64 plugin, which OBSE64 calls on the main thread before
@@ -1191,6 +1247,7 @@ void SetAtmosphereDirtyFilterEnabled(bool enabled);  // atmosphere.cpp, switchab
 void SetAtmosphereLightFastPathEnabled(bool enabled);  // atmosphere.cpp, switchable live
 bool AtmosphereLightFastPathInfo(uint8_t** ucab, int32_t* mobility, std::vector<uint32_t>* fields, size_t* thunks);
 void SetAtmosphereLightCloudPathEnabled(bool enabled);  // atmosphere.cpp, switchable live
+void SetAtmosphereSkyChoiceSmartEnabled(bool enabled);  // atmosphere.cpp, switchable live
 struct AtmosphereCloudPathInfoOut {
     uint8_t* setter = nullptr;  // FDirectionalLightSceneProxy::SetAtmosphereRelatedProperties
     void** vtable = nullptr;    // the proxy's vtable (the first of numVtables)
@@ -1367,6 +1424,8 @@ struct CollisionPrepareFixInfo {
 bool FindCollisionPrepare();                  // locate everything (no patching); false = fix unavailable
 void SetCollisionPrepareEnabled(bool enabled);  // switchable live (needs the fade-to-game hook installed)
 bool CollisionPrepareEnabled();
+bool PrepareCollisionActive();           // game thread: true while an early/fade zero-dt physics flush is in flight
+bool PrepareCollisionPollComplete();     // game thread: finishes + copies acceleration structure once complete; true if idle/done
 bool PrepareCollisionBegin(void* world);      // game thread, before the game's fade-to-game; true = physics work dispatched
 void PrepareCollisionEnd();                   // game thread, after the game's fade-to-game
 void LogCollisionPrepareStats();
@@ -2455,6 +2514,7 @@ bool ShaderScreenInfo(uint8_t** call, uint8_t** original, uint8_t** stub, void**
 void ShaderScreenTestSetup(void* original, bool (*gpu)(char*, size_t), const wchar_t* recordPath);  // self-test
 void ShaderScreenPrecompileFinished();  // pso_precompile.cpp: the start-up precompile ended (records a pending card/driver)
 int ShaderScreenShownUnrecorded();      // self-test: the "shown N" count this start-up wrote (-1: the record not writable)
+uint32_t ShaderScreenGpuVendorId();     // DXGI VendorId observed during start-up check (0 if not yet read or under test fake)
 // menu_hdr_background.cpp (HdrMenuBackground, TRADE-OFF, off by default): in HDR10 the menu's background
 // screenshot holds sRGB-encoded PQ values the UI shows as colour; remapped to sRGB at the same nits
 bool ApplyHdrMenuBackground(bool beforeGameCode);  // redirects the handler's one ImageResize call (start-up)
@@ -2511,6 +2571,7 @@ void OsPageCacheTestResume();
 bool OsPageCacheTestWaitIdle(uint32_t ms);
 void OsPageCacheTestLockQueue(bool lock);
 bool OsPageCacheTestAsyncOn();
+uint64_t OsPageCacheTestSalvaged();
 void OsPageCacheTestAsyncStats(OsPageCacheAsyncStatsOut* out);
 struct OsPageCacheInfoOut {
     uint8_t* allocFn;
@@ -2518,6 +2579,74 @@ struct OsPageCacheInfoOut {
     const uint8_t* cacheRet[2];
 };
 bool OsPageCacheInfo(OsPageCacheInfoOut* out);
+// Lumen zero-copy in-place virtual-reserve arena (os_page_cache.cpp <-> stream_churn.cpp).
+struct LumenArenaStatsOut {
+    uint64_t creates = 0, inPlaceGrows = 0, bytesAvoided = 0, normalFrees = 0, fallbacks = 0;
+    uint32_t activeSlots = 0;
+    bool verified = false;
+};
+struct LumenArenaVerifyOut {
+    const uint8_t* limitSites[4] = {};   // 0xE0BF38, 0xE0C171, 0xE0AB7D, 0xE0AED6
+    const uint8_t* bypassSites[2] = {};  // 0xDF1B08, 0xDF6DC0
+    const uint8_t* directRet[2] = {};    // 0xDF1BC1, 0xDF1C2F
+    bool verified = false;
+};
+bool LumenArenaAvailable();
+size_t LumenArenaPageSize();
+size_t LumenArenaMinBytes();
+size_t LumenArenaReserveBytes();
+void LumenArenaArmCreate(size_t expectedOsBytes, size_t reserveBytes);
+void* LumenArenaDisarmCreate();
+bool LumenArenaLookup(void* base, size_t* outCommitted, size_t* outReserved);
+bool LumenArenaCommitTail(void* base, size_t oldCommitted, size_t newOsBytes);
+bool LumenArenaBeginKeepFree(void* base);
+bool LumenArenaCheckFreeAcked(void* base);
+void LumenArenaAbortKeepFree(void* base);
+void LumenArenaArmReissue(void* base, size_t expectedOsBytes);
+bool LumenArenaDisarmReissue();
+void LumenArenaRetireAndFree(void* base);
+void LumenArenaNoteInPlaceGrow(uint64_t bytesAvoided);
+void LumenArenaNoteFallback();
+void LumenArenaStats(LumenArenaStatsOut* out);
+bool LumenArenaVerifyInfo(LumenArenaVerifyOut* out);
+void OsPageCacheTestSetArena(void* (*osReserve)(SIZE_T), void* (*osCommit)(void*, SIZE_T), const void* directRet0,
+                             const void* directRet1, int enableOverride, size_t minBytes = 0, size_t reserveBytes = 0);
+void* OsPageCacheTestAllocRet(size_t size, const void* retAddr);
+// OsPageCache: 1/4-octave size-class bucketing, exact provenance tracking, and protected <= 64 KiB floor.
+struct OsPageCacheBucketStatsOut {
+    uint64_t bucketRoundedAllocs = 0;
+    uint64_t bucketHits = 0;
+    uint64_t bucketHitBytes = 0;
+    uint64_t provFull = 0;
+    uint64_t heldSmall = 0;
+    uint64_t heldLarge = 0;
+    uint32_t provLive = 0;
+    uint32_t provPeak = 0;
+};
+size_t OsPageCacheBucketSize(size_t requested);
+uint64_t OsPageCacheSmallReserveBytes(uint64_t capBytes);
+void OsPageCacheTestBucketStats(OsPageCacheBucketStatsOut* out);
+uint32_t OsPageCacheTestProvLookup(void* ptr);
+void OsPageCacheTestSetProvCap(uint32_t maxPerShard);
+// binned2_unlock.cpp: fixes stock UE 5.3 FMallocBinned2 mutex-held-across-OS-syscall bugs and AllocateImpl OOM repair.
+struct Binned2UnlockInfoOut {
+    uint8_t* reallocSite = nullptr;
+    uint8_t* reallocLargeTarget = nullptr;
+    const void* leaveCsSlot = nullptr;
+    uint8_t* mallocSmallSite = nullptr;
+    uint8_t* allocateImpl = nullptr;
+    uint8_t* freeBundlesSite = nullptr;
+    uint8_t* freeImpl = nullptr;
+    uint8_t* osGranAddr = nullptr;
+    uint8_t* oomJeSite = nullptr;
+    uint8_t* oomCaveSite = nullptr;
+    uint8_t* oomStub = nullptr;
+};
+bool InstallBinned2Unlock(bool beforeGameCode);
+bool Binned2UnlockInfo(Binned2UnlockInfoOut* out);
+bool Binned2UnlockTestFailClosed();
+bool Binned2UnlockTestSite2FailClosed();
+size_t Binned2UnlockBuildOomStub(uint8_t* out, const uint8_t* loopHead, const uint8_t* zeroStore);
 // pso_precompile.cpp (PsoPrecompileFast: the start-up PSO precompile at UE's Fast pace outside play)
 bool InstallPsoPrecompileFast(bool beforeGameCode);  // SetBatchMode's entry detour (start-up)
 void SetPsoPrecompileFast(bool enabled);             // live (the game thread's timer applies it at its next check)
@@ -2558,9 +2687,12 @@ void PsoPrecompileTestPlayMs(uint32_t ms);  // self-test: how long play must be 
 void PsoPrecompileTestTiming(uint32_t fastMaxMs, uint32_t driverRetryMs);  // self-test: the 60 s limit, the 10 s search interval
 void SetPsoPrecompileFastBudget(float ms, int coldQueue);  // live: render-thread ms per frame at the faster pace; the queue that
                                                            // means a cold driver cache (0: no cold-cache guard at all)
+void SetPsoPrecompileLoadingBatch(int batch);              // warm-cache BatchSize behind opaque loading screens (0 = off)
+void PsoPrecompileLoadingTick(bool loadingActive);         // game thread, once per frame (from LoadFastFrameEnd)
 void PsoPrecompileTestStatics(uint32_t* batchSize, float* batchTime, int64_t* active);  // self-test: fakes for the statics
 void PsoPrecompileWatchDriver();               // monitor thread, once a second: the driver's compile threads (cold-cache guard)
 void PsoPrecompileTestDriverBusy(double cores);  // self-test: one second's reading of the driver's compile threads
+void PsoPrecompileTestGpuVendor(int32_t vendorId, int driverThreads = -1);  // self-test: override GPU VendorId (-1 = live) and driver thread count (-1 = live)
 int PsoPrecompileTestOwnThreads(uint32_t* mainThread);  // self-test: this process's threads (NtQuerySystemInformation) and the first one
 // anim_teardown.cpp (AnimTeardownParallel, lab prototype: dying NPC animation data's interpolators on helper threads; off by default)
 bool FindAnimTeardownParallel();                         // locate and verify everything (no patching)
@@ -2656,7 +2788,8 @@ void LogHdrGammaStats();
 bool HdrGammaSelfFit(const float* block, double factor, double* worst, float* out);  // self-test: the fit on a recorded block
 double HdrGammaEval(const float* block, double x);  // self-test: the curve's output (nits) at input x
 
-bool BuildCellBufferClampStub(uint8_t* mem, const void* grids, const void* bound, const void* back);  // mem: 2 pages
+bool BuildCellBufferClampStub(uint8_t* mem, const void* grids, const void* bound, const void* back, uint32_t spareMultiplier = 1);  // mem: 2 pages
+uint32_t CellBufferSpareMultiplier(uint64_t totalRamMB);  // RAM-scaled headroom multiplier (2/3/4 x (2g-1))
 struct CellBufferInfoOut {
     uint8_t *clamp, *grids, *bound, *insert, *teardown, *dataHandler, *grid, *site1Ret, *site2Ret, *tesSlot, *flagsSlot,
         *writeSetting;
@@ -3318,6 +3451,7 @@ void SetRowPreload(int mode);                     // live: 0 off (notes cleared)
 void RowPreloadGtFrame();                         // npc_pacing.cpp, GT: every frame end (menu / loading freeze)
 void RowPreloadGridCall(uint8_t* tes, bool shifted);                     // cell_buffer.cpp, OT: after every grid-change call
 void RowPreloadOtStep(uint8_t* tes, bool busy, uint32_t tailFree);       // cell_buffer.cpp, OT: the per-frame call, no shift
+bool RowPreloadCanStep(const uint8_t* tes);                              // cell_buffer.cpp, OT: true if RowPreload has a ready preload step
 uint32_t CellBufferTailFree(const uint8_t* tes);  // cell_buffer.cpp: free spare slots (0 when not installed / not made yet)
 bool CellBufferPacedEvictInstalled();             // cell_buffer.cpp
 void LogRowPreloadStats();                        // one line when something changed
@@ -3765,6 +3899,9 @@ struct StreamChurnFixInfo {
     void *removeAtHook0, *shrinkHook1, *buddyHook, *poolHook;
     uint8_t* lumenGrowCall;       // PrimitiveGroups grow (nullptr if not found)
     uint8_t* lumenGrowOriginal;   // TArray<80-byte>::ResizeGrow
+    uint8_t* lumenQuantizeFn;     // FMemory::QuantizeSize (for parallel large-array realloc)
+    uint8_t* lumenResizeAllocFn;  // FHeapAllocator::ForAnyElementType::ResizeAllocation
+    uint8_t* lumenReallocFn;      // FMemory::Realloc (for parallel large-array realloc)
     void* growHook;
 };
 // GpuSceneKeepCapacity (GPU scene buffers keep their capacity)
@@ -3781,6 +3918,7 @@ bool ApplyGpuSceneKeepCapacityFix(bool beforeGameCode);
 void SetGpuSceneKeepCapacityEnabled(bool enabled);  // switchable live
 bool GpuSceneInfo(GpuSceneFixInfo* out);
 void GpuSceneTestOriginals(void* stride, void* resize);  // self-test only: fakes for the game's two functions
+void GpuSceneTestVram(int64_t freeBytes, uint64_t nowUs);  // self-test only: override DXGI free VRAM (-1 = live) & clock
 // beforeGameCode: loaded from DllMain. Otherwise calls are only switched where that is one atomic write.
 bool ApplyLumenKeepCapacityFix(bool beforeGameCode);
 void SetLumenKeepCapacityEnabled(bool enabled);     // switchable live
@@ -3792,6 +3930,15 @@ void SetLumenGroupsPrior(int64_t entries, int minCommitRoomMB);
 // -2 = not known. And set the grow policy's session peak (entries).
 void LumenPriorTestCommitRoom(int64_t roomMB, int64_t freeMB);
 void LumenGrowTestSetPeak(int32_t entries);
+// Self-test only: install mock QuantizeSize / FMemory::Realloc and parallel threshold/chunk bytes (pass nullptrs to restore discovered UE functions).
+void StreamChurnTestParallelAlloc(size_t (*quantize)(size_t, uint32_t), void* (*reallocFn)(void*, size_t, uint32_t),
+                                  size_t minBytes, size_t chunkBytes = 0);
+uint64_t LumenGrowParallelCount();
+uint64_t LumenGrowInPlaceCount();
+void StreamChurnTestAsyncFree(bool enable, size_t minBytes);
+void StreamChurnWaitAsyncFrees();
+uint64_t LumenGrowAsyncFreeCount();
+uint64_t LumenGrowAsyncFallbackCount();
 bool ApplyUploadMemoryKeepFix(bool beforeGameCode);
 // switchable live; gateLag != 0 (LoadPeakKeepsBack): while off, frames whose game-thread state is not a loading screen keep that lag
 void SetUploadMemoryKeep(bool enabled, int keepFrames, int keepPages, int releaseRampFrames, uint32_t gateLag = 0);
@@ -4206,6 +4353,8 @@ void LogDoorDiagStats();
 // stream_behind_loading.cpp (StreamBehindLoadingScreen): a new area's textures stream while its loading screen is still up
 // (the stored pool size set back + the streaming manager's non-blocking update, once the gate is armed and loading is idle).
 struct StreamBehindLoadingInfo {
+    uint8_t* checkTimerCall = nullptr;
+    uint8_t* checkTimerTarget = nullptr;
     uint8_t* gateBody = nullptr;
     uint8_t* arm = nullptr;
     void* platformGet = nullptr;  // IPlatformFeaturesModule::Get, from the settings save's writer (save loads: their save read)
@@ -4224,7 +4373,9 @@ struct StreamBehindLoadingInfo {
     uint8_t* setLoadingFreeze = nullptr;  // prototype UnfreezeBehindLoadingScreen
 };
 bool FindStreamBehindLoading(StreamBehindLoadingInfo* out);  // locate only; false = unavailable (logged)
-bool InstallStreamBehindLoading(bool beforeGameCode, bool tradeOffs);  // one entry detour (the gate-arming function); needs the fade hook
+void SetEarlierDoorCheck(int mode);
+bool EarlierDoorCheckSelfTest();
+bool InstallStreamBehindLoading(bool beforeGameCode, bool tradeOffs, bool early = false);  // one entry detour (the gate-arming function); needs the fade hook
                                                             // found; tradeOffs: also UnfreezeBehindLoadingScreen's redirections
 void SetStreamBehindLoading(bool on);                       // monitor thread, live
 void SetUnfreezeBehindLoading(int ms);                      // monitor thread, live (0 = off); prototype, trade-off
@@ -4234,7 +4385,15 @@ bool DrawBehindLoadingSelfTest(char* err, size_t n);         // self-test on a f
 void StreamBehindLoadingFrameEnd();                         // game thread, once per frame (NpcCreationPacing's frame hook)
 bool StreamBehindDestinationUp();                           // game thread: this loading screen's area is in (the fade gate is armed, no travel
                                                             // or async loading left) and the fade has not begun; false without the fix
+uint32_t StreamBehindLoadingUpdatesFor(const void* lcd);    // game thread: number of Update(mgr) passes completed for active lcd
 void LogStreamBehindLoadingStats();
+// load_fast.cpp: Save Load & Door Transition optimizations (PSO watchdog, readiness gate, VRAM texture retention, stale barrier skip, interleaved flush)
+bool InstallLoadFast(bool beforeGameCode);
+void SetLoadFastConfig(bool psoWatchdog, bool readinessGate, bool keepTextures, bool skipStaleBarrier, bool interleaveFlush);
+bool LoadFastEarlyCollisionAlreadyDone();
+void LoadFastOnFadeToGame(void* lcdPtr);
+void LoadFastFrameEnd();
+void LogLoadFastStats();
 // an exec function (UFunction thunk) by its registered name, checked against a byte pattern (stream_behind_loading.cpp);
 // nullptr unless the name, its native-table pair and the match are each exactly one
 uint8_t* FindExecByName(const char* name, const char* shape);
@@ -4637,6 +4796,10 @@ void SetPipelinedBodyCreation(bool enabled);       // switchable live (no-op unl
 void LogPipelinedBodyCreationStats();
 bool PipelinedBodyCreationInfo(uint8_t** sites, uint32_t* offsets);  // sites: ExecuteWrite, lambda; offsets: flag off, bit
 void PipelinedBodyCreationTestSetup(void* lambda, void* execWrite, uint32_t postOff, uint8_t postBit);  // self-test only
+uint32_t StaticBodiesTestOpenClaimWord(std::atomic<uint64_t>& claimWord, int slices);                 // self-test
+int StaticBodiesTestClaimSlice(std::atomic<uint64_t>& claimWord);                                     // self-test
+int StaticBodiesTestClaimThrough(std::atomic<uint64_t>& claimWord, uint32_t expectedGen, uint32_t lastRequiredSlice);  // self-test
+int StaticBodiesTestChunkEndSlice(int start, int n, int slices);                                      // self-test
 // GpuSceneParallelUpload: r.GPUScene.ParallelUpdate set to 1 (gpuscene_upload.cpp).
 bool FindGpuSceneParallelUpload();                 // the console variable's registration and value pointer (no patching)
 void SetGpuSceneParallelUpload(bool enabled);      // once per second from the monitor; switchable live
@@ -4783,19 +4946,30 @@ bool GcPassAfterBusyTestCall(const uint8_t* site, const uint8_t* slot, uint8_t o
 void GcPassAfterBusyTestSetup(const GcPassAfterBusyFakes& k);  // self-test: fakes, state and counters reset
 void GcPassAfterBusyTestTeardown();                     // self-test: nothing installed, fakes cleared (after GcHoldRun)
 void GcPassAfterBusyTestCounts(uint64_t out[16]);
+bool GcPassAfterBusyTestPurgeDiscover(const GameModule& game, uint32_t outRvas[5]);  // self-test
+bool GcPassAfterBusyTestPurgeSliceUnit();                                            // self-test
+bool NavLinkFastTestCoordsDiscover(const GameModule& game, uint32_t outRvas[7]);     // self-test
+bool IoCellFlushTestDiscover(const GameModule& game, uint32_t outRvas[7]);           // self-test
 // memory/gc_prep_ahead.cpp (GcPrepAhead): streamed-out levels prepared for the next GC pass in calm frames just before it
 struct GcTimerFrame {
-    float tsl;          // UEngine::TimeSinceLastPendingKillPurge, this frame's DeltaTime already added
-    float interval;     // GetTimeBetweenGarbageCollectionPasses()
-    bool purgePending;  // IsIncrementalPurgePending()
+    float tsl;            // UEngine::TimeSinceLastPendingKillPurge, this frame's DeltaTime already added
+    float interval;       // GetTimeBetweenGarbageCollectionPasses()
+    bool purgePending;    // IsIncrementalPurgePending()
+    bool delayed = false; // UEngine::bDelayGarbageCollection is set (GcPassAfterBusy or engine is holding this pass)
 };
+bool LumenRemoveFastTestParallelUnit();                    // self-test: parallel FastFusedLoopA & ConsolidateSort parity
+bool LumenCardsNarrowTestLargeListUnit();                  // self-test: >65536 removed groups in ChangedGroups stays narrowed
 bool GcPrepAheadFindable();                                 // start-up: its code and the GC lock found (InstallGcPassAfterBusy's sharedUse)
 bool InstallGcPrepAhead(bool beforeGameCode, int key);     // start-up only (key != 0; lab: always; needs GcPassAfterBusy's hook), then live
 void SetGcPrepAhead(int key, int minAgeMs, int maxPerFrame, int budgetUs, int windowMs);  // monitor thread, every second
 void LogGcPrepAheadStats();                                // stats interval (nothing when nothing happened)
 bool GcPrepAheadActive();                                  // game thread: the hook should call the step
+int32_t GcPrepAheadPendingCount();                         // game thread: LevelsPendingUnload.Num when GcPrepAhead is active & on (0 otherwise)
 void GcPrepAheadFrame(const GcTimerFrame& f);              // game thread: the step (GcPassAfterBusy's hook, once per frame)
 void GcPrepAheadNoteAdd(const void* level);                // game thread: AddToWorld's level (the "wanted again" counter)
+bool IoCellFlushTestAuditUnit();                           // self-test: queued-before-active order, priority buckets, stall recovery
+bool NpcPacingTestFlowSliceDiscover(const GameModule& game, uint32_t outRvas[3]);  // self-test: FlowSession native 3 ms slice discovery
+bool NpcPacingTestFlowSliceUnit();                         // self-test: FlowSession anti-stacking + native 3 ms slice protocol
 struct GcPrepAheadFakes {
     int32_t* num;
     uint64_t** data;
@@ -5238,6 +5412,57 @@ void LumenScanCullTestCounts(uint64_t* scanned, uint64_t* skipped, uint64_t* ver
 void LumenScanCullTestDone();
 uint8_t* LumenScanCullTestStub(const void* prep, const void* original, const void* post);
 void LumenScanCullTestFreeStub(uint8_t* mem);
+// render/lumen_remove_fast.cpp (LumenRemoveFast): Consolidate hybrid sort, PrimitiveGroupUpload loop, capacity retention, Single-Pass Fused Loop A+B, Loop B pure-store fast path
+bool InstallLumenRemoveFast(bool beforeGameCode);  // start-up only (after LumenCardsNarrow / LumenScanCull)
+void SetLumenRemoveFastKeep(bool keepEnabled);     // monitor thread (live: respects LumenKeepArrayCapacity & MemoryRelief)
+void LogLumenRemoveFastStats();                    // stats interval
+bool LumenRemoveFastTestDiscover(const GameModule& game, uint32_t rvas[13], const char** why);
+void LumenRemoveFastTestSort(void* data, int32_t num, uint8_t predVal, void* predPtr, void* stockFn);
+void LumenRemoveFastTestConsolidate(void* alloc, void* resizeToFn, void* stockFn);
+uint8_t LumenRemoveFastTestUpload(const void* lsd, void* ub, const int32_t* begin, const int32_t* end);
+int32_t* LumenRemoveFastTestLoopB(void* scene, int32_t* cur, int32_t* end);
+uint8_t LumenRemoveFastTestFusedLoopA(void* scene, void* groupsToRemoveArr, void* reserveFn, void* hfRemoveFn,
+                                      void* pendingGrowFn, void* changedGrowFn, void* changedBitsAddFn);
+void LumenRemoveFastTestPendingResize(void* arr, int32_t req, bool keepOn, void* stockFn);
+void LumenRemoveFastTestChangedResize(void* arr, int32_t req, bool keepOn, void* stockFn);
+void LumenRemoveFastTestLoopAInsert(void* hash, uint8_t dist, void* hash2, uint32_t slot, int32_t key1, int32_t key2, uint8_t flag,
+                                    void* origInsert, void* rehashFn, void* reserveFn);
+int LumenRemoveFastTestAdapters();
+// render/lumen_add_fast.cpp (LumenAddFast): UpdateLumenScenePrimitives unmerged ISM Add-Pass & FSpanAllocator::Allocate
+bool InstallLumenAddFast(bool beforeGameCode);  // start-up only (after LumenKeepArrayCapacity & LumenRemoveFast)
+void LogLumenAddFastStats();                    // stats interval
+bool LumenAddFastTestDiscover(const GameModule& game, uint32_t rvas[10], const char** why);
+uint8_t LumenAddFastTestIsm(void* scene, void* primInfo, const void* proxy, int32_t numInstances,
+                            const void* instDataPlus8, void* primIdxGrowFn, void* elemGrowFn,
+                            void* bitAddUninitFn, void* bitSetRangeFn, void* freeFn,
+                            void* changedGrowFn, void* consolidateFn, bool forceSse2);
+int32_t LumenAddFastTestSpanAlloc(void* spanAlloc, int32_t num, void* consolidateFn, void* fallbackFn);
+int LumenAddFastTestAdapter();
+// streaming/async_work_wait.cpp (AsyncWorkNoBusyWait + PsoTaskNoBusyWait + DxrAltarPutBack):
+// SkeletalMergeNoBusyWait + GrassBuildNoBusyWait + PsoTaskNoBusyWait + Exact-Depth Altar Compile Put-Back
+bool InstallAsyncWorkNoBusyWait(bool beforeGameCode);  // start-up only
+void LogAsyncWorkNoBusyWaitStats();                    // stats interval
+bool AsyncWorkNoBusyWaitTestDiscover(const GameModule& game, uint32_t rvas[5], const char** why);
+int AsyncWorkNoBusyWaitTestUnit();
+bool PsoTaskNoBusyWaitTestDiscover(const GameModule& game, uint32_t rvas[4], const char** why);
+int PsoTaskNoBusyWaitTestUnit();
+struct DxrAltarPutBackInfo {
+    uint32_t dxrColVtableRva = 0;
+    uint32_t altarBusyWaitCallRva = 0;
+    uint32_t busyWaitInternalRva = 0;
+    uint32_t busyWaitTlsIncRva = 0;
+    uint32_t exeTlsIndexRva = 0;
+    uint32_t busyWaitDepthTlsOff = 0;
+    uint32_t enqueueRva = 0;
+    uint32_t dequeueSiteRvas[4] = {};
+};
+bool DxrAltarPutBackTestDiscover(const GameModule& game, DxrAltarPutBackInfo* out, const char** why);
+uint8_t* DxrAltarPutBackTestCreateStub(uint64_t* encodedTagOut);
+void DxrAltarPutBackTestDestroyStub(uint8_t* mem);
+void DxrAltarPutBackTestSetState(const uint32_t* mockDepthPtr, uint32_t altarWaitDepth);
+uint64_t DxrAltarPutBackTestPutBackCount();
+uint64_t DxrAltarPutBackTestTagAndScopeUnit();
+const uint8_t* DxrAltarPutBackTestInstalledStub(uint8_t** scopeTrampOut);
 // render/buffer_floor.cpp (InstanceBufferFloor; lab also SceneBufferFloorMiB): the GPU scene instance buffer at 192 MiB at its first large need
 bool InstallBufferFloor(bool beforeGameCode, int instanceKey, bool gpuSceneKeep, const wchar_t* iniPath);  // start-up only
 uint32_t BufferFloorGrow(int kind, uint32_t use, uint32_t need);        // GpuSceneKeep: the size a growth gets
@@ -5250,6 +5475,20 @@ void BodySpreadFrame();                                 // GT, every frame start
 void BodySpreadPostTick();                              // GT, every post-actor tick (NpcCreationPacing)
 int BodySpreadTestDiscover(const GameModule& game, uint32_t* arr, uint32_t* handle, uint32_t* weak);  // self-test: 1 = found
 int BodySpreadTestLogic();                                                                           // self-test: 0 = passed
+struct BodySpreadPartitionBatchIn { uint32_t id; uint64_t frame; size_t totalBodies; size_t next; bool dead; };
+struct BodySpreadPartitionOut {
+    std::vector<uint32_t> order;
+    std::vector<size_t> nexts;
+    std::vector<size_t> sizes;
+    std::vector<uint32_t> weakCalls;
+    uint64_t oldest = 0;
+    size_t deadBodies = 0;
+    bool fellBack = false;
+    bool intact = false;
+};
+void BodySpreadTestPartition(const std::vector<BodySpreadPartitionBatchIn>& in, uint64_t curFrame, int failAlloc,
+                             BodySpreadPartitionOut* out);  // self-test
+int BodySpreadTestDrainQuotaOrder();                        // self-test: 0 = passed
 bool PhysicsDestroyBatchTestSites(const GameModule& game);  // self-test
 const char* PhysicsDestroyBatchTestRun(int mode, int n, int gcNum, int cuNum);  // self-test: the wrapper with fakes
 const char* PhysicsDestroyBatchTestConcurrent(int callers, int rounds, int n);    // self-test: concurrent solvers
@@ -5410,5 +5649,333 @@ void PhysicsPushTestHold(int ms);  // self-test only: helper threads sleep this 
 void PhysicsPushTestMode(int mode, bool jitter
 );      // self-test only
 uint64_t PhysicsPushTestAnomalies();                                    // self-test only
+
+// ---- UE 5.3 / Altar engine fixes (Nanite RT, VT file cache, legacy FaceGen) ----
+// render/nanite_rt_fixes.cpp: staging buffer hysteresis bug (shr->shl) + primitive-only dirty flag (ChangedOther->ChangedId)
+bool InstallNaniteRtFixes(bool beforeGameCode);
+bool NaniteRtFixesTestDiscover(const GameModule& game, uint32_t rva[4], const char** why);
+// streaming/vt_file_cache.cpp: RAM-scaled Virtual Texture file cache (fc.NumBlocks 256 -> 512/1024/2048)
+bool ApplyVtFileCacheSize(bool beforeGameCode);
+void LogVtFileCacheSizeLive();
+int VtFileCacheTargetBlocks(uint64_t totalRamMB);
+bool VtFileCacheTestDiscover(const GameModule& game, uint32_t rva[2], const char** why);
+// npcs/legacy_facegen_skip.cpp: disable unused 2006 Gamebryo CPU FaceGen head/texture builds while preserving Oblivion.ini
+bool InstallLegacyFaceGenSkip(bool beforeGameCode);
+bool LegacyFaceGenRestoreForWrite(uint64_t setting, uint64_t copyOut[2]);
+void LogLegacyFaceGenSkipStats();
+bool LegacyFaceGenTestDiscover(const GameModule& game, uint32_t rva[3], int reads[2], const char** why);
+int LegacyFaceGenTestUnit();
+
+// ---- physics/physics_predrain.cpp (PhysicsPreSwapDrain) ----
+// 3-way background pre-swap drain of Chaos AsyncAccelerationQueue (AsyncInternal, AsyncExternal, PendingCache)
+// using value-copied POD snapshots while deferring only the spatial-tree swap via stock bAsyncTaskLocked.
+bool InstallPhysicsPreDrain(bool beforeGameCode);
+void SetPhysicsPreDrain(bool enabled);
+bool PhysicsPreDrainStep(uint8_t* evolution, uint8_t block, void (*cisaOrig)(uint8_t*, uint8_t));
+void LogPhysicsPreDrainStats();
+struct PhysicsPreDrainInfoOut {
+    uint8_t* waitFn = nullptr;
+    uint8_t* pendingCacheRemove = nullptr;
+    uint8_t* pendingCacheIndexGrow = nullptr;
+    uint32_t pendingIndicesOff = 0;
+    uint32_t cacheIndexOff = 0;
+    uint32_t cacheMapOff = 0;
+    uint32_t asyncTaskOff = 0;
+    uint32_t asyncLockedOff = 0;
+    uint32_t builderReadyOff = 0;
+};
+bool PhysicsPreDrainTestDiscover(const GameModule& game, PhysicsPreDrainInfoOut* out, const char** why);
+const uint8_t* PhysicsPreDrainTestTrampolineCookie();
+int PhysicsPreDrainTestUnit();
+
+// ---- streaming/vt_locked_io_priority.cpp (VtLockedIoPriority) ----
+// Eliminates RenderThread locked-VT IoStore priority inversion & decompression starvation:
+// r.VT.IOPriority_HighPagePri (2->5), RAM/CPU-scaled IoDispatcher buffer pool & decompression contexts,
+// priority-aware CompletedCompressedBlocks queue, and HiPri ScatterBlock task dispatch.
+bool InstallVtLockedIoPriority(bool beforeGameCode);
+void LogVtLockedIoPriorityStats();
+int IoDispatcherTargetBufferMB(uint64_t totalRamMB);
+int IoDispatcherTargetDecompWorkers(unsigned logicalProcessors);
+struct VtLockedIoInfoOut {
+    uint32_t vtHighPagePriRva = 0, ioBufferMemoryRva = 0, ioDecompWorkersRva = 0;
+    uint32_t leaveCsCallRva = 0, setupCall1Rva = 0, setupCall2Rva = 0, setupFnRva = 0;
+    uint32_t getTaskGraphRva = 0, useHiPriThreadsRva = 0;
+    uint32_t csOff = 0, headOff = 0, tailOff = 0;
+    uint32_t scatterInlineOff = 0, scatterHeapOff = 0, scatterNumOff = 0, scatterSizeOff = 0;
+    uint32_t blockCancelledOff = 0, blockFailedOff = 0, reqPriOff = 0;
+    uint32_t taskThreadOff = 0, taskPrereqCountOff = 0, taskBlockOff = 0, taskLockedOff = 0;
+};
+bool VtLockedIoTestDiscover(const GameModule& game, VtLockedIoInfoOut* out, const char** why);
+int VtLockedIoTestUnit();
+
+// ---- guards/flow_session_guard.cpp (FlowSessionGuard) ----
+// Fixes FindSession (0x4593930) unlocked TMap read & unchecked null deref at 0x4593996,
+// IsSessionOpen (vt+0x40) UAF race on [session+0x4E], CancelOneCommand (vt+0xC0) & DrainAndDestroy (vt+0x08)
+// null derefs, and FlowManager::NameMap (+0x10) cross-thread std::map race with OblivionThread.
+struct FlowSessionGuardInfo {
+    uint8_t* findSession = nullptr;
+    uint8_t* destroyAndRemove = nullptr;
+    uint8_t* tmapRemove = nullptr;
+    uint8_t* isOpen = nullptr;
+    uint8_t* cancelCmd = nullptr;
+    uint8_t* drain = nullptr;
+    uint8_t* getOrAssign = nullptr;
+    uint8_t* runSession = nullptr;
+    uint8_t* stdMapFind = nullptr;
+    uint8_t* stdMapEqRange = nullptr;
+    uint8_t* stdMapEraseRange = nullptr;
+    uint8_t* stdMapEraseIter = nullptr;
+    void** isOpenSlot = nullptr;
+    void** cancelSlot = nullptr;
+    void** drainSlot = nullptr;
+    void** getOrAssignSlot = nullptr;
+    void** runSlot = nullptr;
+};
+bool FlowSessionGuardDiscover(const GameModule& game, FlowSessionGuardInfo* out, const char** missing = nullptr);
+bool InstallFlowSessionGuard(bool beforeGameCode);
+bool FlowSessionGuardInstalled();
+uint8_t FlowSessionGuardRunPinned(void* manager, int32_t key, uint8_t (*runFn)(void*, int32_t));
+void LogFlowSessionGuardStats();
+void* FlowSessionGuardTestFind(uint8_t* sessionMap, int32_t key);
+uint8_t FlowSessionGuardTestIsOpen(void* manager, int32_t key);
+uint8_t FlowSessionGuardTestCancel(void* manager, int32_t key);
+void FlowSessionGuardTestDrain(void* manager, int32_t key, void (*fakeOrigDrain)(void*, int32_t));
+void FlowSessionGuardTestDestroyAndRemove(uint8_t* sessionMap, int32_t key, void (*fakeTmapRemove)(uint8_t*, int32_t));
+uint8_t FlowSessionGuardTestRunPinned(void* manager, int32_t key, uint8_t (*fakeRun)(void*, int32_t));
+void* FlowSessionGuardTestStdMapFind(void* map, void* outIter, const void* keyStr,
+                                     void* (*fakeOrigFind)(void*, void*, const void*));
+void* FlowSessionGuardTestStdMapEraseIter(void* map, void* node,
+                                          void* (*fakeOrigFind)(void*, void*, const void*),
+                                          void* (*fakeOrigErase)(void*, void*));
+void* FlowSessionGuardTestStdMapEqRange(void* map, void* outPair, const void* keyStr);
+uint64_t FlowSessionGuardTestStdMapEraseRange(void* map, void* pair,
+                                              void* (*fakeOrigEqRange)(void*, void*, const void*),
+                                              uint64_t (*fakeOrigEraseRange)(void*, void*));
+
+// ---- npcs/preload_complete_fast.cpp (PreloadCompleteFast) ----
+// Eliminates redundant by-value TSoftObjectPtr copy + 2x StaticFindObject in Loop 1, dead OwnerName FString +
+// dead Loop 2 StaticFindObject re-scan, per-object heap FGCObject/GGCObjectReferencer lock churn in TSet probe,
+// and triple TMap lookup in UVAltarPreloadSubsystem::OnPreloadComplete (exe+0x4960800).
+struct PreloadCompleteFastInfo {
+    uint8_t* loop1Patch = nullptr;
+    uint8_t* afterLoop2 = nullptr;
+    uint8_t* probeExistingPatch = nullptr;
+    uint8_t* probeExistingResume = nullptr;
+    uint8_t* mapPatchExisting = nullptr;
+    uint8_t* mapJoinExisting = nullptr;
+    uint8_t* newLoopPatch = nullptr;
+    uint8_t* newLoopSkip = nullptr;
+    uint8_t* mapPatchNew = nullptr;
+    uint8_t* mapJoinNew = nullptr;
+    uint8_t* fnSoftGet = nullptr;
+    uint8_t* fnArrayAdd = nullptr;
+    uint8_t* fnOpNew = nullptr;
+};
+bool PreloadCompleteFastDiscover(const GameModule& game, PreloadCompleteFastInfo* out, const char** missing = nullptr);
+bool InstallPreloadCompleteFast(bool beforeGameCode);
+void LogPreloadCompleteFastStats();
+uint8_t PreloadCompleteFastTestProbe(const uint8_t* set, const void* obj);
+void PreloadCompleteFastTestResolve(uint8_t* request, void* loadedObjectsArray,
+                                    void* (*fakeSoftGet)(void*), int32_t (*fakeArrayAdd)(void*, void* const*));
+
+// ---- render/vt_gather_parallel.cpp (VtGatherParallel) ----
+// Parallelizes Virtual Texture feedback analysis (r.VT.ParallelFeedbackTasks=1, r.VT.NumFeedbackTasks=N) and
+// page-request gathering (r.VT.NumGatherTasks=N), fixes UE 5.3's GatherRequests WaitUntilTasksComplete named-thread
+// bug (ActualRenderingThread -> AnyThread, exe+0x24A0F6D), and promotes feedback sub-tasks to 0x6FF.
+bool InstallVtGatherParallel(bool beforeGameCode);
+void LogVtGatherParallelStats();
+int VtGatherTargetTasks(unsigned logicalProcessors);
+struct VtGatherParallelInfoOut {
+    uint32_t numFeedbackPatchRva = 0, numFeedbackSlotRva = 0;
+    uint32_t numGatherPatchRva = 0, numGatherSlotRva = 0;
+    uint32_t parallelFeedbackPatchRva = 0, parallelFeedbackSlotRva = 0;
+    uint32_t fbTaskPriRva = 0, fbWaitThreadRva = 0, gaTaskPriRva = 0;
+};
+bool VtGatherParallelTestDiscover(const GameModule& game, VtGatherParallelInfoOut* out, const char** why);
+int VtGatherParallelTestUnit();
+
+// ---- streaming/nav_layers_fast.cpp (NavLayersFast) ----
+bool InstallNavLayersFast(bool beforeGameCode);
+void LogNavLayersFastStats();
+uint16_t NavLayersFastRunDirect(void* regs, intptr_t nregs, int32_t walkableHeight);
+bool NavLayersFastInfo(uint8_t** siteOut, uint8_t** stubOut);
+
+// ---- npcs/pairing_sync_fast.cpp (PairingSyncFast) ----
+bool InstallPairingSyncFast(bool beforeGameCode);
+void LogPairingSyncFastStats();
+void* PairingSyncFastTestCreate(const wchar_t* name, uint32_t maxLocks);
+bool PairingSyncFastTestInfo(uint8_t** sitesOut);
+
+// ---- physics/tick_prefetch.cpp (TickQueuePrefetch) ----
+bool InstallTickQueuePrefetch(bool beforeGameCode);
+void LogTickQueuePrefetchStats();
+void TickQueuePrefetchRunDirect(const void* level);
+bool TickQueuePrefetchInfo(uint8_t** callSiteOut, uint8_t** origOut);
+
+// ---- physics/chaos_push_keep.cpp (ChaosPushKeep) ----
+struct ChaosPushKeepInfo {
+    static constexpr size_t kSiteCount = 11;
+    uint32_t siteRvas[kSiteCount] = {};
+    uint32_t targetRvas[kSiteCount] = {};
+    uint32_t pureShrinkRvas[10] = {};
+    uint32_t dtorRva = 0;
+};
+struct ChaosPushKeepStats {
+    uint64_t kept = 0;
+    uint64_t shrunkCap = 0;
+    uint64_t shrunkIdle = 0;
+    uint64_t shrunkRelief = 0;
+    uint64_t estSavedBytes = 0;
+};
+struct ChaosPushKeepTestFakes {
+    uint64_t (*nowMs)() = nullptr;
+    void (*pureShrink[10])(void* arr) = {};
+    void (*removeAt40)(void* arr, int32_t idx, int32_t cnt, uint8_t allowShrink) = nullptr;
+    void (*setNum60)(void* arr, int32_t newNum, uint8_t allowShrink) = nullptr;
+    void (*removeAt140)(void* arr, int32_t idx, int32_t cnt, uint8_t allowShrink) = nullptr;
+    void (*setNumShapes)(uint8_t* pushData, int32_t numShapes) = nullptr;
+};
+bool ChaosPushKeepDiscover(const GameModule& game, ChaosPushKeepInfo* out, const char** why = nullptr);
+bool InstallChaosPushKeep(bool beforeGameCode);
+void SetChaosPushKeepRelief(bool relief);
+void LogChaosPushKeepStats();
+bool ChaosPushKeepInstalledInfo(uint8_t** stubOut, size_t* stubSizeOut);
+ChaosPushKeepStats ChaosPushKeepGetStats();
+void ChaosPushKeepTestReset(const ChaosPushKeepTestFakes* fakes);
+void ChaosPushKeepTestCallPureShrink(size_t slot, void* arr);
+void ChaosPushKeepTestCallRemoveAt(size_t slot, void* arr, int32_t idx, int32_t cnt, uint8_t allowShrink);
+void ChaosPushKeepTestCallSetNum60(void* arr, int32_t newNum, uint8_t allowShrink);
+void ChaosPushKeepTestCallSetNumShapes(uint8_t* pushData, int32_t numShapes);
+
+// ---- render/pso_first_bind_warm.cpp (PsoFirstBindWarm) ----
+struct PsoFirstBindWarmStats {
+    uint64_t enqueued = 0;
+    uint64_t warmed = 0;
+    uint64_t droppedFull = 0;
+    uint64_t errors = 0;
+    uint64_t dxgiAborts = 0;
+    uint64_t totalUs = 0;
+    uint64_t maxUs = 0;
+    uint64_t ge1ms = 0;
+    uint64_t drained = 0;
+    uint64_t deviceChanges = 0;
+    uint64_t idleReleases = 0;
+    bool installed = false;
+    bool disabled = false;
+};
+bool InstallPsoFirstBindWarm(bool beforeGameCode);
+void SetPsoFirstBindWarmRelief(bool relief);
+void LogPsoFirstBindWarmStats();
+void ShutdownPsoFirstBindWarm(bool otherThreadsEnded);
+bool PsoFirstBindWarmTestDiscover(const GameModule& game, uint32_t outSiteRvas[6], const char** why);
+void PsoFirstBindWarmTestReset(bool enableForTest, uint32_t idleReleaseMs = 5000);
+void PsoFirstBindWarmTestSetHold(bool hold);
+void PsoFirstBindWarmTestSetVerifier(int (*verifyDev)(void* dev, char* modOut, size_t modCap),
+                                     int (*verifyList)(void* list, char* modOut, size_t modCap));
+void PsoFirstBindWarmTestEnqueue(void* pso);
+bool PsoFirstBindWarmTestWaitIdle(uint32_t timeoutMs);
+void PsoFirstBindWarmTestGetStats(PsoFirstBindWarmStats* out);
+int PsoFirstBindWarmTestClassifyModule(const wchar_t* moduleBaseName);
+int PsoFirstBindWarmTestCheckRealVtable(void* comObj, bool isList, char* modOut, size_t modCap);
+void* PsoFirstBindWarmTestRelay();
+
+// ---- memory/engine_thread_caches.cpp (EngineThreadCaches) ----
+#ifndef OPF_ENGINE_THREAD_CACHES_TYPES
+#define OPF_ENGINE_THREAD_CACHES_TYPES
+struct EngineThreadCachesInfo {
+    uint32_t fmemSetupRva = 0;
+    uint32_t fmemClearRva = 0;
+    uint32_t gMallocRva = 0;
+    uint32_t binned2VtableRva = 0;
+    uint32_t binned2SetupRva = 0;
+    uint32_t binned2ClearRva = 0;
+    uint32_t tlsSlotRva = 0;
+    uint32_t oblivionVtableRva = 0;
+    uint32_t oblivionRunSlotRva = 0;
+    uint32_t oblivionRunRva = 0;
+    uint32_t d3d12VtableRva = 0;
+    uint32_t d3d12RunSlotRva = 0;
+    uint32_t d3d12RunRva = 0;
+    uint32_t rhiSubCbRva = 0;
+    uint32_t rhiIntCbRva = 0;
+    uint32_t reserveLeaRva = 0;
+    uint32_t reserveThunkRva = 0;
+    uint32_t reserveBodyRva = 0;
+};
+
+struct EngineThreadCachesStats {
+    uint64_t oblivionInit = 0;
+    uint64_t oblivionClean = 0;
+    uint64_t reserveInit = 0;
+    uint64_t reserveClean = 0;
+    uint64_t rhiSubInit = 0;
+    uint64_t rhiSubClean = 0;
+    uint64_t rhiIntInit = 0;
+    uint64_t rhiIntClean = 0;
+    uint64_t alreadyHadCache = 0;
+    uint64_t skippedUnavailable = 0;
+    uint64_t skippedDetaching = 0;
+    bool installed = false;
+    bool enabled = false;
+};
+#endif
+bool EngineThreadCachesDiscover(const GameModule& game, EngineThreadCachesInfo* out, const char** why = nullptr);
+bool InstallEngineThreadCaches(bool beforeGameCode);
+void SetEngineThreadCaches(bool enabled);
+void LogEngineThreadCachesStats();
+void ShutdownEngineThreadCaches(bool otherThreadsEnded);
+bool EngineThreadCachesInstalled();
+void EngineThreadCachesGetStats(EngineThreadCachesStats* out);
+
+// ---- RT InstanceUploadBuffer stepped growth + Upload Pool Spare-Ahead ----
+void GpuPoolSpareHintUpload(uint32_t bytes);
+bool GpuPoolSpareUploadThrottled();
+uint32_t RtSceneInstanceUploadStepSize(uint32_t need, uint32_t stride);
+
+// ---- npcs/control_rig_init_fast.cpp (ControlRigInitFast) ----
+bool InstallControlRigInitFast(bool beforeGameCode);
+void SetControlRigInitFast(bool enabled);
+void LogControlRigInitFastStats();
+
+// ---- Parallel Anim-Eval Deferral + Deferred-Pass GC Drain + RigImportTemplate Pre-State ----
+bool GcPassIsDeferredNow();
+uint64_t GcPassDeferRemainingMs();
+uint64_t GcPrepAheadTestDeferredDrainLevels();
+bool NpcPacingTestAnimBusyDiscover(const GameModule& game, uint32_t outRvas[7], uint32_t outOffs[5]);
+bool NpcPacingTestAnimBusyCheckObj(int type, const uint8_t* inst, const uint8_t* (*skelCls)(), const uint8_t* (*charCls)(),
+                                   const uint8_t* (*appearCls)(), void* (*weakGet)(const void*), uint32_t animTaskOff,
+                                   uint32_t bodyOff, uint32_t headOff, uint32_t appearOff, uint32_t appearHeadWeakOff,
+                                   uint32_t fadeOwnerOff);
+void NpcPacingTestSetAnimBusy(bool (*cb)(int type, const uint8_t* inst, uintptr_t key));
+void NpcPacingTestAnimBusyCounts(uint64_t* deferred, uint64_t* fallbackBound, bool reset);
+uint64_t* RigTmplTestCallImport(uint8_t* rig, uint8_t* ctrl, uint64_t* ret, const uint8_t* skel, const uint64_t* ns, int replace,
+                                int removeObsolete, int select, int undo, void* fakeOrigImport);
+void RigTmplTestGetPreCounts(long long outCounts[3], int outRange[4]);
+
+// ---- Rollback, Unwind, Stage-B Weak-Identity & LoadFast Self-Test Helpers ----
+const char* WaterInfoTestRollback();
+const char* RigTmplTestRollbackAndUnwind();
+const char* LumenNarrowTestRollback(const GameModule& game);
+const char* LumenScanCullTestRollback();
+const char* StreamGranularityTestRollback();
+const char* StreamChurnTestRollback();
+bool StreamBehindLoadingTestFastTravelLate();
+void NpcPacingTestStageBCounts(uint64_t out[9], bool reset);
+bool NpcPacingTestStageBWeakReResolveUnit();
+bool LoadFastTestQueryCsFault();
+bool LoadFastTestHardeningUnit();
+const char* LoadFastTestInstallTransaction();
+bool PsoPrecompileTestLoadingBurstUnit();
+const char* CloudEmptyLayerTestRollback();
+const char* MapCaptureAnimTestRollback();
+const char* MapOpenSplitTestRollback();
+const char* MapIconBuildOnceTestRollback();
+const char* HavokPickWarningTestRollback();
+const char* HorseFadeGuardTestRollback();
+const char* FarPawnMoveTestRollback();
+const char* BodySpreadTestRollback();
+const char* FlowOverlapsOnceTestRollback();
+const char* FrameGenPacingTestExportPair();
+const char* RdgParallelTranslateTestSwitchHardening();
 
 }  // namespace opf

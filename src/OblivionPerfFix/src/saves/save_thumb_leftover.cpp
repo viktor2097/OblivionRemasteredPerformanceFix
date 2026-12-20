@@ -27,6 +27,7 @@
 // What changes: later menu screenshots no longer copy into the finished save's buffer (nothing reads it before the next
 // save resets it); gameplay and thumbnails are the same. Start-up only (hooks), then live 0/1.
 #include "common.h"
+#include "rollback_safe.h"
 
 #include <atomic>
 #include <cstring>
@@ -94,19 +95,18 @@ uint8_t* JumpThunk(void* target)
     const uint8_t jmpAbs[6] = {0xFF, 0x25, 0, 0, 0, 0};
     memcpy(region, jmpAbs, sizeof jmpAbs);
     memcpy(region + sizeof jmpAbs, &target, sizeof target);
-    DWORD old;
-    VirtualProtect(region, 16, PAGE_EXECUTE_READ, &old);
-    FlushInstructionCache(GetCurrentProcess(), region, 16);
+    if (!rollback::SealExecMemoryOrFree(region, 16, "thumbleft")) return nullptr;
     return region;
 }
 
-// A call's rel32 pointed at thunk (start-up, before game code runs).
-bool RedirectSite(uint8_t* call, uint8_t* thunk)
+// A call's rel32 prepared to point at thunk (start-up, before game code runs).
+bool MakeCallSite(uint8_t* call, const uint8_t* thunk, rollback::PatchSite* out)
 {
     const int64_t rel = thunk - (call + 5);
     if (call[0] != 0xE8 || rel != static_cast<int32_t>(rel)) return false;
     const int32_t rel32 = static_cast<int32_t>(rel);
-    return WriteCode(call + 1, std::span<const uint8_t>(reinterpret_cast<const uint8_t*>(&rel32), 4));
+    *out = rollback::PatchSite::MakeCode(call + 1, &rel32, 4);
+    return out->snapshotOk;
 }
 
 uint64_t* AddRawHook(void* delegate, uint64_t* outHandle, void* object, void* fn)
@@ -245,17 +245,34 @@ bool InstallSaveThumbLeftoverFix(bool beforeGameCode)
     g_rawExec = s.rawExec;
     uint8_t* const addThunk = JumpThunk(reinterpret_cast<void*>(&AddRawHook));
     uint8_t* const removeThunk = JumpThunk(reinterpret_cast<void*>(&RemoveHook));
-    if (!addThunk || !removeThunk) { Log("[thumbleft] no memory near the game's code: SaveThumbLeftoverFix not installed"); return false; }
-    // The Remove redirect first: with only it in place, nothing is remembered, so it passes through.
-    g_removeThunk = removeThunk;
-    if (!RedirectSite(s.removeCall, removeThunk)) {
-        g_removeThunk = nullptr;
+    if (!addThunk || !removeThunk) {
+        if (addThunk) FreeOwnCode(addThunk);
+        if (removeThunk) FreeOwnCode(removeThunk);
+        Log("[thumbleft] no memory near the game's code: SaveThumbLeftoverFix not installed");
+        return false;
+    }
+    rollback::PatchSite patchSites[2]{};
+    if (!MakeCallSite(s.removeCall, removeThunk, &patchSites[0])) {
+        FreeOwnCode(addThunk);
+        FreeOwnCode(removeThunk);
         Log("[thumbleft] the callback's Remove call could not be redirected: SaveThumbLeftoverFix not installed");
         return false;
     }
-    if (!RedirectSite(s.addRawCall, addThunk)) {
-        Log("[thumbleft] the service binding's AddRaw call could not be redirected: SaveThumbLeftoverFix not installed (the "
-            "Remove redirect passes through)");
+    if (!MakeCallSite(s.addRawCall, addThunk, &patchSites[1])) {
+        FreeOwnCode(addThunk);
+        FreeOwnCode(removeThunk);
+        Log("[thumbleft] the service binding's AddRaw call could not be redirected: SaveThumbLeftoverFix not installed");
+        return false;
+    }
+    // The Remove redirect first: with only it in place, nothing is remembered, so it passes through.
+    g_removeThunk = removeThunk;
+    const rollback::RollbackOutcome outcome = rollback::ApplyPatchTransaction(
+        patchSites, removeThunk, {}, /*liveExposed=*/false, "thumbleft", {}, addThunk);
+    if (!outcome.applied) {
+        if (outcome.canClearOriginals) g_removeThunk = nullptr;
+        Log("[thumbleft] %s: SaveThumbLeftoverFix not installed",
+            outcome.failedSite == 0 ? "the callback's Remove call could not be redirected"
+                                    : "the service binding's AddRaw call could not be redirected");
         return false;
     }
     g_installed = true;

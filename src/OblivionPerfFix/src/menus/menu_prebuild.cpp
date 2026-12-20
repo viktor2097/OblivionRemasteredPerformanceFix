@@ -50,6 +50,7 @@
 // values). Start-up install when != 0 (the TakeWidget_Private detour), then live; switched off, a tree already held is still
 // handed out at the next open (the same tree stock would build) or let go at the next loading screen. MenuPrebuildMB (default 32): the RAM cap. Not installed with the lab's MenuBuildProbe (same entry).
 #include "common.h"
+#include "rollback_safe.h"
 
 #include <psapi.h>
 
@@ -982,15 +983,18 @@ bool InstallMenuPrebuildLoad(bool beforeGameCode, int mode, bool takeOwnedElsewh
     const Pattern pp = ParsePattern(kTakePrivate);
     uint8_t* const region = AllocNearGame(96);
     if (!region || !BuildSlot(priv, pp, reinterpret_cast<void*>(&PrivHook), region)) {
+        if (region) FreeOwnCode(region);
         Log("[menuprebuild] MenuPrebuildLoad: no trampoline for TakeWidget_Private: not installed");
         return false;
     }
-    DWORD old;
-    VirtualProtect(region, 96, PAGE_EXECUTE_READ, &old);
-    FlushInstructionCache(GetCurrentProcess(), region, 96);
     const int64_t rel = (region + 64) - (priv + 5);
     if (rel != static_cast<int32_t>(rel)) {
+        FreeOwnCode(region);
         Log("[menuprebuild] MenuPrebuildLoad: the trampoline is out of jump range: not installed");
+        return false;
+    }
+    if (!rollback::SealExecMemoryOrFree(region, 96, "menuprebuild")) {
+        Log("[menuprebuild] MenuPrebuildLoad: could not make trampoline executable: not installed");
         return false;
     }
     g.origPrivate = reinterpret_cast<TakePrivFn>(region);
@@ -1004,7 +1008,14 @@ bool InstallMenuPrebuildLoad(bool beforeGameCode, int mode, bool takeOwnedElsewh
     code[0] = 0xE9;
     const int32_t rel32 = static_cast<int32_t>(rel);
     memcpy(code + 1, &rel32, 4);
-    if (!WriteCode(priv, std::span<const uint8_t>(code, pp.bytes.size()))) return false;
+    const rollback::PatchSite site = rollback::PatchSite::MakeCode(priv, code, pp.bytes.size());
+    const rollback::RollbackOutcome outcome =
+        rollback::ApplyPatchTransaction(std::span<const rollback::PatchSite>(&site, 1), region, {}, /*liveExposed=*/false, "menuprebuild");
+    if (!outcome.applied) {
+        if (outcome.canClearOriginals) g.origPrivate = nullptr;
+        Log("[menuprebuild] MenuPrebuildLoad: TakeWidget_Private could not be patched: not installed");
+        return false;
+    }
     g.installed = true;
     g_mode.store(mode, std::memory_order_relaxed);
     Log("[menuprebuild] MenuPrebuildLoad %d: TakeWidget_Private exe+0x%llX hooked, TakeWidget exe+0x%llX, MyGCWidget +0x%X", mode,

@@ -44,6 +44,7 @@
 // gets an entry jump that counts triggers per form id (any character), type -1 adds release them, and the remove handler's
 // stop call is redirected: its record is taken off when no trigger of that shader is on its way.
 #include "common.h"
+#include "rollback_safe.h"
 
 #include <atomic>
 #include <cstdio>
@@ -485,14 +486,21 @@ bool Discover(const GameModule& game, StarlightLoadFixInfo* d, const char** why)
     return true;
 }
 
-bool WriteRel(uint8_t* at, uint8_t op, const uint8_t* to, size_t len)
+bool BuildRelPatch(uint8_t* at, uint8_t op, const uint8_t* to, size_t len, rollback::PatchSite* out)
 {
     const int64_t rel = to - (at + 5);
-    if (rel != static_cast<int32_t>(rel)) return false;
+    if (rel != static_cast<int32_t>(rel) || len < 5 || len > 8) return false;
     uint8_t b[8] = {op, 0, 0, 0, 0, 0xCC, 0xCC, 0xCC};
     const int32_t r32 = static_cast<int32_t>(rel);
     memcpy(b + 1, &r32, 4);
-    return WriteCode(at, std::span<const uint8_t>(b, len));
+    *out = rollback::PatchSite::MakeCode(at, b, len);
+    return out->snapshotOk;
+}
+
+rollback::RollbackOutcome PatchStarlightLoadSites(std::span<const rollback::PatchSite> sites, uint8_t* mem,
+                                                  bool liveExposed, const rollback::RollbackOps& ops)
+{
+    return rollback::ApplyPatchTransaction(sites, mem, {}, liveExposed, "starlight-load", ops);
 }
 
 void StubJump(uint8_t* at, const void* to)
@@ -528,6 +536,17 @@ bool ApplyStarlightLoadFix()
     if (!Discover(game, &d, &why)) { Log("[starlight-load] %s: fix not installed", why); return false; }
     uint8_t* const mem = AllocNearGame(160);
     if (!mem) { Log("[starlight-load] no memory near the game's code: fix not installed"); return false; }
+    // Validate rel32 reach and snapshot all 5 original slices (including the final shaderTrigger) BEFORE sealing or writing.
+    rollback::PatchSite sites[5]{};
+    if (!BuildRelPatch(d.addSite, 0xE8, mem + 48, 5, &sites[0]) ||
+        !BuildRelPatch(d.stopTail, 0xE9, mem + 64, 5, &sites[1]) ||
+        !BuildRelPatch(d.shaderStopCall, 0xE8, mem + 128, 5, &sites[2]) ||
+        !BuildRelPatch(d.startHandler, 0xE9, mem + 32, kStartEntry, &sites[3]) ||
+        !BuildRelPatch(d.shaderTrigger, 0xE9, mem + 112, kShaderTriggerEntry, &sites[4])) {
+        FreeOwnCode(mem);
+        Log("[starlight-load] stub out of reach: fix not installed");
+        return false;
+    }
     // mem+0: the start handler's first 8 bytes, then jmp [rip] back to start+8; +32 / +48 / +64: jmp [rip] to the hooks
     memcpy(mem, d.startHandler, kStartEntry);
     StubJump(mem + kStartEntry, d.startHandler + kStartEntry);
@@ -539,37 +558,26 @@ bool ApplyStarlightLoadFix()
     StubJump(mem + 80 + kShaderTriggerEntry, d.shaderTrigger + kShaderTriggerEntry);
     StubJump(mem + 112, reinterpret_cast<const void*>(&ShaderTriggerHook));
     StubJump(mem + 128, reinterpret_cast<const void*>(&ShaderStopHook));
-    DWORD old;
-    if (!VirtualProtect(mem, 160, PAGE_EXECUTE_READ, &old)) { FreeOwnCode(mem); Log("[starlight-load] could not make the stub executable: fix not installed"); return false; }
-    FlushInstructionCache(GetCurrentProcess(), mem, 160);
+    if (!rollback::SealExecMemoryOrFree(mem, 160, "starlight-load")) {
+        Log("[starlight-load] could not make the stub executable: fix not installed");
+        return false;
+    }
     ResetKinds();
     g_startTramp = reinterpret_cast<StartFn>(mem);
     g_shaderTramp = reinterpret_cast<ShaderTriggerFn>(mem + 80);
     g_add = reinterpret_cast<AddFn>(d.add);
     g_stop = reinterpret_cast<StopFn>(d.stop);
     g_mem = mem;
-    // The add and the stop first (each a single call or jump: on its own the game's behaviour), the start handler last.
-    uint8_t addBefore[5], tailBefore[5], shaderStopBefore[5], startBefore[kStartEntry];
-    memcpy(addBefore, d.addSite, 5);
-    memcpy(tailBefore, d.stopTail, 5);
-    memcpy(shaderStopBefore, d.shaderStopCall, 5);
-    memcpy(startBefore, d.startHandler, kStartEntry);
-    bool ok = WriteRel(d.addSite, 0xE8, mem + 48, 5);
-    ok = ok && WriteRel(d.stopTail, 0xE9, mem + 64, 5);
-    ok = ok && WriteRel(d.shaderStopCall, 0xE8, mem + 128, 5);
-    ok = ok && WriteRel(d.startHandler, 0xE9, mem + 32, kStartEntry);
-    ok = ok && WriteRel(d.shaderTrigger, 0xE9, mem + 112, kShaderTriggerEntry);
-    if (!ok) {
-        WriteCode(d.addSite, std::span<const uint8_t>(addBefore, 5));
-        WriteCode(d.stopTail, std::span<const uint8_t>(tailBefore, 5));
-        WriteCode(d.shaderStopCall, std::span<const uint8_t>(shaderStopBefore, 5));
-        WriteCode(d.startHandler, std::span<const uint8_t>(startBefore, kStartEntry));
-        g_startTramp = nullptr;
-        g_shaderTramp = nullptr;
-        g_add = nullptr;
-        g_stop = nullptr;
-        g_mem = nullptr;
-        FreeOwnCode(mem);
+    const bool liveExposed = (CurrentLoadStage() == LoadStage::Late);
+    const rollback::RollbackOutcome outcome = PatchStarlightLoadSites(sites, mem, liveExposed, rollback::RollbackOps{});
+    if (!outcome.applied) {
+        if (outcome.canClearOriginals) {
+            g_startTramp = nullptr;
+            g_shaderTramp = nullptr;
+            g_add = nullptr;
+            g_stop = nullptr;
+            g_mem = nullptr;
+        }
         Log("[starlight-load] could not patch the status-effect handlers: fix not installed");
         return false;
     }
@@ -648,5 +656,39 @@ void StarlightLoadFixTestRedirect(void* fakeStart, void* fakeAdd, void* fakeStop
 void StarlightLoadFixTestNow(uint64_t ms) { g_testNow = ms; }
 
 void StarlightLoadFixTestResetKinds() { ResetKinds(); }
+
+rollback::RollbackOutcome StarlightLoadTestRollback(std::span<const rollback::PatchSite> sites, uint8_t* mem,
+                                                    bool liveExposed, const rollback::RollbackOps& ops,
+                                                    bool* originalsKept)
+{
+    const StartFn prevStart = g_startTramp;
+    const ShaderTriggerFn prevShader = g_shaderTramp;
+    const AddFn prevAdd = g_add;
+    const StopFn prevStop = g_stop;
+    uint8_t* const prevMem = g_mem;
+    g_startTramp = reinterpret_cast<StartFn>(uintptr_t{0x1110});
+    g_shaderTramp = reinterpret_cast<ShaderTriggerFn>(uintptr_t{0x2220});
+    g_add = reinterpret_cast<AddFn>(uintptr_t{0x3330});
+    g_stop = reinterpret_cast<StopFn>(uintptr_t{0x4440});
+    g_mem = mem;
+    const rollback::RollbackOutcome out = PatchStarlightLoadSites(sites, mem, liveExposed, ops);
+    if (!out.applied && out.canClearOriginals) {
+        g_startTramp = nullptr;
+        g_shaderTramp = nullptr;
+        g_add = nullptr;
+        g_stop = nullptr;
+        g_mem = nullptr;
+    }
+    if (originalsKept) {
+        *originalsKept = (g_startTramp != nullptr && g_shaderTramp != nullptr && g_add != nullptr &&
+                          g_stop != nullptr && g_mem != nullptr);
+    }
+    g_startTramp = prevStart;
+    g_shaderTramp = prevShader;
+    g_add = prevAdd;
+    g_stop = prevStop;
+    g_mem = prevMem;
+    return out;
+}
 
 }  // namespace opf

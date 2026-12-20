@@ -58,6 +58,7 @@
 // causes is compared with the zone's previous one: the masked tree hash; differences counted). Installed at start-up, then
 // live; a change of the value forgets every zone's recorded inputs.
 #include "common.h"
+#include "rollback_safe.h"
 
 #include <atomic>
 #include <cstdio>
@@ -487,7 +488,15 @@ bool Fail(const char* why)
 // jmp [rip] to the hook; fn's first 5 bytes become a jmp to region+32 (one aligned qword, compare-exchange).
 bool Detour(uint8_t* fn, const uint8_t* prologue, size_t len, void* hook, uint8_t* region, bool beforeGameCode)
 {
-    if (len < 5 || len > 16 || memcmp(fn, prologue, len) != 0) return false;
+    if (len < 5 || len > 16 || memcmp(fn, prologue, len) != 0) {
+        FreeOwnCode(region);
+        return false;
+    }
+    const int64_t rel = (region + 32) - (fn + 5);
+    if (rel != static_cast<int32_t>(rel)) {
+        FreeOwnCode(region);
+        return false;
+    }
     const uint8_t jmpAbs[6] = {0xFF, 0x25, 0, 0, 0, 0};
     uint8_t* const resume = fn + len;
     memcpy(region, prologue, len);
@@ -495,28 +504,15 @@ bool Detour(uint8_t* fn, const uint8_t* prologue, size_t len, void* hook, uint8_
     memcpy(region + len + 6, &resume, sizeof resume);
     memcpy(region + 32, jmpAbs, sizeof jmpAbs);
     memcpy(region + 38, &hook, sizeof hook);
-    DWORD old;
-    VirtualProtect(region, 64, PAGE_EXECUTE_READ, &old);
-    FlushInstructionCache(GetCurrentProcess(), region, 64);
-    const int64_t rel = (region + 32) - (fn + 5);
-    if (rel != static_cast<int32_t>(rel)) return false;
+    if (!rollback::SealExecMemoryOrFree(region, 64, "waterskip")) return false;
     uint8_t jmp[5] = {0xE9, 0, 0, 0, 0};
     const int32_t rel32 = static_cast<int32_t>(rel);
     memcpy(jmp + 1, &rel32, sizeof rel32);
-    const uintptr_t at = reinterpret_cast<uintptr_t>(fn);
-    if ((at & 7) + sizeof jmp <= 8) {
-        auto* q = reinterpret_cast<volatile LONG64*>(at & ~uintptr_t{7});
-        if (!CodeSiteProtect(const_cast<LONG64*>(q), 8, &old)) return false;
-        const LONG64 was = *q;
-        LONG64 now = was;
-        memcpy(reinterpret_cast<uint8_t*>(&now) + (at & 7), jmp, sizeof jmp);
-        const bool ok = InterlockedCompareExchange64(q, now, was) == was;
-        VirtualProtect(const_cast<LONG64*>(q), 8, old, &old);
-        FlushInstructionCache(GetCurrentProcess(), const_cast<LONG64*>(q), 8);
-        if (ok) RecordOwnWrite(fn, sizeof jmp);
-        return ok;
-    }
-    return beforeGameCode && WriteCode(fn, std::span<const uint8_t>(jmp, sizeof jmp));
+    const rollback::RollbackOutcome outcome = rollback::CommitSingleSiteAtomic(
+        fn, prologue, jmp, sizeof jmp, beforeGameCode, region, {}, "waterskip");
+    if (!outcome.applied) return false;
+    RecordOwnWrite(fn, sizeof jmp);
+    return true;
 }
 
 uint8_t* One(const Section& s, const char* pattern)
@@ -588,17 +584,26 @@ bool InstallWaterRebuildSkip(bool beforeGameCode)
     uint8_t* const region = AllocNearGame(64);
     uint8_t* const region2 = AllocNearGame(64);
     uint8_t* const region3 = AllocNearGame(64);
-    if (!region || !region2 || !region3) return Fail("no free memory near the game's code");
+    if (!region || !region2 || !region3) {
+        if (region) FreeOwnCode(region);
+        if (region2) FreeOwnCode(region2);
+        if (region3) FreeOwnCode(region3);
+        return Fail("no free memory near the game's code");
+    }
     g_sceneProxy = s.sceneProxyOff;
     g_oCreate = reinterpret_cast<CreateProxyFn>(region3);
     g_weak = reinterpret_cast<WeakGetFn>(s.weakGet);
     g_oNotify = reinterpret_cast<NotifyFn>(region);
     g_oRebuild = reinterpret_cast<RebuildFn>(region2);
     // the rebuild's detour first: the callback's decisions rely on the rebuilds being recorded
-    if (!Detour(s.rebuild, kRebuildPrologue, sizeof kRebuildPrologue, reinterpret_cast<void*>(&HookRebuild), region2, beforeGameCode))
+    if (!Detour(s.rebuild, kRebuildPrologue, sizeof kRebuildPrologue, reinterpret_cast<void*>(&HookRebuild), region2, beforeGameCode)) {
+        FreeOwnCode(region);
+        FreeOwnCode(region3);
         return Fail("RebuildWaterMesh's entry could not be detoured (another mod hooks it?)");
+    }
     // then the proxy safety net (it only acts on meshes whose mark we took back)
     if (!Detour(s.createProxy, kCreatePrologue, sizeof kCreatePrologue, reinterpret_cast<void*>(&HookCreateProxy), region3, beforeGameCode)) {
+        FreeOwnCode(region);
         g_mode = 0;
         return Fail("CreateSceneProxy's entry could not be detoured (another mod hooks it?)");
     }

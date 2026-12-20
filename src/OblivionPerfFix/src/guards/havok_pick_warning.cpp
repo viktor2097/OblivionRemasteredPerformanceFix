@@ -17,6 +17,7 @@
 // function as before. Nothing else changes: the counters are reset by the game's code right after the call, as
 // they are after the box, and the cap is applied where it always was.
 #include "common.h"
+#include "rollback_safe.h"
 
 #include <atomic>
 #include <cstring>
@@ -144,6 +145,31 @@ bool StartsWith(const GameModule& game, const uint8_t* s, const char* prefix)
     return game.rdata.Contains(s) && game.rdata.Contains(s + n) && memcmp(s, prefix, n) == 0;
 }
 
+bool CommitHavokPickGuard(void** slot, void* current, const uint8_t* callReturn, const uint32_t* picks,
+                          const uint32_t* maxPicks, bool liveExposed, const rollback::RollbackOps& ops = {},
+                          rollback::RollbackOutcome* outOutcome = nullptr)
+{
+    if (!slot) return false;
+    g_original = reinterpret_cast<HandlerFn>(current);
+    g_return = callReturn;
+    g_picks = picks;
+    g_max = maxPicks;
+    const rollback::PatchSite site = rollback::PatchSite::MakePointerWithOrig(
+        slot, current, reinterpret_cast<void*>(&Hook));
+    const rollback::RollbackOutcome ro = rollback::ApplyPatchTransaction(
+        std::span<const rollback::PatchSite>(&site, 1), nullptr, {}, liveExposed, "picks", ops);
+    if (outOutcome) *outOutcome = ro;
+    if (!ro.applied) {
+        if (ro.canClearOriginals) {
+            g_original = nullptr;
+            g_return = nullptr;
+        }
+        return false;
+    }
+    g_slot = slot;
+    return true;
+}
+
 }  // namespace
 
 bool ApplyHavokPickWarningGuard()
@@ -189,17 +215,11 @@ bool ApplyHavokPickWarningGuard()
         Log("[picks] the warning handler's import is not user32's MessageBoxA: guard not installed");
         return false;
     }
-    g_original = reinterpret_cast<HandlerFn>(current);
-    g_return = at + kWarnCall + 2;
-    g_picks = reinterpret_cast<const uint32_t*>(picks);
-    g_max = reinterpret_cast<const uint32_t*>(max);
-    if (!WritePointer(slot, reinterpret_cast<void*>(&Hook))) {
+    if (!CommitHavokPickGuard(slot, current, at + kWarnCall + 2, reinterpret_cast<const uint32_t*>(picks),
+                              reinterpret_cast<const uint32_t*>(max), CurrentLoadStage() == LoadStage::Late)) {
         Log("[picks] could not write the handler pointer: guard not installed");
-        g_original = nullptr;
-        g_return = nullptr;
         return false;
     }
-    g_slot = slot;
     Log("[picks] pick warning at exe+0x%llX (handler exe+0x%llX through exe+0x%llX, iMaxPicks %u): the warning box is held back, "
         "the pick cap stays: guard installed",
         static_cast<unsigned long long>(g_return - game.base), static_cast<unsigned long long>(handler - game.base),
@@ -235,6 +255,114 @@ void HavokPickWarningGuardTestFunctions(void* fakeHandler, const void* returnAdd
 {
     if (fakeHandler) g_original = reinterpret_cast<HandlerFn>(fakeHandler);
     g_testReturn = returnAddress;
+}
+
+const char* HavokPickWarningTestRollback()
+{
+    void** const savedSlot = g_slot;
+    const HandlerFn savedOrig = g_original;
+    const uint8_t* const savedReturn = g_return;
+    const uint32_t* const savedPicks = g_picks;
+    const uint32_t* const savedMax = g_max;
+    const void* const savedTestReturn = g_testReturn;
+    const bool savedEnabled = g_enabled.load();
+    const uint64_t savedHeld = g_heldBack.load();
+    const uint64_t savedFwd = g_forwarded.load();
+    const int savedTextLogs = g_textLogs;
+    char savedLastText[kTextKeep];
+    memcpy(savedLastText, g_lastText, sizeof savedLastText);
+
+    struct Mock {
+        bool failRestore = false;
+        int writeCalls = 0;
+        int fakeCalls = 0;
+    };
+    static Mock* s_m = nullptr;
+    auto fakeOrig = +[](const char*, const char*, uint64_t) -> uint64_t {
+        if (s_m) ++s_m->fakeCalls;
+        return 0x55AAu;
+    };
+    auto writePtr = +[](void** slot, void* value) -> bool {
+        const int n = s_m ? ++s_m->writeCalls : 0;
+        if (n == 1) {
+            // Simulate completed pointer exchange followed by failed reprotection.
+            *slot = value;
+            return false;
+        }
+        if (s_m && s_m->failRestore) return false;
+        *slot = value;
+        return true;
+    };
+
+    const char* fail = nullptr;
+    uint8_t fakeRetBytes[2] = {};
+    uint32_t fakePicks = 41, fakeMax = 40;
+
+    // (a) Completed pointer exchange + failed reprotection + successful restore -> restores slot and clears originals.
+    {
+        void* fakeSlot = reinterpret_cast<void*>(fakeOrig);
+        g_slot = nullptr;
+        g_original = nullptr;
+        g_return = nullptr;
+        Mock m{};
+        s_m = &m;
+        rollback::RollbackOps ops{};
+        ops.writePointer = writePtr;
+        rollback::RollbackOutcome ro{};
+        const bool ok = CommitHavokPickGuard(&fakeSlot, fakeSlot, &fakeRetBytes[0], &fakePicks, &fakeMax,
+                                             /*liveExposed=*/false, ops, &ro);
+        s_m = nullptr;
+        if (ok || !ro.allRestored || !ro.canClearOriginals || m.writeCalls != 2 ||
+            fakeSlot != reinterpret_cast<void*>(fakeOrig) || g_original != nullptr || g_return != nullptr ||
+            g_slot != nullptr) {
+            fail = "picks rollback clean: expected restored slot and cleared g_original/g_return";
+        }
+    }
+
+    // (b) Completed pointer exchange + failed reprotection + failed restore -> retains g_original and g_return callable.
+    if (!fail) {
+        void* fakeSlot = reinterpret_cast<void*>(fakeOrig);
+        g_slot = nullptr;
+        g_original = nullptr;
+        g_return = nullptr;
+        g_enabled.store(true);
+        g_textLogs = 3;
+        Mock m{};
+        m.failRestore = true;
+        s_m = &m;
+        rollback::RollbackOps ops{};
+        ops.writePointer = writePtr;
+        rollback::RollbackOutcome ro{};
+        const bool ok = CommitHavokPickGuard(&fakeSlot, fakeSlot, &fakeRetBytes[0], &fakePicks, &fakeMax,
+                                             /*liveExposed=*/false, ops, &ro);
+        if (ok || ro.allRestored || ro.canClearOriginals || m.writeCalls != 2 ||
+            fakeSlot != reinterpret_cast<void*>(&Hook) || g_original != fakeOrig || g_return != &fakeRetBytes[0] ||
+            g_slot != nullptr) {
+            fail = "picks rollback retained: expected g_original and g_return preserved after unrestored exchange";
+        } else {
+            g_testReturn = &fakeRetBytes[1];
+            const uint64_t rFwd = reinterpret_cast<HandlerFn>(fakeSlot)("WARNING", "other", 0);
+            g_testReturn = &fakeRetBytes[0];
+            const uint64_t rHeld = reinterpret_cast<HandlerFn>(fakeSlot)("WARNING", "picks", 0);
+            if (rFwd != 0x55AAu || m.fakeCalls != 1 || rHeld != 0u) {
+                fail = "picks rollback retained: surviving hook did not remain callable with preserved originals";
+            }
+        }
+        s_m = nullptr;
+    }
+
+    g_slot = savedSlot;
+    g_original = savedOrig;
+    g_return = savedReturn;
+    g_picks = savedPicks;
+    g_max = savedMax;
+    g_testReturn = savedTestReturn;
+    g_enabled.store(savedEnabled);
+    g_heldBack.store(savedHeld);
+    g_forwarded.store(savedFwd);
+    g_textLogs = savedTextLogs;
+    memcpy(g_lastText, savedLastText, sizeof savedLastText);
+    return fail;
 }
 
 }  // namespace opf

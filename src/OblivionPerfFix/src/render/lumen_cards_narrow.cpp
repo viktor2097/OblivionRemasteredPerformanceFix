@@ -53,6 +53,7 @@
 // Single render-thread use: Decide, VerifyUpload and ResetHook run on the render thread only, after UpdateLumenScene waited for the setup task.
 // Checked at run time: a call from another thread goes to stock and forgets everything.
 #include "common.h"
+#include "rollback_safe.h"
 
 #include <windows.h>
 
@@ -129,9 +130,11 @@ constexpr char kLoop[] =
 
 constexpr int32_t kMinNarrow = 32;           // smaller primitives go whole: nothing to gain
 constexpr int32_t kMaxGroupPrims = 4096;     // a group with more primitives than this is not understood
-constexpr uint32_t kMaxDest = 1u << 23;      // instances covered by g_own and g_copy (8 M entries)
+constexpr uint32_t kMaxDest = 1u << 24;      // instances covered by g_own (16M = FGPUScene MAX_INSTANCE_ID)
+constexpr uint32_t kInitDestCommit = 1u << 23;  // initial 32 MB commit (8M); grows lazily to 64 MB only if needed
 constexpr int32_t kMaxQueue = 1 << 16;       // queued primitives per call
-constexpr int32_t kMaxGroups = 1 << 16;      // changed groups per call: past it the scan costs real time, so stock and forget
+constexpr int32_t kMaxPairs = 1 << 16;       // narrowed instance updates per call (g_pairs capacity: 512 KiB)
+constexpr int32_t kMaxGroups = 1 << 21;      // changed groups scanned per call (2M: covers large cell-unload bursts where 99% are removed)
 
 struct Offsets {
     uint32_t list, groupList, groupsData, bits, bitsNum, sceneData, primNumInst, primOffset, primIndices, primGroupsNum, extBuffer, upload;
@@ -149,7 +152,8 @@ struct Slot { const void* p; int32_t offset, count; uint32_t id; uint32_t tag; u
 constexpr uint32_t kSlotBits = 16, kSlots = 1u << kSlotBits, kProbe = 32;
 Slot* g_slots = nullptr;
 uint32_t g_used = 0;
-uint32_t* g_own = nullptr;    // kMaxDest: id of the last whole send of this destination; 1 = a primitive without a record; 0 = none
+uint32_t* g_own = nullptr;    // kMaxDest VA reserved, lazily committed up to g_ownCommitted
+uint32_t g_ownCommitted = 0;
 uint8_t* g_queueFull = nullptr;  // kMaxQueue: this call: 1 = this queue entry goes whole
 struct Pair { uint32_t dest; int32_t value; };
 Pair* g_pairs = nullptr;      // kMaxGroups: this call: the changed instances to send
@@ -177,7 +181,8 @@ Ctx g_ctx{};
 enum Why { kWNoNarrow, kWBuffer, kWEvery, kWTooBig, kWUpload, kWQueue, kWGroups, kWBad, kWAnomaly, kWCapacity, kWCount };
 struct Sum {
     std::atomic<uint64_t> calls{0}, narrow{0}, why[kWCount]{}, wouldSend{0}, sent{0}, primsNarrow{0}, primsFull{0}, ns{0}, maxUs{0}, clears{0}, verified{0}, diffs{0},
-        unrepaired{0}, verifyNs{0}, seenIndices{0}, resets{0}, noUploadListed{0}, lostQueue{0}, lostEntries{0}, dropped{0}, otherThread{0};
+        unrepaired{0}, verifyNs{0}, seenIndices{0}, resets{0}, noUploadListed{0}, lostQueue{0}, lostEntries{0}, dropped{0}, otherThread{0},
+        resetOverflow{0}, maxGroupList{0};
 };
 Sum g_sum;
 inline void Add(std::atomic<uint64_t>& a, uint64_t v) { a.store(a.load(std::memory_order_relaxed) + v, std::memory_order_relaxed); }
@@ -276,6 +281,17 @@ bool DecideInner(const void* scene, const void* lsdv, void* ub, uint32_t numIndi
     if (!ubOk) { ClearAll(); return StockCall(kWUpload); }
     if (g_n.uploadEvery && *g_n.uploadEvery != 0) { ClearAll(); return StockCall(kWEvery); }
     if (numIndices > kMaxDest) { ClearAll(); return StockCall(kWTooBig); }
+    if (numIndices > g_ownCommitted) {
+        uint32_t want = (numIndices + ((1u << 20) - 1u)) & ~((1u << 20) - 1u);
+        if (want > kMaxDest) want = kMaxDest;
+        const size_t addBytes = static_cast<size_t>(want - g_ownCommitted) * sizeof(uint32_t);
+        if (!VirtualAlloc(g_own + g_ownCommitted, addBytes, MEM_COMMIT, PAGE_READWRITE)) {
+            ClearAll();
+            return StockCall(kWTooBig);
+        }
+        g_ownCommitted = want;
+        Log("[lumennarrow] g_own lazily committed to %u instances (%u MiB)", g_ownCommitted, (g_ownCommitted * 4u) >> 20);
+    }
 
     // Another scene's data, a replaced buffer or a new size: forget everything. This call's sends are whole, so records from here on are good.
     const void* const buf = Rd<const void*>(lsd, g_n.extBuffer);
@@ -289,13 +305,17 @@ bool DecideInner(const void* scene, const void* lsdv, void* ub, uint32_t numIndi
     }
     if (g_used > kSlots / 4 * 3) ClearAll();
     const uint32_t call = ++g_call;
-    if (g_nextId > 0xFFFE0000u) { ClearAll(); memset(g_own, 0, kMaxDest * sizeof(uint32_t)); g_nextId = 2; }
+    if (g_nextId > 0xFFFE0000u) { ClearAll(); memset(g_own, 0, static_cast<size_t>(g_ownCommitted) * sizeof(uint32_t)); g_nextId = 2; }
 
     const int32_t* const list = Rd<const int32_t*>(lsd, g_n.list);
     const int32_t listNum = Rd<int32_t>(lsd, g_n.list + 8);
     void* const* const prims = Rd<void* const*>(scene, g_n.sceneData);
     const int32_t primNum = Rd<int32_t>(scene, g_n.sceneData + 8);
     if (listNum > kMaxQueue) { ClearAll(); return StockCall(kWQueue); }
+    const int32_t* const gl = Rd<const int32_t*>(lsd, g_n.groupList);
+    const int32_t glNum = Rd<int32_t>(lsd, g_n.groupList + 8);
+    if (glNum > 0) Max(g_sum.maxGroupList, static_cast<uint64_t>(glNum));
+    if (glNum > kMaxGroups) { ClearAll(); return StockCall(kWGroups); }
 
     // Pass 1: each queued primitive, whole or narrow.
     uint64_t wouldSend = 0, whole = 0;
@@ -337,15 +357,19 @@ bool DecideInner(const void* scene, const void* lsdv, void* ub, uint32_t numIndi
     }
 
     // Pass 2: the changed groups. A primitive that was not queued loses its record, as stock would re-send it whole next time.
-    const int32_t* const gl = Rd<const int32_t*>(lsd, g_n.groupList);
-    const int32_t glNum = Rd<int32_t>(lsd, g_n.groupList + 8);
-    if (glNum > kMaxGroups) { ClearAll(); return StockCall(kWGroups); }
+    // Hoist the allocation bitset lookup: large cell-unload bursts list 500K-1.1M removed groups whose alloc bit is 0,
+    // which are skipped in 3 instructions without touching groupsData or g_pairs.
     const uint8_t* const groups = Rd<const uint8_t*>(lsd, g_n.groupsData);
     const int32_t groupsNum = Rd<int32_t>(lsd, g_n.groupsData + 8);
+    const int32_t bitsNum = Rd<int32_t>(lsd, g_n.bitsNum);
+    const uint32_t* allocWords = Rd<const uint32_t*>(lsd, g_n.bits + 0x10);
+    if (!allocWords) allocWords = reinterpret_cast<const uint32_t*>(lsd + g_n.bits);
+    const int32_t validLimit = groupsNum < bitsNum ? groupsNum : bitsNum;
     int32_t pairs = 0;
     for (int32_t i = 0; i < glNum; ++i) {
         const int32_t g = gl[i];
-        if (g < 0 || g >= groupsNum || !GroupAllocated(lsd, g)) continue;  // as the stock upload of the groups: a removed group has no primitive left
+        if (static_cast<uint32_t>(g) >= static_cast<uint32_t>(validLimit)) continue;
+        if (((allocWords[static_cast<uint32_t>(g) >> 5] >> (static_cast<uint32_t>(g) & 31u)) & 1u) == 0) continue;
         const uint8_t* const e = groups + static_cast<int64_t>(g) * kGroupStride;
         const int32_t pn = Rd<int32_t>(e, kGPrimNum);
         if (pn < 0 || pn > kMaxGroupPrims) { ClearAll(); return StockCall(kWAnomaly); }
@@ -359,6 +383,7 @@ bool DecideInner(const void* scene, const void* lsdv, void* ub, uint32_t numIndi
             if (s->state != kStateNarrow) continue;        // goes whole
             const int32_t inst = Rd<int32_t>(e, kGInstance);
             if (pn != 1 || inst < 0 || inst >= s->count || GroupIndices(p)[inst] != g) { ClearAll(); return StockCall(kWAnomaly); }
+            if (pairs >= kMaxPairs) { ClearAll(); return StockCall(kWGroups); }
             g_pairs[pairs++] = Pair{static_cast<uint32_t>(s->offset + inst), Rd<int32_t>(e, kGMeshCards)};
         }
     }
@@ -468,6 +493,7 @@ void ResetHook(const void* lsdv)
     g_ran = false;
     const int32_t listNum = Rd<int32_t>(lsd, g_n.list + 8);
     const int32_t glNum = Rd<int32_t>(lsd, g_n.groupList + 8);
+    if (glNum > 0) Max(g_sum.maxGroupList, static_cast<uint64_t>(glNum));
     if (!ran) {
         if (glNum > 0) Add(g_sum.noUploadListed, 1);
         if (listNum > 0) {
@@ -478,14 +504,20 @@ void ResetHook(const void* lsdv)
     const int32_t from = ran ? g_processed : 0;
     if (g_used && glNum > from) {
         if (glNum - from > kMaxGroups) {
+            Add(g_sum.resetOverflow, 1);
             ClearAll();
         } else {
             const int32_t* const gl = Rd<const int32_t*>(lsd, g_n.groupList);
             const uint8_t* const groups = Rd<const uint8_t*>(lsd, g_n.groupsData);
             const int32_t groupsNum = Rd<int32_t>(lsd, g_n.groupsData + 8);
+            const int32_t bitsNum = Rd<int32_t>(lsd, g_n.bitsNum);
+            const uint32_t* allocWords = Rd<const uint32_t*>(lsd, g_n.bits + 0x10);
+            if (!allocWords) allocWords = reinterpret_cast<const uint32_t*>(lsd + g_n.bits);
+            const int32_t validLimit = groupsNum < bitsNum ? groupsNum : bitsNum;
             for (int32_t i = from; i < glNum; ++i) {
                 const int32_t g = gl[i];
-                if (g < 0 || g >= groupsNum || !GroupAllocated(lsd, g)) continue;
+                if (static_cast<uint32_t>(g) >= static_cast<uint32_t>(validLimit)) continue;
+                if (((allocWords[static_cast<uint32_t>(g) >> 5] >> (static_cast<uint32_t>(g) & 31u)) & 1u) == 0) continue;
                 const uint8_t* const e = groups + static_cast<int64_t>(g) * kGroupStride;
                 const int32_t pn = Rd<int32_t>(e, kGPrimNum);
                 if (pn < 0 || pn > kMaxGroupPrims) { ClearAll(); break; }
@@ -512,7 +544,7 @@ int KeyValue(int raw)
     return raw == 1 || raw == 2 ? 1 : 0;
 }
 
-struct Snap { uint64_t calls, narrow, why[kWCount], wouldSend, sent, primsNarrow, primsFull, ns, clears, verified, diffs, unrepaired, verifyNs, resets, noUploadListed, lostQueue, lostEntries, dropped, otherThread; };
+struct Snap { uint64_t calls, narrow, why[kWCount], wouldSend, sent, primsNarrow, primsFull, ns, clears, verified, diffs, unrepaired, verifyNs, resets, noUploadListed, lostQueue, lostEntries, dropped, otherThread, resetOverflow; };
 Snap g_last{};
 
 Snap Take()
@@ -522,7 +554,7 @@ Snap Take()
     n.calls = L(g_sum.calls); n.narrow = L(g_sum.narrow); n.wouldSend = L(g_sum.wouldSend); n.sent = L(g_sum.sent); n.primsNarrow = L(g_sum.primsNarrow);
     n.primsFull = L(g_sum.primsFull); n.ns = L(g_sum.ns); n.clears = L(g_sum.clears); n.verified = L(g_sum.verified); n.diffs = L(g_sum.diffs);
     n.unrepaired = L(g_sum.unrepaired); n.verifyNs = L(g_sum.verifyNs); n.resets = L(g_sum.resets); n.noUploadListed = L(g_sum.noUploadListed); n.lostQueue = L(g_sum.lostQueue);
-    n.lostEntries = L(g_sum.lostEntries); n.dropped = L(g_sum.dropped); n.otherThread = L(g_sum.otherThread);
+    n.lostEntries = L(g_sum.lostEntries); n.dropped = L(g_sum.dropped); n.otherThread = L(g_sum.otherThread); n.resetOverflow = L(g_sum.resetOverflow);
     for (int i = 0; i < kWCount; ++i) n.why[i] = L(g_sum.why[i]);
     return n;
 }
@@ -693,16 +725,25 @@ size_t BuildResetStub(uint8_t* m, const void* target, const uint8_t* displaced, 
     return static_cast<size_t>(m - start);
 }
 
+bool BuildJmpBytes(const uint8_t* site, size_t len, const uint8_t* stub, uint8_t (&out)[16])
+{
+    if (!site || !stub || len < 5 || len > 16) return false;
+    const int64_t d = stub - (site + 5);
+    const int32_t rel = static_cast<int32_t>(d);
+    if (d != rel) return false;
+    memset(out, 0x90, sizeof out);
+    out[0] = 0xE9;
+    memcpy(out + 1, &rel, 4);
+    return true;
+}
+
 bool PatchJmp(uint8_t* site, size_t len, uint8_t* stub)
 {
     uint8_t jmp[16];
-    memset(jmp, 0x90, sizeof jmp);
-    const int64_t d = stub - (site + 5);
-    const int32_t rel = static_cast<int32_t>(d);
-    if (d != rel || len < 5 || len > sizeof jmp) return false;
-    jmp[0] = 0xE9;
-    memcpy(jmp + 1, &rel, 4);
-    return WriteCode(site, std::span<const uint8_t>(jmp, len));
+    if (!BuildJmpBytes(site, len, stub, jmp)) return false;
+    const rollback::PatchSite patchSite = rollback::PatchSite::MakeCode(site, jmp, len);
+    return rollback::ApplyPatchTransaction(
+        std::span<const rollback::PatchSite>(&patchSite, 1), nullptr, {}, /*liveExposed=*/false, "lumennarrow").applied;
 }
 
 bool PatchCall(uint8_t* call, uint8_t* target)
@@ -710,7 +751,9 @@ bool PatchCall(uint8_t* call, uint8_t* target)
     const int64_t d = target - (call + 5);
     const int32_t rel = static_cast<int32_t>(d);
     if (d != rel) return false;
-    return WriteCode(call + 1, std::span<const uint8_t>(reinterpret_cast<const uint8_t*>(&rel), 4));
+    const rollback::PatchSite patchSite = rollback::PatchSite::MakeCode(call + 1, &rel, 4);
+    return rollback::ApplyPatchTransaction(
+        std::span<const rollback::PatchSite>(&patchSite, 1), nullptr, {}, /*liveExposed=*/false, "lumennarrow").applied;
 }
 
 // The game's unwind record of the function holding pc, from the image's exception directory. nullptr if none, or a chained one.
@@ -777,10 +820,19 @@ bool AllocTables(bool proof)
 {
     const auto A = [](size_t n) { return VirtualAlloc(nullptr, n, MEM_COMMIT | MEM_RESERVE, PAGE_READWRITE); };
     g_slots = static_cast<Slot*>(A(kSlots * sizeof(Slot)));
-    g_own = static_cast<uint32_t*>(A(kMaxDest * sizeof(uint32_t)));
+    g_own = static_cast<uint32_t*>(VirtualAlloc(nullptr, static_cast<size_t>(kMaxDest) * sizeof(uint32_t), MEM_RESERVE, PAGE_NOACCESS));
+    if (g_own) {
+        if (VirtualAlloc(g_own, static_cast<size_t>(kInitDestCommit) * sizeof(uint32_t), MEM_COMMIT, PAGE_READWRITE)) {
+            g_ownCommitted = kInitDestCommit;
+        } else {
+            VirtualFree(g_own, 0, MEM_RELEASE);
+            g_own = nullptr;
+            g_ownCommitted = 0;
+        }
+    }
     (void)proof;
     g_queueFull = static_cast<uint8_t*>(A(kMaxQueue));
-    g_pairs = static_cast<Pair*>(A(kMaxGroups * sizeof(Pair)));
+    g_pairs = static_cast<Pair*>(A(kMaxPairs * sizeof(Pair)));
     return g_slots && g_own && g_queueFull && g_pairs;
 }
 
@@ -817,8 +869,15 @@ void LogLumenCardsNarrowStats()
     Snap& last = g_last;
     const auto D = [&](uint64_t Snap::*f) { return static_cast<unsigned long long>(n.*f - last.*f); };
     if (n.calls == last.calls && n.resets == last.resets) return;
-    Log("[lumennarrow] stats: mode %d, uploads %llu, narrowed %llu, instances stock would send %llu, sent %llu, render-thread ms %.3f, forgets %llu",
-        g_mode.load(), D(&Snap::calls), D(&Snap::narrow), D(&Snap::wouldSend), D(&Snap::sent), static_cast<double>(n.ns - last.ns) / 1e6, D(&Snap::clears));
+    const uint64_t maxGl = g_sum.maxGroupList.exchange(0, std::memory_order_relaxed);
+    Log("[lumennarrow] stats: mode %d, uploads %llu, narrowed %llu, instances stock would send %llu, sent %llu, render-thread ms %.3f, forgets %llu "
+        "(why grp=%llu q=%llu buf=%llu cap=%llu rstOvf=%llu maxGl=%llu)",
+        g_mode.load(), D(&Snap::calls), D(&Snap::narrow), D(&Snap::wouldSend), D(&Snap::sent), static_cast<double>(n.ns - last.ns) / 1e6, D(&Snap::clears),
+        static_cast<unsigned long long>(n.why[kWGroups] - last.why[kWGroups]),
+        static_cast<unsigned long long>(n.why[kWQueue] - last.why[kWQueue]),
+        static_cast<unsigned long long>(n.why[kWBuffer] - last.why[kWBuffer]),
+        static_cast<unsigned long long>(n.why[kWCapacity] - last.why[kWCapacity]),
+        D(&Snap::resetOverflow), static_cast<unsigned long long>(maxGl));
     last = n;
 }
 
@@ -845,10 +904,25 @@ bool InstallLumenCardsNarrow(bool beforeGameCode, int key)
     if (!mem) { Log("[lumennarrow] LumenCardsNarrow: no memory near the game's code: not installed"); return false; }
     const size_t len = BuildStub(mem, reinterpret_cast<const void*>(&Decide), f.site, f.site + kSiteLen, f.exitTo);
     const size_t lenReset = BuildResetStub(mem + kOffReset, reinterpret_cast<const void*>(&ResetHook), f.resetSite, f.resetSite + kResetLen);
-    if (len > kStubBytes || lenReset > kOffUpload - kOffReset) { Log("[lumennarrow] LumenCardsNarrow: stub too long: not installed"); return false; }
+    if (len > kStubBytes || lenReset > kOffUpload - kOffReset) {
+        FreeOwnCode(mem);
+        Log("[lumennarrow] LumenCardsNarrow: stub too long: not installed");
+        return false;
+    }
+    uint8_t resetJmp[16]{}, loopJmp[16]{};
+    if (!BuildJmpBytes(f.resetSite, kResetLen, mem + kOffReset, resetJmp) || !BuildJmpBytes(f.site, kSiteLen, mem, loopJmp)) {
+        FreeOwnCode(mem);
+        Log("[lumennarrow] LumenCardsNarrow: stubs out of reach: not installed");
+        return false;
+    }
     const uint8_t* const infoLoop = FindUnwindInfo(game, f.site);
     const uint8_t* const infoReset = FindUnwindInfo(game, f.resetSite);
     const bool unwind = infoLoop && infoReset && BuildUnwind(mem + kOffU1, infoLoop) && BuildUnwind(mem + kOffU2, infoReset);
+    if (!unwind) {
+        FreeOwnCode(mem);
+        Log("[lumennarrow] LumenCardsNarrow: missing unwind data for non-leaf stubs: aborted before any EXE write");
+        return false;
+    }
     auto* const table = reinterpret_cast<RUNTIME_FUNCTION*>(mem + kOffTable);
     table[0].BeginAddress = 0;
     table[0].EndAddress = static_cast<DWORD>(len);
@@ -856,17 +930,24 @@ bool InstallLumenCardsNarrow(bool beforeGameCode, int key)
     table[1].BeginAddress = static_cast<DWORD>(kOffReset);
     table[1].EndAddress = static_cast<DWORD>(kOffReset + lenReset);
     table[1].UnwindData = static_cast<DWORD>(kOffU2);
-    DWORD old;
-    VirtualProtect(mem, kBlock, PAGE_EXECUTE_READ, &old);
-    FlushInstructionCache(GetCurrentProcess(), mem, kBlock);
-    if (!unwind || !RtlAddFunctionTable(table, 2, reinterpret_cast<DWORD64>(mem))) Log("[lumennarrow] no unwind data for the stubs: a stack in a dump won't walk past them");
+    if (!rollback::SealExecMemoryOrFree(mem, kBlock, "lumennarrow")) return false;
+    if (!rollback::RegisterUnwindOrFree(mem, table, 2, "lumennarrow")) return false;
     g_n = f.o;
     g_mode = startMode;
     g_lastMode = g_mode.load();
-    // Decide stays off (g_ready) until every patch is in. The loop goes last: a failure before it leaves the game's loop running as stock.
-    if (!PatchJmp(f.resetSite, kResetLen, mem + kOffReset)) { Log("[lumennarrow] LumenCardsNarrow: could not patch the lists' reset: stays stock"); return false; }
+    // Decide stays off (g_ready) until the full transaction succeeds.
+    const rollback::PatchSite patchSites[2] = {
+        rollback::PatchSite::MakeCode(f.resetSite, resetJmp, kResetLen),
+        rollback::PatchSite::MakeCode(f.site, loopJmp, kSiteLen),
+    };
+    const rollback::RollbackOutcome outcome = rollback::ApplyPatchTransaction(
+        patchSites, mem, rollback::UnwindReg{table, true}, /*liveExposed=*/false, "lumennarrow");
+    if (!outcome.applied) {
+        Log("[lumennarrow] LumenCardsNarrow: patch transaction failed at site %zu (%s): stays stock",
+            outcome.failedSite, outcome.allRestored ? "verified rolled back" : "rollback INCOMPLETE; retaining stubs");
+        return false;
+    }
     g_resetPatched = true;
-    if (!PatchJmp(f.site, kSiteLen, mem)) { Log("[lumennarrow] LumenCardsNarrow: could not patch the loop: stays stock (the reset hook already in does nothing)"); return false; }
     g_ready = true;
     const char* const modes = "0 stock, 1 fix";
     Log("[lumennarrow] LumenCardsNarrow installed: loop exe+0x%X (exit exe+0x%X), lists' reset exe+0x%X; list +0x%X, changed groups +0x%X, groups +0x%X, buffer +0x%X, upload buffer +0x%X; "
@@ -889,24 +970,33 @@ bool LumenListsResetObserve(void (*observer)(const void*), const char** why)
         uint8_t* const mem = AllocNearGame(kBlock);
         if (!mem) { *why = "no memory near the game's code"; return false; }
         const size_t len = BuildResetStub(mem, reinterpret_cast<const void*>(&ResetOnlyHook), f.resetSite, f.resetSite + kResetLen);
-        if (len > kOffU) { *why = "stub too long"; return false; }
+        if (len > kOffU) { FreeOwnCode(mem); *why = "stub too long"; return false; }
+        uint8_t resetJmp[16]{};
+        if (!BuildJmpBytes(f.resetSite, kResetLen, mem, resetJmp)) { FreeOwnCode(mem); *why = "reset stub out of reach"; return false; }
         const uint8_t* const info = FindUnwindInfo(game, f.resetSite);
         auto* const table = reinterpret_cast<RUNTIME_FUNCTION*>(mem + kOffTable);
         table[0].BeginAddress = 0;
         table[0].EndAddress = static_cast<DWORD>(len);
         table[0].UnwindData = static_cast<DWORD>(kOffU);
         const bool unwind = info && BuildUnwind(mem + kOffU, info);
-        DWORD old;
-        VirtualProtect(mem, kBlock, PAGE_EXECUTE_READ, &old);
-        FlushInstructionCache(GetCurrentProcess(), mem, kBlock);
-        if (!unwind || !RtlAddFunctionTable(table, 1, reinterpret_cast<DWORD64>(mem))) Log("[lumennarrow] no unwind data for the reset-only stub");
-        g_resetObserver = observer;  // before the patch: the stub calls it from the first reset on
-        if (!PatchJmp(f.resetSite, kResetLen, mem)) { g_resetObserver = nullptr; *why = "could not patch the lists' reset"; return false; }
+        if (!unwind) { FreeOwnCode(mem); *why = "missing unwind data for reset-only stub"; return false; }
+        if (!rollback::SealExecMemoryOrFree(mem, kBlock, "lumennarrow")) { *why = "could not make reset-only stub executable"; return false; }
+        if (!rollback::RegisterUnwindOrFree(mem, table, 1, "lumennarrow")) { *why = "could not register unwind data for reset-only stub"; return false; }
+        void (*const prevObserver)(const void*) = g_resetObserver.exchange(observer, std::memory_order_release);
+        const rollback::PatchSite site = rollback::PatchSite::MakeCode(f.resetSite, resetJmp, kResetLen);
+        const rollback::RollbackOutcome outcome = rollback::ApplyPatchTransaction(
+            std::span<const rollback::PatchSite>(&site, 1), mem, rollback::UnwindReg{table, true},
+            /*liveExposed=*/false, "lumennarrow");
+        if (!outcome.applied) {
+            if (outcome.canClearOriginals) g_resetObserver.store(prevObserver, std::memory_order_release);
+            *why = "could not patch the lists' reset";
+            return false;
+        }
         g_resetPatched = true;
         Log("[lumennarrow] the lists' reset (exe+0x%X) patched for an observer only (LumenCardsNarrow not installed)", static_cast<unsigned>(f.resetSite - game.base));
         return true;
     }
-    g_resetObserver = observer;
+    g_resetObserver.store(observer, std::memory_order_release);
     return true;
 }
 
@@ -1129,8 +1219,7 @@ int LumenNarrowTestUnwind(const GameModule& game)
     };
     Walk(mem + kStubCallReturn, 0x270, 8);
     Walk(mem + 512 + kResetCallReturn, 0x8F0, 16);
-    RtlDeleteFunctionTable(table);
-    FreeOwnCode(mem);
+    if (RtlDeleteFunctionTable(table) != FALSE) FreeOwnCode(mem);
     return fail;
 }
 
@@ -1379,7 +1468,7 @@ int LumenNarrowTestLogic()
     g_slots = static_cast<Slot*>(A(kSlots * sizeof(Slot)));
     g_own = static_cast<uint32_t*>(A(kMaxDest * sizeof(uint32_t)));
     g_queueFull = static_cast<uint8_t*>(A(kMaxQueue));
-    g_pairs = static_cast<Pair*>(A(kMaxGroups * sizeof(Pair)));
+    g_pairs = static_cast<Pair*>(A(kMaxPairs * sizeof(Pair)));
     if (!g_slots || !g_own || !g_queueFull || !g_pairs) return -1;
     const Exec x = BuildExec(reinterpret_cast<const void*>(&Decide), reinterpret_cast<const void*>(&ResetHook));
     if (!x.mem) return -1;
@@ -1772,6 +1861,7 @@ int LumenNarrowTestLogic()
     FreeOwnCode(g_pairs);
     g_slots = nullptr;
     g_own = nullptr;
+    g_ownCommitted = 0;
     g_queueFull = nullptr;
     g_pairs = nullptr;
     g_n = savedN;
@@ -1779,6 +1869,288 @@ int LumenNarrowTestLogic()
     g_lastNum = 0;
     g_thread = 0;
     return static_cast<int>(fail);
+}
+
+bool LumenCardsNarrowTestLargeListUnit()
+{
+    const Offsets savedN = g_n;
+    g_n = kFakeOffsets;
+    const auto A = [](size_t n) { return VirtualAlloc(nullptr, n, MEM_COMMIT | MEM_RESERVE, PAGE_READWRITE); };
+    g_slots = static_cast<Slot*>(A(kSlots * sizeof(Slot)));
+    g_own = static_cast<uint32_t*>(A(kMaxDest * sizeof(uint32_t)));
+    g_ownCommitted = kMaxDest;
+    g_queueFull = static_cast<uint8_t*>(A(kMaxQueue));
+    g_pairs = static_cast<Pair*>(A(kMaxPairs * sizeof(Pair)));
+    if (!g_slots || !g_own || !g_queueFull || !g_pairs) return false;
+    const Exec x = BuildExec(reinterpret_cast<const void*>(&Decide), reinterpret_cast<const void*>(&ResetHook));
+    if (!x.mem) return false;
+    LARGE_INTEGER fq;
+    QueryPerformanceFrequency(&fq);
+    g_qpcToMs = 1000.0 / static_cast<double>(fq.QuadPart);
+    g_ready = true;
+    g_failed = false;
+    g_mode = 1;
+    g_lastMode = 1;
+    g_lastLsd = nullptr;
+    g_lastBuf = nullptr;
+    g_lastNum = 0;
+    g_used = 0;
+    g_thread = 0;
+    g_ran = false;
+
+    bool ok = true;
+    {
+        auto fp = std::make_unique<Fake>();
+        Fake& f = *fp;
+        f.Init(&x);
+        f.PerInstance(0, 100, 100, 1000);
+        // Prime slot ownership with a whole send
+        if (f.Go({0}, {}, 2048) || f.Sent() != 100) ok = false;
+        // Build a 100,000-entry changed-group list (> 65536 old limit): 99,999 removed (unallocated) + 1 live group!
+        const int liveG = f.G(0, 7);
+        f.GroupField(liveG, kGMeshCards) = 7777;
+        f.model[0][7] = 7777;
+        const int removedG = 500;  // never allocated -> bit is 0
+        std::vector<int32_t> big(100000, removedG);
+        big[75000] = liveG;
+        void* p = big.data();
+        const int32_t n = static_cast<int32_t>(big.size());
+        f.SetLists({0}, {});
+        memcpy(f.lsd + g_n.groupList, &p, 8);
+        memcpy(f.lsd + g_n.groupList + 8, &n, 4);
+        const uint64_t clearsBefore = g_sum.clears.load(std::memory_order_relaxed);
+        const bool narrowed = f.Run(2048);
+        const uint64_t clearsAfter = g_sum.clears.load(std::memory_order_relaxed);
+        if (!narrowed || f.Sent() != 1 || f.fixGpu[100 + 7] != 7777 || clearsAfter != clearsBefore) ok = false;
+        // Also verify ResetHook with 100,000 removed groups does NOT clear slots
+        g_ran = false;
+        const int32_t zeroQ = 0;
+        memcpy(f.lsd + g_n.list + 8, &zeroQ, 4);
+        ResetHook(f.lsd);
+        if (g_used == 0 || g_sum.clears.load(std::memory_order_relaxed) != clearsBefore) ok = false;
+        p = f.changed;
+        memcpy(f.lsd + g_n.groupList, &p, 8);
+    }
+
+    g_mode = 0;
+    g_lastMode = 0;
+    g_ready = false;
+    FreeOwnCode(x.mem);
+    FreeOwnCode(g_slots);
+    FreeOwnCode(g_own);
+    FreeOwnCode(g_queueFull);
+    FreeOwnCode(g_pairs);
+    g_slots = nullptr;
+    g_own = nullptr;
+    g_ownCommitted = 0;
+    g_queueFull = nullptr;
+    g_pairs = nullptr;
+    g_n = savedN;
+    g_lastLsd = g_lastBuf = nullptr;
+    g_lastNum = 0;
+    g_thread = 0;
+    return ok;
+}
+
+namespace {
+struct NarrowRbState {
+    bool failProtect = false;
+    bool failFlush = false;
+    bool failAddFn = false;
+    int failWriteAt = 0;
+    bool failRestore = false;
+    int writeCalls = 0;
+    int addFnCalls = 0;
+    int delFnCalls = 0;
+    int freeCalls = 0;
+    int tornCalls = 0;
+};
+NarrowRbState* g_narrowRb = nullptr;
+void NarrowRbOnTorn(const char*, const void*, size_t, void*)
+{
+    if (g_narrowRb) ++g_narrowRb->tornCalls;
+}
+BOOL NarrowRbProtect(void* a, size_t n, DWORD p, DWORD* o)
+{
+    if (g_narrowRb && g_narrowRb->failProtect) return FALSE;
+    return VirtualProtect(a, n, p, o);
+}
+BOOL NarrowRbFlush(HANDLE h, const void* a, size_t n)
+{
+    if (g_narrowRb && g_narrowRb->failFlush) return FALSE;
+    return FlushInstructionCache(h, a, n);
+}
+BOOLEAN NarrowRbAddFn(PRUNTIME_FUNCTION rf, DWORD cnt, DWORD64 base)
+{
+    if (g_narrowRb) {
+        ++g_narrowRb->addFnCalls;
+        if (g_narrowRb->failAddFn) return FALSE;
+    }
+    return RtlAddFunctionTable(rf, cnt, base);
+}
+BOOLEAN NarrowRbDelFn(PRUNTIME_FUNCTION rf)
+{
+    if (g_narrowRb) ++g_narrowRb->delFnCalls;
+    return RtlDeleteFunctionTable(rf);
+}
+BOOL NarrowRbFree(void* base)
+{
+    if (g_narrowRb) ++g_narrowRb->freeCalls;
+    return FreeOwnCode(base);
+}
+bool NarrowRbWrite(void* at, std::span<const uint8_t> bytes)
+{
+    if (!g_narrowRb) return WriteCode(at, bytes);
+    const int call = ++g_narrowRb->writeCalls;
+    if (g_narrowRb->failWriteAt > 0 && call == g_narrowRb->failWriteAt) {
+        // Leave partial 4-of-7-byte tear on the failing site before returning false
+        const size_t tear = bytes.size() > 4 ? 4 : bytes.size();
+        DWORD old = 0;
+        if (VirtualProtect(at, bytes.size(), PAGE_EXECUTE_READWRITE, &old) != FALSE) {
+            memcpy(at, bytes.data(), tear);
+            VirtualProtect(at, bytes.size(), old, &old);
+        }
+        return false;
+    }
+    if (g_narrowRb->failWriteAt > 0 && call > g_narrowRb->failWriteAt && g_narrowRb->failRestore) return false;
+    DWORD old = 0;
+    if (VirtualProtect(at, bytes.size(), PAGE_EXECUTE_READWRITE, &old) == FALSE) return false;
+    memcpy(at, bytes.data(), bytes.size());
+    VirtualProtect(at, bytes.size(), old, &old);
+    FlushInstructionCache(GetCurrentProcess(), at, bytes.size());
+    return true;
+}
+}  // namespace
+
+// Self-test (rollback): exercises LumenCardsNarrow's RX seal, fail-closed unwind registration, and 2-site transaction
+// rollback/retention using real unwind info from `game` on private code copies. Returns nullptr on pass.
+const char* LumenNarrowTestRollback(const GameModule& game)
+{
+    Sites f{};
+    const char* why = "";
+    if (!Discover(game, &f, &why) || !DiscoverReset(game, f.o.list, f.o.groupList, &f.resetSite, &why))
+        return "lumennarrow rollback: discover failed";
+    const uint8_t* const infoLoop = FindUnwindInfo(game, f.site);
+    const uint8_t* const infoReset = FindUnwindInfo(game, f.resetSite);
+    if (!infoLoop || !infoReset) return "lumennarrow rollback: missing real unwind info";
+
+    uint8_t* const fakeExe = AllocNearGame(4096);
+    if (!fakeExe) return "lumennarrow rollback: alloc failed";
+    uint8_t* const sReset = fakeExe + 0x00;
+    uint8_t* const sLoop = fakeExe + 0x40;
+    uint8_t origReset[kResetLen]{}, origLoop[kSiteLen]{};
+    memcpy(origReset, f.resetSite, kResetLen);
+    memcpy(origLoop, f.site, kSiteLen);
+    auto resetSites = [&]() {
+        memcpy(sReset, origReset, kResetLen);
+        memcpy(sLoop, origLoop, kSiteLen);
+    };
+    auto sitesStock = [&]() {
+        return memcmp(sReset, origReset, kResetLen) == 0 && memcmp(sLoop, origLoop, kSiteLen) == 0;
+    };
+
+    constexpr size_t kOffReset = kStubBytes, kOffUpload = kOffReset + 64, kOffU1 = kOffUpload + 16, kOffU2 = kOffU1 + kUnwindMax,
+                     kOffTable = kOffU2 + kUnwindMax, kBlock = kOffTable + 2 * sizeof(RUNTIME_FUNCTION);
+    auto runTx = [&](const rollback::RollbackOps& ops, bool dropUnwind, rollback::RollbackOutcome* outRo) -> bool {
+        uint8_t* const mem = AllocNearGame(kBlock);
+        if (!mem) return false;
+        const size_t len = BuildStub(mem, reinterpret_cast<const void*>(&Decide), sLoop, sLoop + kSiteLen, fakeExe + 0x100);
+        const size_t lenReset = BuildResetStub(mem + kOffReset, reinterpret_cast<const void*>(&ResetHook), sReset, sReset + kResetLen);
+        uint8_t resetJmp[16]{}, loopJmp[16]{};
+        if (len > kStubBytes || lenReset > kOffUpload - kOffReset ||
+            !BuildJmpBytes(sReset, kResetLen, mem + kOffReset, resetJmp) || !BuildJmpBytes(sLoop, kSiteLen, mem, loopJmp)) {
+            (ops.freeCode ? ops.freeCode : &FreeOwnCode)(mem);
+            return false;
+        }
+        const bool unwind = !dropUnwind && BuildUnwind(mem + kOffU1, infoLoop) && BuildUnwind(mem + kOffU2, infoReset);
+        if (!unwind) {
+            (ops.freeCode ? ops.freeCode : &FreeOwnCode)(mem);
+            return false;
+        }
+        auto* const table = reinterpret_cast<RUNTIME_FUNCTION*>(mem + kOffTable);
+        table[0].BeginAddress = 0;
+        table[0].EndAddress = static_cast<DWORD>(len);
+        table[0].UnwindData = static_cast<DWORD>(kOffU1);
+        table[1].BeginAddress = static_cast<DWORD>(kOffReset);
+        table[1].EndAddress = static_cast<DWORD>(kOffReset + lenReset);
+        table[1].UnwindData = static_cast<DWORD>(kOffU2);
+        if (!rollback::SealExecMemoryOrFree(mem, kBlock, "lumennarrow-test", ops)) return false;
+        if (!rollback::RegisterUnwindOrFree(mem, table, 2, "lumennarrow-test", ops)) return false;
+        const rollback::PatchSite patchSites[2] = {
+            rollback::PatchSite::MakeCode(sReset, resetJmp, kResetLen),
+            rollback::PatchSite::MakeCode(sLoop, loopJmp, kSiteLen),
+        };
+        const rollback::RollbackOutcome ro = rollback::ApplyPatchTransaction(
+            patchSites, mem, rollback::UnwindReg{table, true}, false, "lumennarrow-test", ops);
+        if (outRo) *outRo = ro;
+        return ro.applied;
+    };
+
+    const char* fail = nullptr;
+    // 1. Missing unwind / RX protect failure / flush failure / RtlAddFunctionTable failure all abort before EXE write
+    for (int mode = 0; mode < 4 && !fail; ++mode) {
+        resetSites();
+        NarrowRbState st{};
+        st.failProtect = (mode == 1);
+        st.failFlush = (mode == 2);
+        st.failAddFn = (mode == 3);
+        g_narrowRb = &st;
+        rollback::RollbackOps ops{};
+        ops.protectMem = &NarrowRbProtect;
+        ops.flushCache = &NarrowRbFlush;
+        ops.addFnTable = &NarrowRbAddFn;
+        ops.deleteFnTable = &NarrowRbDelFn;
+        ops.freeCode = &NarrowRbFree;
+        ops.writeCode = &NarrowRbWrite;
+        const bool ok = runTx(ops, mode == 0, nullptr);
+        g_narrowRb = nullptr;
+        if (ok || !sitesStock() || st.writeCalls != 0 || st.freeCalls != 1)
+            fail = "lumennarrow rollback: prep failure must abort before EXE write and free mem";
+        else if (mode < 3 && st.addFnCalls != 0)
+            fail = "lumennarrow rollback: missing unwind or RX/flush failure must abort before RtlAddFunctionTable";
+    }
+
+    // 2. Partial 2-site transaction (reset succeeds, loop tears 4-of-7 bytes and fails): restores BOTH sites, deletes unwind, frees mem
+    if (!fail) {
+        resetSites();
+        NarrowRbState st{};
+        st.failWriteAt = 2;
+        g_narrowRb = &st;
+        rollback::RollbackOps ops{};
+        ops.addFnTable = &NarrowRbAddFn;
+        ops.deleteFnTable = &NarrowRbDelFn;
+        ops.freeCode = &NarrowRbFree;
+        ops.writeCode = &NarrowRbWrite;
+        rollback::RollbackOutcome ro{};
+        const bool ok = runTx(ops, false, &ro);
+        g_narrowRb = nullptr;
+        if (ok || !sitesStock() || !ro.allRestored || !ro.unwindDeleted || !ro.codeFreed || !ro.canClearOriginals)
+            fail = "lumennarrow rollback: partial 2-site failure must roll back both sites, delete unwind, and free mem";
+    }
+
+    // 3. Incomplete rollback with 4-of-7 torn bytes invokes onTornInstruction and retains mem + unwind permanently
+    if (!fail) {
+        resetSites();
+        NarrowRbState st{};
+        st.failWriteAt = 2;
+        st.failRestore = true;
+        g_narrowRb = &st;
+        rollback::RollbackOps ops{};
+        ops.addFnTable = &NarrowRbAddFn;
+        ops.deleteFnTable = &NarrowRbDelFn;
+        ops.freeCode = &NarrowRbFree;
+        ops.writeCode = &NarrowRbWrite;
+        ops.onTornInstruction = &NarrowRbOnTorn;
+        rollback::RollbackOutcome ro{};
+        const bool ok = runTx(ops, false, &ro);
+        g_narrowRb = nullptr;
+        if (ok || ro.allRestored || ro.unwindDeleted || ro.codeFreed || ro.canClearOriginals || st.freeCalls != 0 ||
+            !ro.tornInstruction || st.tornCalls != 1)
+            fail = "lumennarrow rollback: unrepairable torn write must invoke onTornInstruction and retain mem/unwind";
+    }
+
+    FreeOwnCode(fakeExe);
+    return fail;
 }
 
 }  // namespace opf

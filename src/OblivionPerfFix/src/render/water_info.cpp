@@ -85,6 +85,8 @@
 // in the same order and the same TArray results. Anything unexpected (the scene's slots are not the two getters, the arrays
 // differ in length, the first or last packed id is not its proxy's own id) runs the stock constructor unchanged.
 #include "common.h"
+#include "rollback_safe.h"
+#include <intrin.h>
 
 #include <algorithm>
 #include <atomic>
@@ -436,19 +438,27 @@ Sites FindSites()
 
 // 12-byte `mov rax, hook; jmp rax` over the first n bytes (whole instructions, no RIP-relative); the trampoline runs
 // them and jumps back. Nothing is written unless everything is ready.
-bool Detour(uint8_t* at, const uint8_t* pro, size_t n, void* hook, void** orig, const char* what)
+bool Detour(uint8_t* at, const uint8_t* pro, size_t n, void* hook, void** orig, const char* what,
+            const rollback::RollbackOps& ops = {})
 {
-    if (!at || n < 12 || n > 16 || memcmp(at, pro, n) != 0) { Log("[water] %s: entry not found or its bytes differ, not hooked", what); return false; }
-    auto* tramp = static_cast<uint8_t*>(VirtualAlloc(nullptr, 64, MEM_COMMIT | MEM_RESERVE, PAGE_READWRITE));
-    if (!tramp) { Log("[water] %s: no memory for the trampoline (error %lu), not hooked", what, GetLastError()); return false; }
+    if (!at || !orig || n < 12 || n > 16 || memcmp(at, pro, n) != 0) {
+        Log("[water] %s: entry not found or its bytes differ, not hooked", what);
+        return false;
+    }
+    auto* tramp = static_cast<uint8_t*>(RegisterOwnCode(VirtualAlloc(nullptr, 64, MEM_COMMIT | MEM_RESERVE, PAGE_READWRITE)));
+    if (!tramp) {
+        Log("[water] %s: no memory for the trampoline (error %lu), not hooked", what, GetLastError());
+        return false;
+    }
     memcpy(tramp, pro, n);
     const uint8_t jmpAbs[6] = {0xFF, 0x25, 0, 0, 0, 0};
     memcpy(tramp + n, jmpAbs, sizeof jmpAbs);
     const uint64_t back = reinterpret_cast<uint64_t>(at + n);
     memcpy(tramp + n + sizeof jmpAbs, &back, sizeof back);
-    DWORD old;
-    VirtualProtect(tramp, 64, PAGE_EXECUTE_READ, &old);
-    FlushInstructionCache(GetCurrentProcess(), tramp, 64);
+    if (!rollback::SealExecMemoryOrFree(tramp, 64, "water", ops)) {
+        Log("[water] %s: could not make trampoline executable, not hooked", what);
+        return false;
+    }
     uint8_t detour[16] = {0x48, 0xB8};  // mov rax, hook ; jmp rax ; int3 padding
     const uint64_t h = reinterpret_cast<uint64_t>(hook);
     memcpy(detour + 2, &h, sizeof h);
@@ -457,9 +467,11 @@ bool Detour(uint8_t* at, const uint8_t* pro, size_t n, void* hook, void** orig, 
     for (size_t i = 12; i < n; ++i) detour[i] = 0xCC;
     void* const prev = *orig;
     *orig = tramp;  // before the write: the hook may run as soon as the bytes are in
-    if (!WriteCode(at, std::span<const uint8_t>(detour, n))) {
-        *orig = prev;
-        FreeOwnCode(tramp);
+    const rollback::PatchSite site = rollback::PatchSite::MakeCode(at, detour, n);
+    const rollback::RollbackOutcome outcome = rollback::ApplyPatchTransaction(
+        std::span<const rollback::PatchSite>(&site, 1), tramp, {}, CurrentLoadStage() == LoadStage::Late, "water", ops);
+    if (!outcome.applied) {
+        if (outcome.canClearOriginals) *orig = prev;
         Log("[water] %s: could not write the entry detour, not hooked", what);
         return false;
     }
@@ -468,17 +480,24 @@ bool Detour(uint8_t* at, const uint8_t* pro, size_t n, void* hook, void** orig, 
 
 // 5-byte jmp at EndFlushResourcesRHI's entry to a near stub (jmp [rip] -> EndFlushHook); the trampoline runs the two
 // moved instructions (sub, cmp) and jumps back to the je at entry+11.
-bool InstallEndFlushDetour(uint8_t* at)
+bool InstallEndFlushDetour(uint8_t* at, const rollback::RollbackOps& ops = {})
 {
     if (!at || memcmp(at, kEndFlushPro, sizeof kEndFlushPro) != 0) {
         Log("[water] WaterCaptureNoRhiFlush: EndFlushResourcesRHI not found or its bytes differ");
         return false;
     }
+    const auto freeFn = ops.freeCode ? ops.freeCode : &FreeOwnCode;
     uint8_t* stub = AllocNearGame(32);
     if (!stub) { Log("[water] WaterCaptureNoRhiFlush: no memory within reach of the game for the stub"); return false; }
-    auto* tramp = static_cast<uint8_t*>(VirtualAlloc(nullptr, 64, MEM_COMMIT | MEM_RESERVE, PAGE_READWRITE));
+    const int64_t rel64 = stub - (at + 5);
+    if (rel64 != static_cast<int32_t>(rel64)) {
+        (void)freeFn(stub);
+        Log("[water] WaterCaptureNoRhiFlush: stub out of reach");
+        return false;
+    }
+    auto* tramp = static_cast<uint8_t*>(RegisterOwnCode(VirtualAlloc(nullptr, 64, MEM_COMMIT | MEM_RESERVE, PAGE_READWRITE)));
     if (!tramp) {
-        FreeOwnCode(stub);
+        (void)freeFn(stub);
         Log("[water] WaterCaptureNoRhiFlush: no memory for the trampoline (error %lu)", GetLastError());
         return false;
     }
@@ -487,23 +506,28 @@ bool InstallEndFlushDetour(uint8_t* at)
     memcpy(tramp + kEndFlushMoved, jmpAbs, 6);
     const uint64_t back = reinterpret_cast<uint64_t>(at + kEndFlushMoved);
     memcpy(tramp + kEndFlushMoved + 6, &back, 8);
-    DWORD old;
-    VirtualProtect(tramp, 64, PAGE_EXECUTE_READ, &old);
-    FlushInstructionCache(GetCurrentProcess(), tramp, 64);
+    if (!rollback::SealExecMemoryOrFree(tramp, 64, "water", ops, stub)) {
+        Log("[water] WaterCaptureNoRhiFlush: could not make trampoline executable");
+        return false;
+    }
     memcpy(stub, jmpAbs, 6);
     const uint64_t hook = reinterpret_cast<uint64_t>(&EndFlushHook);
     memcpy(stub + 6, &hook, 8);
-    VirtualProtect(stub, 32, PAGE_EXECUTE_READ, &old);
-    FlushInstructionCache(GetCurrentProcess(), stub, 32);
+    if (!rollback::SealExecMemoryOrFree(stub, 32, "water", ops, tramp)) {
+        Log("[water] WaterCaptureNoRhiFlush: could not make stub executable");
+        return false;
+    }
     uint8_t patch[kEndFlushMoved] = {0xE9};
-    const int32_t rel = static_cast<int32_t>(stub - (at + 5));
+    const int32_t rel = static_cast<int32_t>(rel64);
     memcpy(patch + 1, &rel, 4);
     for (size_t i = 5; i < kEndFlushMoved; ++i) patch[i] = 0xCC;
+    const EndFlushFn prev = g_endFlush;
     g_endFlush = reinterpret_cast<EndFlushFn>(tramp);
-    if (!WriteCode(at, std::span<const uint8_t>(patch, kEndFlushMoved))) {
-        g_endFlush = nullptr;
-        FreeOwnCode(tramp);
-        FreeOwnCode(stub);
+    const rollback::PatchSite site = rollback::PatchSite::MakeCode(at, patch, kEndFlushMoved);
+    const rollback::RollbackOutcome outcome = rollback::ApplyPatchTransaction(
+        std::span<const rollback::PatchSite>(&site, 1), stub, {}, CurrentLoadStage() == LoadStage::Late, "water", ops, tramp);
+    if (!outcome.applied) {
+        if (outcome.canClearOriginals) g_endFlush = prev;
         Log("[water] WaterCaptureNoRhiFlush: could not write the entry jump");
         return false;
     }
@@ -513,17 +537,25 @@ bool InstallEndFlushDetour(uint8_t* at)
 // 5-byte jmp at a function's entry to a near stub (jmp [rip] -> hook); the trampoline runs the first `moved` bytes (whole
 // instructions, no RIP-relative) and jumps back to entry+moved. The first `proLen` bytes must equal `pro`. Nothing is
 // written unless everything is ready; *orig is set before the write.
-bool InstallNearDetour(uint8_t* at, const uint8_t* pro, size_t proLen, size_t moved, void* hook, void** orig, const char* what)
+bool InstallNearDetour(uint8_t* at, const uint8_t* pro, size_t proLen, size_t moved, void* hook, void** orig, const char* what,
+                       const rollback::RollbackOps& ops = {})
 {
-    if (!at || moved < 5 || moved > proLen || memcmp(at, pro, proLen) != 0) {
+    if (!at || !orig || moved < 5 || moved > proLen || moved > 16 || memcmp(at, pro, proLen) != 0) {
         Log("[water] %s: entry not found or its bytes differ, not hooked", what);
         return false;
     }
+    const auto freeFn = ops.freeCode ? ops.freeCode : &FreeOwnCode;
     uint8_t* stub = AllocNearGame(32);
     if (!stub) { Log("[water] %s: no memory within reach of the game for the stub", what); return false; }
-    auto* tramp = static_cast<uint8_t*>(VirtualAlloc(nullptr, 64, MEM_COMMIT | MEM_RESERVE, PAGE_READWRITE));
+    const int64_t rel64 = stub - (at + 5);
+    if (rel64 != static_cast<int32_t>(rel64)) {
+        (void)freeFn(stub);
+        Log("[water] %s: stub out of reach", what);
+        return false;
+    }
+    auto* tramp = static_cast<uint8_t*>(RegisterOwnCode(VirtualAlloc(nullptr, 64, MEM_COMMIT | MEM_RESERVE, PAGE_READWRITE)));
     if (!tramp) {
-        FreeOwnCode(stub);
+        (void)freeFn(stub);
         Log("[water] %s: no memory for the trampoline (error %lu)", what, GetLastError());
         return false;
     }
@@ -532,24 +564,28 @@ bool InstallNearDetour(uint8_t* at, const uint8_t* pro, size_t proLen, size_t mo
     memcpy(tramp + moved, jmpAbs, 6);
     const uint64_t back = reinterpret_cast<uint64_t>(at + moved);
     memcpy(tramp + moved + 6, &back, 8);
-    DWORD old;
-    VirtualProtect(tramp, 64, PAGE_EXECUTE_READ, &old);
-    FlushInstructionCache(GetCurrentProcess(), tramp, 64);
+    if (!rollback::SealExecMemoryOrFree(tramp, 64, "water", ops, stub)) {
+        Log("[water] %s: could not make trampoline executable", what);
+        return false;
+    }
     memcpy(stub, jmpAbs, 6);
     const uint64_t h = reinterpret_cast<uint64_t>(hook);
     memcpy(stub + 6, &h, 8);
-    VirtualProtect(stub, 32, PAGE_EXECUTE_READ, &old);
-    FlushInstructionCache(GetCurrentProcess(), stub, 32);
+    if (!rollback::SealExecMemoryOrFree(stub, 32, "water", ops, tramp)) {
+        Log("[water] %s: could not make stub executable", what);
+        return false;
+    }
     uint8_t patch[16] = {0xE9};
-    const int32_t rel = static_cast<int32_t>(stub - (at + 5));
+    const int32_t rel = static_cast<int32_t>(rel64);
     memcpy(patch + 1, &rel, 4);
     for (size_t i = 5; i < moved; ++i) patch[i] = 0xCC;
     void* const prev = *orig;
     *orig = tramp;
-    if (!WriteCode(at, std::span<const uint8_t>(patch, moved))) {
-        *orig = prev;
-        FreeOwnCode(tramp);
-        FreeOwnCode(stub);
+    const rollback::PatchSite site = rollback::PatchSite::MakeCode(at, patch, moved);
+    const rollback::RollbackOutcome outcome = rollback::ApplyPatchTransaction(
+        std::span<const rollback::PatchSite>(&site, 1), stub, {}, CurrentLoadStage() == LoadStage::Late, "water", ops, tramp);
+    if (!outcome.applied) {
+        if (outcome.canClearOriginals) *orig = prev;
         Log("[water] %s: could not write the entry jump", what);
         return false;
     }
@@ -570,7 +606,161 @@ void FakeRt(void*, const void*)  // what the water-info render does: FSR3's Post
     WaitOccHook(nullptr, nullptr);
 }
 
+// UpdateWaterInfoRendering constructs three scene renderers using a private helper. These views encode
+// water data, but the stock show flags also submit projected scene decals to the DBuffer and emissive passes.
+// Clear just the Decals bit in the helper's local FEngineShowFlags. No change to the main view, generic
+// captures, reflections, water materials, update frequency or water depth/height encoding.
+constexpr size_t kWaterMask = 0x42c50c9;
+constexpr uint8_t kStock = 0x0f, kWithoutDecals = kStock & ~(1u << (10 - 8));
+bool g_decalInstalled = false, g_decalOff = false;  // serialized startup / ini reload
+
+bool WaterFlagLayout(const GameModule& game, uint8_t expected)
+{
+    const auto* b = game.base;
+    if (!b || game.timeDateStamp != 0xf19077a4u || game.sizeOfImage != 0x09e1e000u) return false;
+    auto text = [&](size_t at, const char* data, size_t n) {
+        return game.text.Contains(b + at) && game.text.Contains(b + at + n - 1) && !memcmp(b + at, data, n);
+    };
+    // Both indices matter. Decals is flag 15 but packed bit 10 in this shipping build. Verify the name,
+    // index, accessor call and corresponding jump table entry, then the actual bit test.
+    constexpr size_t name = 0x31e2c6d, getter = 0x3686280;
+    if (!text(name, "\x48\x8d\x15", 3) || RipTarget(b + name, 3, 7) != b + 0x71638a0 ||
+        !game.rdata.Contains(b + 0x71638a0) || memcmp(b + 0x71638a0, L"Decals", sizeof L"Decals") ||
+        !text(name + 16, "\xba\x0f\0\0\0\x48\x8d\x4b\x08\xe8", 10) ||
+        RipTarget(b + name + 25, 1, 5) != b + getter ||
+        !text(getter + 27, "\x41\x0f\xb6\x84\0\xa0\x68\x68\x03\x41\x8b\x94\x80\x58\x67\x68\x03\x49\x03\xd0\xff\xe2", 22) ||
+        b[0x36868a0 + 15] != 12 || memcmp(b + 0x3686758 + 4 * 12, "\x30\x63\x68\x03", 4) ||
+        !text(0x3686330, "\x8b\x01\xc1\xe8\x0a\x24\x01", 7)) return false;
+    constexpr size_t gt = 0x42ed870, helper = 0x42c5040;
+    if (WaterInfoGtSite() && WaterInfoGtSite() != b + gt) return false;
+    for (size_t offset : {0x90d, 0x1105, 0x1187}) {
+        if (!text(gt + offset, "\xe8", 1) || RipTarget(b + gt + offset, 1, 5) != b + helper) return false;
+    }
+    // One immediate byte of "and eax,0xfcfe0ff5", after loading the local flags and passing their address in r9.
+    return text(helper + 0x6d, "\x8b\x85\x88\x03\0\0\x4c\x8d\x8d\x88\x03\0\0", 13)
+        && text(kWaterMask, "\x25\xf5", 2) && b[kWaterMask + 2] == expected
+        && text(kWaterMask + 3, "\xfe\xfc\x0f\xba\xe8\x15\x89\x85\x88\x03\0\0", 12);
+}
 }  // namespace
+
+// WaterCaptureSharedVT: skips redundant virtual texture page-request feedback inside offscreen
+// water-info captures by using the engine's no-requests BeginUpdate path for those views only.
+// Main views and other scene captures pass through untouched.
+namespace {
+using VtBeginUpdateFn = void* (*)(void*, void*, void*, uint32_t, void*, const uint8_t*);
+VtBeginUpdateFn g_vtBeginUpdate = nullptr;
+std::atomic<int> g_waterSharedVtMode{0};
+std::atomic<uint64_t> waterBegin{}, waterBeginMatched{}, waterBeginApplied{}, waterBeginError{}, normalBegin{};
+const uint8_t* g_waterRenderCallEnd = nullptr;
+uint64_t Fnv1a64(const uint8_t* q, size_t n) {
+    uint64_t k = 14695981039346656037ull;
+    for (size_t j = 0; j < n; ++j) k = (k ^ q[j]) * 1099511628211ull;
+    return k;
+}
+void* WaterSharedVtBeginHook(void* sys, void* out, void* graph, uint32_t level, void* scene, const uint8_t* settings) {
+    if (!t_inWater2) {
+        normalBegin.fetch_add(1, std::memory_order_relaxed);
+        return g_vtBeginUpdate(sys, out, graph, level, scene, settings);
+    }
+    waterBegin.fetch_add(1, std::memory_order_relaxed);
+    if (_ReturnAddress() != g_waterRenderCallEnd || !out || !settings || !graph || settings[1] != 1)
+        return g_vtBeginUpdate(sys, out, graph, level, scene, settings);
+    waterBeginMatched.fetch_add(1, std::memory_order_relaxed);
+    if (g_waterSharedVtMode.load(std::memory_order_relaxed) != 1 || waterBeginError.load(std::memory_order_relaxed))
+        return g_vtBeginUpdate(sys, out, graph, level, scene, settings);
+    alignas(16) uint8_t copy[0x24];
+    memcpy(copy, settings, sizeof(copy));
+    copy[1] = 0;
+    void* res = g_vtBeginUpdate(sys, out, graph, level, scene, copy);
+    void* updater = nullptr;
+    memcpy(&updater, out, sizeof(updater));
+    if (res != out || updater != nullptr) waterBeginError.fetch_add(1, std::memory_order_relaxed);
+    waterBeginApplied.fetch_add(1, std::memory_order_relaxed);
+    return res;
+}
+}
+void LogWaterPageProbe() {
+    if (!g_vtBeginUpdate) return;
+    static uint64_t prev = ~0ull;
+    const auto now = waterBegin.load();
+    if (now == prev) return;
+    prev = now;
+    Log("[waterpages] mode=%d total=%llu matched=%llu applied=%llu errors=%llu other=%llu capture=%llu",
+        g_waterSharedVtMode.load(), now, waterBeginMatched.load(), waterBeginApplied.load(), waterBeginError.load(), normalBegin.load(), g_updates.load());
+}
+void SetWaterCaptureSharedVT(int mode) {
+    if (!g_vtBeginUpdate) return;
+    if (g_waterSharedVtMode.exchange(mode == 1 ? 1 : 0) != (mode == 1 ? 1 : 0) || mode == 2)
+        Log("[waterpages] WaterCaptureSharedVT=%d", g_waterSharedVtMode.load());
+}
+bool InstallWaterCaptureSharedVT(bool early, int mode) {
+    if (!early || !mode || !g_rt || g_vtBeginUpdate) return false;
+    const auto& game = Game();
+    if (!game.base || game.timeDateStamp != 0xf19077a4u || game.sizeOfImage != 0x09e1e000u) return false;
+    auto match = [&](size_t o, size_t n, uint64_t sig) {
+        return game.text.Contains(game.base + o) && game.text.Contains(game.base + o + n - 1) && Fnv1a64(game.base + o, n) == sig;
+    };
+    if (!match(0x249d4c0, 0x270, 0xbc413592dabf1ceaull) || !match(0x2499370, 0xa2, 0xc611bbd49c04e66bull) ||
+        !match(0x1d5be85, 0xa0, 0x5640cbf8e2af2e56ull) || !match(0x249f650, 0x22, 0x7b4f3e1afcf7fbf8ull)) return false;
+    const uint8_t orig[15] = {0x48, 0x89, 0x5c, 0x24, 0x08, 0x48, 0x89, 0x6c, 0x24, 0x10, 0x48, 0x89, 0x74, 0x24, 0x18};
+    g_waterRenderCallEnd = game.base + 0x1d5bef5;
+    if (!Detour(game.base + 0x249d4c0, orig, sizeof orig, reinterpret_cast<void*>(&WaterSharedVtBeginHook),
+                reinterpret_cast<void**>(&g_vtBeginUpdate), "WaterCaptureSharedVT")) return false;
+    SetWaterCaptureSharedVT(mode);
+    Log("[waterpages] ready");
+    return true;
+}
+
+bool SetWaterCaptureNoDecals(bool on)
+{
+    if (!g_decalInstalled) return !on;
+    const auto& game = Game();
+    uint8_t* const site = game.base + kWaterMask + 2;
+    uint8_t cur = 0;
+    if (!rollback::SafeCopyBytes(&cur, site, 1) || (cur != kStock && cur != kWithoutDecals)) {
+        Log("[water] WaterCaptureNoDecals: site changed or unavailable, no change");
+        return false;
+    }
+    g_decalOff = (cur == kWithoutDecals);
+    if (on == g_decalOff) return true;
+    const uint8_t prev = cur;
+    const uint8_t next = on ? kWithoutDecals : kStock;
+    if (!WaterFlagLayout(game, prev)) {
+        Log("[water] WaterCaptureNoDecals: site layout changed, no change");
+        return false;
+    }
+    const rollback::RollbackOutcome ro = rollback::CommitSingleSiteAtomic(
+        site, &prev, &next, 1, /*beforeGameCode=*/false, nullptr, {}, "water");
+    if (!ro.applied) {
+        uint8_t after = 0;
+        if (rollback::SafeCopyBytes(&after, site, 1) && (after == kStock || after == kWithoutDecals)) {
+            g_decalOff = (after == kWithoutDecals);
+        }
+        Log("[water] WaterCaptureNoDecals: atomic update failed (live=%02X)", after);
+        return false;
+    }
+    g_decalOff = on;
+    Log("[water] WaterCaptureNoDecals=%d (water-info views only)", int(on));
+    return true;
+}
+
+bool InstallWaterCaptureNoDecals(bool beforeGameCode)
+{
+    if (!beforeGameCode || g_decalInstalled || !WaterFlagLayout(Game(), kStock)) {
+        Log("[water] WaterCaptureNoDecals: requires verified unmodified water view flags at startup, skipped");
+        return false;
+    }
+    g_decalInstalled = true;
+    if (SetWaterCaptureNoDecals(true)) return true;
+    // Only clear g_decalInstalled if the byte is confirmed back at kStock; if kWithoutDecals remained in memory
+    // after a failed cleanup, keep g_decalInstalled true so a subsequent call can restore kStock.
+    const uint8_t* const site = Game().base + kWaterMask + 2;
+    if (rollback::SafeBytesEqual(site, &kStock, 1)) {
+        g_decalInstalled = false;
+        g_decalOff = false;
+    }
+    return false;
+}
 
 bool InstallWaterCapture(bool beforeGameCode, bool gtDetour)
 {
@@ -580,27 +770,32 @@ bool InstallWaterCapture(bool beforeGameCode, bool gtDetour)
     }
     g_sites = FindSites();
     if (g_sites.fsrSlot) {  // first: CaptureFsrCopySkip needs this hook only
+        const FsrFn prevFsr = g_fsr;
         g_fsr = reinterpret_cast<FsrFn>(g_sites.fsrFn);
-        if (WritePointer(g_sites.fsrSlot, reinterpret_cast<void*>(&FsrHook)))
+        const rollback::PatchSite fsrSite = rollback::PatchSite::MakePointer(g_sites.fsrSlot, reinterpret_cast<void*>(&FsrHook));
+        const rollback::RollbackOutcome fsrOutcome = rollback::ApplyPatchTransaction(
+            std::span<const rollback::PatchSite>(&fsrSite, 1), nullptr, {}, CurrentLoadStage() == LoadStage::Late, "water");
+        if (fsrOutcome.applied) {
             Log("[water] WaterCaptureFsrSkip: FFXFSR3FXSystem::PostRenderOpaque slot exe+0x%llX hooked",
                 static_cast<unsigned long long>(reinterpret_cast<uint8_t*>(g_sites.fsrSlot) - Game().base));
-        else { g_fsr = nullptr; Log("[water] WaterCaptureFsrSkip: could not write the slot, unavailable"); }
+        } else {
+            if (fsrOutcome.canClearOriginals) g_fsr = prevFsr;
+            Log("[water] WaterCaptureFsrSkip: could not write the slot, unavailable");
+        }
     } else {
         Log("[water] WaterCaptureFsrSkip: unavailable");
     }
-    void* rt = nullptr;
-    if (!Detour(g_sites.rt, kRtPro, sizeof kRtPro, reinterpret_cast<void*>(&RtHook), &rt, "UpdateWaterInfoRendering_RenderThread")) {
+    if (!Detour(g_sites.rt, kRtPro, sizeof kRtPro, reinterpret_cast<void*>(&RtHook),
+                reinterpret_cast<void**>(&g_rt), "UpdateWaterInfoRendering_RenderThread")) {
         Log("[water] the water-info render was not found: WaterCaptureFsrSkip, WaterCaptureNoRhiFlush, WaterCaptureNoOcclusionWait and "
             "WaterCaptureFastMeshScan off");
         return false;
     }
-    g_rt = reinterpret_cast<RtFn>(rt);
     Log("[water] UpdateWaterInfoRendering_RenderThread exe+0x%llX detoured (game TimeDateStamp 0x%08X)",
         static_cast<unsigned long long>(g_sites.rt - Game().base), Game().timeDateStamp);
-    void* gt = nullptr;
     if (gtDetour) {
-        if (Detour(g_sites.gt, kGtPro, sizeof kGtPro, reinterpret_cast<void*>(&GtHook), &gt, "UpdateWaterInfoRendering")) {
-            g_gt = reinterpret_cast<GtFn>(gt);
+        if (Detour(g_sites.gt, kGtPro, sizeof kGtPro, reinterpret_cast<void*>(&GtHook),
+                   reinterpret_cast<void**>(&g_gt), "UpdateWaterInfoRendering")) {
             Log("[water] UpdateWaterInfoRendering exe+0x%llX detoured (game thread: WaterInfoSkip%s)",
                 static_cast<unsigned long long>(g_sites.gt - Game().base),
                 ""
@@ -614,20 +809,16 @@ bool InstallWaterCapture(bool beforeGameCode, bool gtDetour)
             static_cast<unsigned long long>(g_sites.endFlush - Game().base));
     else
         Log("[water] WaterCaptureNoRhiFlush: unavailable");
-    void* occ = nullptr;
-    if (InstallNearDetour(g_sites.waitOcc, kWaitOccPro, sizeof kWaitOccPro, kWaitOccMoved, reinterpret_cast<void*>(&WaitOccHook), &occ,
-                          "WaterCaptureNoOcclusionWait")) {
-        g_waitOcc = reinterpret_cast<WaitOccFn>(occ);
+    if (InstallNearDetour(g_sites.waitOcc, kWaitOccPro, sizeof kWaitOccPro, kWaitOccMoved, reinterpret_cast<void*>(&WaitOccHook),
+                          reinterpret_cast<void**>(&g_waitOcc), "WaterCaptureNoOcclusionWait")) {
         Log("[water] WaterCaptureNoOcclusionWait: FSceneRenderer::WaitOcclusionTests exe+0x%llX detoured",
             static_cast<unsigned long long>(g_sites.waitOcc - Game().base));
     } else {
         Log("[water] WaterCaptureNoOcclusionWait: unavailable");
     }
     g_fakeVt[kSlotProxies / 8] = reinterpret_cast<void*>(&FakeProxiesGetter);
-    void* en = nullptr;
-    if (InstallNearDetour(g_sites.enable, kEnablePro, sizeof kEnablePro, kEnableMoved, reinterpret_cast<void*>(&EnableHook), &en,
-                          "WaterCaptureFastMeshScan")) {
-        g_enable = reinterpret_cast<EnableFn>(en);
+    if (InstallNearDetour(g_sites.enable, kEnablePro, sizeof kEnablePro, kEnableMoved, reinterpret_cast<void*>(&EnableHook),
+                          reinterpret_cast<void**>(&g_enable), "WaterCaptureFastMeshScan")) {
         Log("[water] WaterCaptureFastMeshScan: FEnableWaterInfoMeshesScoped exe+0x%llX detoured",
             static_cast<unsigned long long>(g_sites.enable - Game().base));
     } else {
@@ -777,6 +968,283 @@ bool WaterInfoTestMismatch()
                        occOrig == reinterpret_cast<void*>(1) && occCode[0] == kWaitOccPro[0] && occCode[4] == (kWaitOccPro[4] ^ 0xFF);
     const bool none = FindByCaller("CC CC 11 22 33 44 55 66 77 88 99 E8 ?? ?? ?? ??", 11, kRtPro, sizeof kRtPro, "self-test pattern") == nullptr;
     return !hooked && nullSite && noFlush && flushKept && noOcc && none && memcmp(code, before, sizeof code) == 0 && orig == reinterpret_cast<void*>(1);
+}
+
+// Self-test (rollback & RX-seal): exercises real InstallNearDetour / Detour / InstallEndFlushDetour with injectable RollbackOps.
+//   1. Surviving 6-of-7-byte near jump + failed restore on durable global g_waitOcc: verifies g_waitOcc stays non-null and
+//      executing the surviving target forwards through WaitOccHook -> g_waitOcc -> trampoline -> target+7.
+//   2. Unrestorable full 12-byte redirect on durable global g_rt: verifies g_rt stays non-null and forwards cleanly.
+//   3. Clean verified rollback on InstallNearDetour: verifies g_waitOcc IS restored to nullptr and both stub & tramp freed.
+//   4. RX VirtualProtect / FlushInstructionCache failures on Detour, InstallNearDetour, InstallEndFlushDetour: abort before
+//      any target write or global mutation and free all allocated pages.
+namespace {
+struct RbTestState {
+    int writeCalls = 0;
+    size_t partialBytes = 0;
+    bool failRestore = false;
+    bool failProtect = false;
+    int failProtectAt = 1;
+    int protectCalls = 0;
+    bool failFlush = false;
+    int flushCalls = 0;
+    int freeCalls = 0;
+    int tornCalls = 0;
+};
+RbTestState* g_rb = nullptr;
+
+void RbOnTorn(const char*, const void*, size_t, void*)
+{
+    if (g_rb) ++g_rb->tornCalls;
+}
+
+bool RbWriteCode(void* at, std::span<const uint8_t> bytes)
+{
+    if (!g_rb) return false;
+    const int call = ++g_rb->writeCalls;
+    if (call == 1) {
+        const size_t n = (g_rb->partialBytes > 0 && g_rb->partialBytes < bytes.size()) ? g_rb->partialBytes : bytes.size();
+        DWORD old = 0;
+        if (VirtualProtect(at, bytes.size(), PAGE_EXECUTE_READWRITE, &old) == FALSE) return false;
+        memcpy(at, bytes.data(), n);
+        VirtualProtect(at, bytes.size(), old, &old);
+        FlushInstructionCache(GetCurrentProcess(), at, bytes.size());
+        return false;  // simulate write failure after partial or complete redirect landed
+    }
+    if (g_rb->failRestore) return false;
+    DWORD old = 0;
+    if (VirtualProtect(at, bytes.size(), PAGE_EXECUTE_READWRITE, &old) == FALSE) return false;
+    memcpy(at, bytes.data(), bytes.size());
+    VirtualProtect(at, bytes.size(), old, &old);
+    FlushInstructionCache(GetCurrentProcess(), at, bytes.size());
+    return true;
+}
+
+BOOL RbProtectMem(void* addr, size_t size, DWORD newProt, DWORD* oldProt)
+{
+    if (!g_rb) return VirtualProtect(addr, size, newProt, oldProt);
+    const int call = ++g_rb->protectCalls;
+    if (g_rb->failProtect && call >= g_rb->failProtectAt) return FALSE;
+    return VirtualProtect(addr, size, newProt, oldProt);
+}
+
+BOOL RbFlushCache(HANDLE proc, const void* addr, size_t size)
+{
+    if (!g_rb) return FlushInstructionCache(proc, addr, size);
+    ++g_rb->flushCalls;
+    if (g_rb->failFlush) return FALSE;
+    return FlushInstructionCache(proc, addr, size);
+}
+
+BOOL RbFreeCode(void* base)
+{
+    if (g_rb) ++g_rb->freeCalls;
+    return FreeOwnCode(base);
+}
+}  // namespace
+
+const char* WaterInfoTestRollback()
+{
+    const RtFn savedRt = g_rt;
+    const WaitOccFn savedOcc = g_waitOcc;
+    const EndFlushFn savedFl = g_endFlush;
+    const bool savedFsrSkip = g_fsrSkip.load(), savedNoFlush = g_noFlush.load(), savedNoOcc = g_noOccWait.load();
+    const bool savedMulti = g_occMultiFamily.load();
+    const char* fail = nullptr;
+
+    auto makeNearPage = []() -> uint8_t* {
+        uint8_t* p = AllocNearGame(4096);
+        if (!p) p = static_cast<uint8_t*>(RegisterOwnCode(VirtualAlloc(nullptr, 4096, MEM_COMMIT | MEM_RESERVE, PAGE_READWRITE)));
+        return p;
+    };
+
+    // 1. Surviving 6-of-7-byte near jump + failed restore on durable g_waitOcc
+    {
+        uint8_t* const fakeOcc = makeNearPage();
+        if (!fakeOcc) {
+            fail = "water rollback near: alloc failed";
+        } else {
+            // +0..+6: mov rax,rsp; sub rsp,48h (kWaitOccMoved=7)
+            // +7..+13: cmp byte ptr [rip+0x10],0 (bytes 7..8 = 80 3D, matching kWaitOccPro[7..8])
+            // +14..+19: mov dword ptr [rdx], 0x1337
+            // +20..+24: add rsp,48h; ret
+            static const uint8_t kFn[] = {
+                0x48, 0x8B, 0xC4, 0x48, 0x83, 0xEC, 0x48,
+                0x80, 0x3D, 0x10, 0x00, 0x00, 0x00, 0x00,
+                0xC7, 0x02, 0x37, 0x13, 0x00, 0x00,
+                0x48, 0x83, 0xC4, 0x48, 0xC3,
+            };
+            memcpy(fakeOcc, kFn, sizeof kFn);
+            if (!rollback::SealExecMemory(fakeOcc, 4096)) {
+                fail = "water rollback near: seal target failed";
+            } else {
+                RbTestState st{};
+                st.partialBytes = 6;  // 5-byte E9 rel32 + 1st 0xCC landed; 7th byte not written; restore fails
+                st.failRestore = true;
+                g_rb = &st;
+                rollback::RollbackOps ops{};
+                ops.writeCode = &RbWriteCode;
+                ops.freeCode = &RbFreeCode;
+                ops.onTornInstruction = &RbOnTorn;
+                g_waitOcc = nullptr;
+                g_noOccWait = false;
+                g_occMultiFamily = false;
+                const bool ok = InstallNearDetour(fakeOcc, kWaitOccPro, sizeof kWaitOccPro, kWaitOccMoved,
+                                                  reinterpret_cast<void*>(&WaitOccHook), reinterpret_cast<void**>(&g_waitOcc),
+                                                  "self-test near 6-of-7", ops);
+                g_rb = nullptr;
+                if (ok) fail = "water rollback near: failed write must return false";
+                else if (fakeOcc[0] != 0xE9 || fakeOcc[6] != kWaitOccPro[6]) fail = "water rollback near: expected surviving 6-of-7 jump";
+                else if (st.tornCalls != 1) fail = "water rollback near: partial 6-of-7 write must invoke onTornInstruction";
+                else if (!g_waitOcc) fail = "water rollback near: durable g_waitOcc must remain non-null after unrestored redirect";
+                else if (st.freeCalls != 0) fail = "water rollback near: stub/tramp must be retained when rollback failed";
+                else {
+                    alignas(16) uint8_t fakeRenderer[0x200] = {};
+                    uint32_t sentinel = 0;
+                    reinterpret_cast<WaitOccFn>(fakeOcc)(fakeRenderer, &sentinel);
+                    if (sentinel != 0x1337u) fail = "water rollback near: surviving detour did not forward through g_waitOcc to trampoline";
+                }
+            }
+        }
+    }
+
+    // 2. Unrestorable full 12-byte redirect on durable g_rt
+    if (!fail) {
+        auto* const fakeRt = static_cast<uint8_t*>(RegisterOwnCode(VirtualAlloc(nullptr, 4096, MEM_COMMIT | MEM_RESERVE, PAGE_READWRITE)));
+        if (!fakeRt) {
+            fail = "water rollback full: alloc failed";
+        } else {
+            // +0..+11: kRtPro (mov [rsp+18h],rbx; push rbp,rsi,rdi,r12,r13)
+            // +12..+17: mov dword ptr [rcx], 0x4242
+            // +18..+30: pop r13,r12,rdi,rsi,rbp; mov rbx,[rsp+18h]; ret
+            static const uint8_t kTail[] = {
+                0xC7, 0x01, 0x42, 0x42, 0x00, 0x00,
+                0x41, 0x5D, 0x41, 0x5C, 0x5F, 0x5E, 0x5D,
+                0x48, 0x8B, 0x5C, 0x24, 0x18, 0xC3,
+            };
+            memcpy(fakeRt, kRtPro, sizeof kRtPro);
+            memcpy(fakeRt + sizeof kRtPro, kTail, sizeof kTail);
+            if (!rollback::SealExecMemory(fakeRt, 4096)) {
+                fail = "water rollback full: seal target failed";
+            } else {
+                RbTestState st{};
+                st.partialBytes = sizeof kRtPro;  // complete 12-byte redirect survived, restore fails
+                st.failRestore = true;
+                g_rb = &st;
+                rollback::RollbackOps ops{};
+                ops.writeCode = &RbWriteCode;
+                ops.freeCode = &RbFreeCode;
+                ops.onTornInstruction = &RbOnTorn;
+                g_rt = nullptr;
+                g_fsrSkip = false;
+                g_noFlush = false;
+                g_noOccWait = false;
+                const bool ok = Detour(fakeRt, kRtPro, sizeof kRtPro, reinterpret_cast<void*>(&RtHook),
+                                       reinterpret_cast<void**>(&g_rt), "self-test full", ops);
+                g_rb = nullptr;
+                if (ok) fail = "water rollback full: failed write must return false";
+                else if (st.tornCalls != 0) fail = "water rollback full: complete 12-byte redirect must NOT invoke onTornInstruction";
+                else if (!g_rt) fail = "water rollback full: durable g_rt must remain non-null after unrestored redirect";
+                else if (st.freeCalls != 0) fail = "water rollback full: trampoline must be retained when rollback failed";
+                else {
+                    uint32_t sentinel = 0;
+                    reinterpret_cast<RtFn>(fakeRt)(&sentinel, nullptr);
+                    if (sentinel != 0x4242u) fail = "water rollback full: surviving redirect did not forward through g_rt to trampoline";
+                }
+            }
+        }
+    }
+
+    // 3. Clean verified rollback clears durable callback and frees both stub + tramp
+    if (!fail) {
+        uint8_t* const fakeOcc = makeNearPage();
+        if (!fakeOcc) {
+            fail = "water clean rollback: alloc failed";
+        } else {
+            memcpy(fakeOcc, kWaitOccPro, sizeof kWaitOccPro);
+            RbTestState st{};
+            st.partialBytes = 6;
+            st.failRestore = false;
+            g_rb = &st;
+            rollback::RollbackOps ops{};
+            ops.writeCode = &RbWriteCode;
+            ops.freeCode = &RbFreeCode;
+            g_waitOcc = nullptr;
+            const bool ok = InstallNearDetour(fakeOcc, kWaitOccPro, sizeof kWaitOccPro, kWaitOccMoved,
+                                              reinterpret_cast<void*>(&WaitOccHook), reinterpret_cast<void**>(&g_waitOcc),
+                                              "self-test clean", ops);
+            g_rb = nullptr;
+            if (ok) fail = "water clean rollback: failed write must return false";
+            else if (g_waitOcc != nullptr) fail = "water clean rollback: durable g_waitOcc must be cleared after verified rollback";
+            else if (memcmp(fakeOcc, kWaitOccPro, sizeof kWaitOccPro) != 0) fail = "water clean rollback: target bytes were not restored";
+            else if (st.freeCalls != 2) fail = "water clean rollback: both stub and trampoline must be freed after verified rollback";
+            FreeOwnCode(fakeOcc);
+        }
+    }
+
+    // 4. SealExecMemoryOrFree failures (VirtualProtect and FlushInstructionCache) abort before any target write / global store
+    if (!fail) {
+        uint8_t* const buf = makeNearPage();
+        if (!buf) {
+            fail = "water rx-seal: alloc failed";
+        } else {
+            memcpy(buf, kRtPro, sizeof kRtPro);
+            memcpy(buf + 32, kWaitOccPro, sizeof kWaitOccPro);
+            memcpy(buf + 64, kEndFlushPro, sizeof kEndFlushPro);
+            for (int mode = 0; mode < 3 && !fail; ++mode) {
+                // mode 0: fail 1st protectMem; mode 1: fail 2nd protectMem (stub after tramp); mode 2: fail flushCache
+                RbTestState st{};
+                st.failProtect = (mode < 2);
+                st.failProtectAt = (mode == 1) ? 2 : 1;
+                st.failFlush = (mode == 2);
+                rollback::RollbackOps ops{};
+                ops.protectMem = &RbProtectMem;
+                ops.flushCache = &RbFlushCache;
+                ops.freeCode = &RbFreeCode;
+                ops.writeCode = &RbWriteCode;
+
+                if (mode != 1) {
+                    st.writeCalls = st.protectCalls = st.flushCalls = st.freeCalls = 0;
+                    g_rb = &st;
+                    g_rt = nullptr;
+                    const bool ok = Detour(buf, kRtPro, sizeof kRtPro, reinterpret_cast<void*>(&RtHook),
+                                           reinterpret_cast<void**>(&g_rt), "self-test rx-seal detour", ops);
+                    g_rb = nullptr;
+                    if (ok || g_rt != nullptr || st.writeCalls != 0 || st.freeCalls != 1)
+                        fail = "water rx-seal Detour: RX/flush failure must abort before write/publish and free trampoline";
+                }
+                if (!fail) {
+                    st.writeCalls = st.protectCalls = st.flushCalls = st.freeCalls = 0;
+                    g_rb = &st;
+                    g_waitOcc = nullptr;
+                    const bool ok = InstallNearDetour(buf + 32, kWaitOccPro, sizeof kWaitOccPro, kWaitOccMoved,
+                                                      reinterpret_cast<void*>(&WaitOccHook), reinterpret_cast<void**>(&g_waitOcc),
+                                                      "self-test rx-seal near", ops);
+                    g_rb = nullptr;
+                    if (ok || g_waitOcc != nullptr || st.writeCalls != 0 || st.freeCalls != 2)
+                        fail = "water rx-seal InstallNearDetour: RX/flush failure must abort before write/publish and free both stub & tramp";
+                }
+                if (!fail) {
+                    st.writeCalls = st.protectCalls = st.flushCalls = st.freeCalls = 0;
+                    g_rb = &st;
+                    g_endFlush = nullptr;
+                    const bool ok = InstallEndFlushDetour(buf + 64, ops);
+                    g_rb = nullptr;
+                    if (ok || g_endFlush != nullptr || st.writeCalls != 0 || st.freeCalls != 2)
+                        fail = "water rx-seal InstallEndFlushDetour: RX/flush failure must abort before write/publish and free both stub & tramp";
+                }
+            }
+            FreeOwnCode(buf);
+        }
+    }
+
+    g_rt = savedRt;
+    g_waitOcc = savedOcc;
+    g_endFlush = savedFl;
+    g_fsrSkip = savedFsrSkip;
+    g_noFlush = savedNoFlush;
+    g_noOccWait = savedNoOcc;
+    g_occMultiFamily = savedMulti;
+    return fail;
 }
 
 void SetWaterCaptureNoRhiFlush(bool on)

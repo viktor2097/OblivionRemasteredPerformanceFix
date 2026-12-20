@@ -44,6 +44,7 @@
 // nothing kept), with a log line. Not together with MenuIconKeep (lab): both would own the same RootSet bits.
 // Epic: Unreal Engine 5.3 UObjectArray.h / GarbageCollection.cpp (RootSet, clusters); the idea only, no source text copied.
 #include "common.h"
+#include "../core/rollback_safe.h"
 
 #include <intrin.h>
 
@@ -425,18 +426,6 @@ bool BuildSlot(uint8_t* fn, const Pattern& expect, void* hook, uint8_t* slot)
     return true;
 }
 
-bool Patch(uint8_t* fn, size_t n, uint8_t* stub)
-{
-    const int64_t rel = stub - (fn + 5);
-    if (rel != static_cast<int32_t>(rel)) return false;
-    uint8_t code[24];
-    memset(code, 0x90, sizeof code);
-    code[0] = 0xE9;
-    const int32_t rel32 = static_cast<int32_t>(rel);
-    memcpy(code + 1, &rel32, 4);
-    return WriteCode(fn, std::span<const uint8_t>(code, n));
-}
-
 }  // namespace
 
 // The loop exe+0x491ED70's per-element block: movups xmm0,[rdi+8]; mov rax,[rdi]; lea rdx,[rdi+18h]; lea rcx,[rsp+38h];
@@ -465,21 +454,28 @@ void WriteLoopStub(uint8_t* stub, void* hook)
 }
 // Points the loop's call at a near stub (mov rdx,rdi: the list entry the loop copied, see kLoopBlock / kLoopStep; jmp [rip] ->
 // LoopLoadHook; LoadSynchronous takes one argument, rdx is free); false (nothing changed) on any failure.
-bool InstallLoopMark(const GameModule& game)
+bool InstallLoopMark(const GameModule& game, bool liveExposed = false)
 {
     uint8_t* const call = MenuLoadKeepFindLoopCall(game);
     if (!call) return false;
     uint8_t* const stub = AllocNearGame(32);
     if (!stub) return false;
-    WriteLoopStub(stub, reinterpret_cast<void*>(&LoopLoadHook));
-    DWORD old;
-    if (!VirtualProtect(stub, 32, PAGE_EXECUTE_READ, &old)) return false;
-    FlushInstructionCache(GetCurrentProcess(), stub, 32);
-    g_loadSync = reinterpret_cast<LoadSyncFn>(RipTarget(call, 1, 5));
     const int64_t rel = stub - (call + 5);
-    if (rel != static_cast<int32_t>(rel)) return false;
+    if (rel != static_cast<int32_t>(rel)) {
+        FreeOwnCode(stub);
+        return false;
+    }
+    WriteLoopStub(stub, reinterpret_cast<void*>(&LoopLoadHook));
+    if (!rollback::SealExecMemoryOrFree(stub, 32, "menuloadkeep")) return false;
+    g_loadSync = reinterpret_cast<LoadSyncFn>(RipTarget(call, 1, 5));
     const int32_t rel32 = static_cast<int32_t>(rel);
-    if (!WriteCode(call + 1, std::span<const uint8_t>(reinterpret_cast<const uint8_t*>(&rel32), 4))) return false;
+    const rollback::PatchSite site = rollback::PatchSite::MakeCode(call + 1, &rel32, sizeof rel32);
+    const rollback::RollbackOutcome ro = rollback::ApplyPatchTransaction(
+        std::span<const rollback::PatchSite>(&site, 1), stub, {}, liveExposed, "menuloadkeep");
+    if (!ro.applied) {
+        if (ro.canClearOriginals) g_loadSync = nullptr;
+        return false;
+    }
     g_loopCall = call;
     return true;
 }
@@ -516,21 +512,33 @@ bool InstallMenuLoadKeep(bool beforeGameCode)
     uint8_t* const region = AllocNearGame(96);
     if (!region) return false;
     const Pattern p = ParsePattern(kTryLoadPrologue);
-    if (!BuildSlot(fn, p, reinterpret_cast<void*>(&TryLoadHook), region)) return false;
-    DWORD old;
-    if (!VirtualProtect(region, 96, PAGE_EXECUTE_READ, &old)) {
+    const int64_t rel = (region + 64) - (fn + 5);
+    if (rel != static_cast<int32_t>(rel) || !BuildSlot(fn, p, reinterpret_cast<void*>(&TryLoadHook), region)) {
+        FreeOwnCode(region);
+        Log("[menuloadkeep] MenuLoadKeep: detour slot out of reach or prologue mismatch: not installed");
+        return false;
+    }
+    if (!rollback::SealExecMemoryOrFree(region, 96, "menuloadkeep")) {
         Log("[menuloadkeep] MenuLoadKeep: the detour slot could not be made executable: not installed");
         return false;
     }
-    FlushInstructionCache(GetCurrentProcess(), region, 96);
     g_orig = reinterpret_cast<TryLoadFn>(region);
-    if (!Patch(fn, p.bytes.size(), region + 64)) {
+    uint8_t code[24];
+    memset(code, 0x90, sizeof code);
+    code[0] = 0xE9;
+    const int32_t rel32 = static_cast<int32_t>(rel);
+    memcpy(code + 1, &rel32, 4);
+    const rollback::PatchSite site = rollback::PatchSite::MakeCode(fn, code, p.bytes.size());
+    const rollback::RollbackOutcome ro = rollback::ApplyPatchTransaction(
+        std::span<const rollback::PatchSite>(&site, 1), region, {}, /*liveExposed=*/!beforeGameCode, "menuloadkeep");
+    if (!ro.applied) {
+        if (ro.canClearOriginals) g_orig = nullptr;
         Log("[menuloadkeep] MenuLoadKeep: patch failed: not installed");
         return false;
     }
     Log("[menuloadkeep] FSoftObjectPath::TryLoad exe+0x%X detoured, GUObjectArray exe+0x%llX: MenuLoadKeep installed", kTryLoadRva,
         static_cast<unsigned long long>(g_array - game.base));
-    if (InstallLoopMark(game))
+    if (InstallLoopMark(game, /*liveExposed=*/!beforeGameCode))
         Log("[menuloadkeep] the menu input-context loop's LoadSynchronous call (exe+0x%X) marked: its input mapping contexts are kept",
             static_cast<unsigned>(g_loopCall - game.base));
     else
@@ -904,7 +912,7 @@ int MenuInputContextCacheTestLogic()
     onOff = onOff && run(all) && list[0].weak == 0 && list[1].weak == 0 && list[2].weak == 0x777;
     if (!onOff) fail |= 512;
     {   // the stub: LoadSynchronous' argument kept, rdi (the list entry) as the second one
-        uint8_t* const code = static_cast<uint8_t*>(VirtualAlloc(nullptr, 64, MEM_COMMIT | MEM_RESERVE, PAGE_EXECUTE_READWRITE));
+        uint8_t* const code = static_cast<uint8_t*>(VirtualAlloc(nullptr, 64, MEM_COMMIT | MEM_RESERVE, PAGE_READWRITE));
         static void* seen[2];
         auto probe = +[](void* a, void* b) -> void* { seen[0] = a, seen[1] = b; return b; };
         bool stub = code != nullptr;
@@ -912,9 +920,9 @@ int MenuInputContextCacheTestLogic()
             static const uint8_t caller[] = {0x57, 0x48, 0x8B, 0xFA, 0x31, 0xD2, 0x48, 0x83, 0xEC, 0x20, 0x41, 0xFF, 0xD0, 0x48, 0x83, 0xC4, 0x20, 0x5F, 0xC3};
             memcpy(code, caller, sizeof caller);
             WriteLoopStub(code + 32, reinterpret_cast<void*>(probe));
-            FlushInstructionCache(GetCurrentProcess(), code, 64);
             int a = 0, b = 0;
-            stub = reinterpret_cast<void* (*)(void*, void*, void*)>(code)(&a, &b, code + 32) == &b && seen[0] == &a && seen[1] == &b;
+            stub = rollback::SealExecMemory(code, 64) &&
+                   reinterpret_cast<void* (*)(void*, void*, void*)>(code)(&a, &b, code + 32) == &b && seen[0] == &a && seen[1] == &b;
             VirtualFree(code, 0, MEM_RELEASE);
         }
         if (!stub) fail |= 1024;

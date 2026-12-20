@@ -19,6 +19,7 @@
 // on. Every other compare returns exactly what it returned before. A fault at any other address (for example a
 // bad name passed in by the caller) is not handled and crashes as before.
 #include "common.h"
+#include "rollback_safe.h"
 
 #include <atomic>
 
@@ -134,9 +135,13 @@ bool ApplyEditorIdLookupGuard()
     g_original = original;
     g_stricmp = import;
     g_slot = slot;
-    if (!WritePointer(slot, reinterpret_cast<void*>(&GuardedCompare))) {
+    const rollback::PatchSite site = rollback::PatchSite::MakePointerWithOrig(
+        slot, original, reinterpret_cast<void*>(&GuardedCompare));
+    const rollback::RollbackOutcome ro = rollback::ApplyPatchTransaction(
+        std::span<const rollback::PatchSite>(&site, 1), nullptr, {}, CurrentLoadStage() == LoadStage::Late, "edid");
+    if (!ro.applied) {
         Log("[edid] could not write the vtable slot: crash guard not installed");
-        g_slot = nullptr;
+        if (ro.canClearOriginals) g_slot = nullptr;
         return false;
     }
     Log("[edid] name table exe+0x%llX (vtable exe+0x%llX, compare exe+0x%llX, _stricmp import exe+0x%llX): crash guard installed",

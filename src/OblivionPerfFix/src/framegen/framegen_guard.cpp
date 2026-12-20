@@ -26,6 +26,7 @@
 // slot, which is every call in normal play, the function runs as it always did. Installed from a DLL load
 // notification, before any of the library's code runs (the library is loaded by the game while it starts).
 #include "common.h"
+#include "../core/rollback_safe.h"
 
 #include <atomic>
 #include <cstdio>
@@ -181,27 +182,41 @@ bool Install(HMODULE module)
     if (calls.empty() || calls.size() > 32) return Fail("no calls of the command list pool function");
     uint8_t* const region = AllocNear(m.base, m.sizeOfImage, kRegion);
     if (!region) return Fail("no free memory near the library");
+    rollback::PatchSite sites[32]{};
+    for (size_t i = 0; i < calls.size(); ++i) {
+        const int64_t rel = region - (calls[i] + 5);
+        if (rel != static_cast<int32_t>(rel)) {
+            FreeOwnCode(region);
+            return Fail("the wrapper is out of reach");
+        }
+        const int32_t rel32 = static_cast<int32_t>(rel);
+        sites[i] = rollback::PatchSite::MakeCode(calls[i] + 1, &rel32, 4);
+    }
     // region: jmp [rip+0] -> AcquireHook
     const uint8_t jmpAbs[6] = {0xFF, 0x25, 0, 0, 0, 0};
     void* const hook = reinterpret_cast<void*>(&AcquireHook);
     memcpy(region, jmpAbs, sizeof jmpAbs);
     memcpy(region + sizeof jmpAbs, &hook, sizeof hook);
-    DWORD old;
-    VirtualProtect(region, kRegion, PAGE_EXECUTE_READ, &old);
-    FlushInstructionCache(GetCurrentProcess(), region, kRegion);
-    for (uint8_t* call : calls)
-        if (region - (call + 5) != static_cast<int32_t>(region - (call + 5))) return Fail("the wrapper is out of reach");
+    if (!rollback::SealExecMemoryOrFree(region, kRegion, "fg"))
+        return Fail("could not make wrapper executable");
     g_original = reinterpret_cast<AcquireFn>(fn);
     g.module = m.base;
     g.acquire = fn;
     g.region = region;
-    int patched = 0;
-    for (uint8_t* call : calls) {
-        const int32_t rel32 = static_cast<int32_t>(region - (call + 5));
-        if (WriteCode(call + 1, std::span<const uint8_t>(reinterpret_cast<const uint8_t*>(&rel32), 4))) ++patched;
+    const rollback::RollbackOutcome outcome = rollback::ApplyPatchTransaction(
+        std::span<const rollback::PatchSite>(sites, calls.size()), region, {}, /*liveExposed=*/false, "fg");
+    if (!outcome.applied) {
+        if (outcome.canClearOriginals) {
+            g_original = nullptr;
+            g.module = nullptr;
+            g.acquire = nullptr;
+            g.region = nullptr;
+        }
+        return Fail("could not patch command list pool calls");
     }
+    const int patched = static_cast<int>(calls.size());
     g.calls = patched;
-    g_installed = patched > 0;
+    g_installed = true;
     Log("[fg] frame generation crash guard installed: amd_fidelityfx_dx12.dll's command list pool function +0x%X (unchecked "
         "read at +0x%X), %d of %zu calls through the guard",
         static_cast<unsigned>(fn - m.base), static_cast<unsigned>(free[0] + kFreeUse - 2 - m.base), patched, calls.size());

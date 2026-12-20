@@ -40,6 +40,7 @@
 // beside it and compared, mismatches counted and logged); the public build reads 2 as 1 (config.cpp), and the self-test
 // runs the verify path directly.
 #include "common.h"
+#include "rollback_safe.h"
 
 #include <intrin.h>
 
@@ -77,15 +78,6 @@ void WriteJumpStub(uint8_t* stub, void* target)
 }
 // Redirect a call rel32 at `site` to `stub`; returns the old target.
 uint8_t* CallTarget(uint8_t* site) { return site[0] == 0xE8 ? RipTarget(site, 1, 5) : nullptr; }
-bool PatchCall(uint8_t* site, uint8_t* stub)
-{
-    const int64_t rel = stub - (site + 5);
-    if (rel != static_cast<int32_t>(rel)) return false;
-    uint8_t code[5] = {0xE8};
-    const int32_t r32 = static_cast<int32_t>(rel);
-    memcpy(code + 1, &r32, 4);
-    return WriteCode(site, std::span<const uint8_t>(code, 5));
-}
 
 // ---------------------------------------------------------------- RigVmHashMemo
 
@@ -1115,24 +1107,59 @@ bool InstallRigSetup(bool beforeGameCode)
     uint8_t* nameSites[kKinds] = {};
     const bool vm = InstallVmHashMemo(game, region);
     const bool map = InstallMapCache(game, region + 64, callSites, nameSites);
-    DWORD old;
-    VirtualProtect(region, 256, PAGE_EXECUTE_READ, &old);
-    FlushInstructionCache(GetCurrentProcess(), region, 256);
+    if (!vm && !map) {
+        FreeOwnCode(region);
+        Log("[rigsetup] RigVmHashMemo unavailable, RigLogicMapCache unavailable (keys live; 0 off, 1 on)");
+        return false;
+    }
+    if (!rollback::SealExecMemoryOrFree(region, 256, "rigsetup")) {
+        if (vm) { g_vm.orig = nullptr; g_vm.fn = nullptr; }
+        Log("[rigsetup] could not make stubs executable, off");
+        return false;
+    }
+    bool vmRestored = true;
     if (vm) {
         uint8_t code[5] = {0xE9};
         const int64_t rel = (region + 32) - (g_vm.fn + 5);
         const int32_t r32 = static_cast<int32_t>(rel);
         memcpy(code + 1, &r32, 4);
-        g_vmInstalled = rel == r32 && WriteCode(g_vm.fn, std::span<const uint8_t>(code, 5));
+        if (rel == r32) {
+            const rollback::PatchSite vmSite = rollback::PatchSite::MakeCode(g_vm.fn, code, 5);
+            const rollback::RollbackOutcome vmOut = rollback::ApplyPatchTransaction(
+                std::span<const rollback::PatchSite>(&vmSite, 1), nullptr, {}, /*liveExposed=*/false, "rigsetup");
+            g_vmInstalled = vmOut.applied;
+            vmRestored = vmOut.allRestored;
+            if (!vmOut.applied && vmOut.canClearOriginals) { g_vm.orig = nullptr; g_vm.fn = nullptr; }
+        } else {
+            g_vm.orig = nullptr;
+            g_vm.fn = nullptr;
+        }
         if (!g_vmInstalled) Log("[rigsetup] RigVmHashMemo: could not patch ComputeVMHash, off");
     }
+    bool mapRestored = true;
     if (map) {
-        bool ok = true;
-        for (int k = 0; k < kKinds && ok; ++k) ok = PatchCall(nameSites[k], region + 64 + kKinds * 16);
-        for (int k = 0; k < kKinds && ok; ++k) ok = PatchCall(callSites[k], region + 64 + k * 16);
-        g_mapInstalled = ok;
-        if (!ok) Log("[rigsetup] RigLogicMapCache: could not patch the call sites, off");
+        rollback::PatchSite mapSites[2 * kKinds]{};
+        size_t count = 0;
+        bool reachOk = true;
+        auto addCall = [&](uint8_t* site, uint8_t* stub) {
+            const int64_t rel = stub - (site + 5);
+            if (rel != static_cast<int32_t>(rel)) { reachOk = false; return; }
+            uint8_t code[5] = {0xE8};
+            const int32_t r32 = static_cast<int32_t>(rel);
+            memcpy(code + 1, &r32, 4);
+            mapSites[count++] = rollback::PatchSite::MakeCode(site, code, 5);
+        };
+        for (int k = 0; k < kKinds && reachOk; ++k) addCall(nameSites[k], region + 64 + kKinds * 16);
+        for (int k = 0; k < kKinds && reachOk; ++k) addCall(callSites[k], region + 64 + k * 16);
+        if (reachOk) {
+            const rollback::RollbackOutcome mapOut = rollback::ApplyPatchTransaction(
+                std::span<const rollback::PatchSite>(mapSites, count), nullptr, {}, /*liveExposed=*/false, "rigsetup");
+            g_mapInstalled = mapOut.applied;
+            mapRestored = mapOut.allRestored;
+        }
+        if (!g_mapInstalled) Log("[rigsetup] RigLogicMapCache: could not patch the call sites, off");
     }
+    if (!g_vmInstalled && !g_mapInstalled && vmRestored && mapRestored) FreeOwnCode(region);
     Log("[rigsetup] RigVmHashMemo %s, RigLogicMapCache %s (keys live; 0 off, 1 on)", g_vmInstalled ? "installed" : "unavailable",
         g_mapInstalled ? "installed" : "unavailable");
     return g_vmInstalled || g_mapInstalled;

@@ -48,6 +48,7 @@
 // Other horses, NPC riders, the player on foot (another class), the stick released (no acceleration): the game's value.
 // Off (HorseTurnDeadBand=0, live): the game's value, bit for bit.
 #include "common.h"
+#include "../core/rollback_safe.h"
 
 #include <atomic>
 #include <cmath>
@@ -566,7 +567,16 @@ bool InstallHorseTurnDeadBand()
     s.freq = f.QuadPart;
     s.d = d;
     s.orig = reinterpret_cast<CoFn>(d.horseCo);
-    if (!WritePointer(d.slot, reinterpret_cast<void*>(&Hook))) return Fail("could not write the vtable slot");
+    const rollback::PatchSite site = rollback::PatchSite::MakePointer(d.slot, reinterpret_cast<void*>(&Hook));
+    const rollback::RollbackOutcome ro = rollback::ApplyPatchTransaction(
+        std::span<const rollback::PatchSite>(&site, 1), nullptr, {}, CurrentLoadStage() == LoadStage::Late, "horseturn");
+    if (!ro.applied) {
+        if (ro.canClearOriginals) {
+            s.orig = nullptr;
+            s.d = {};
+        }
+        return Fail("could not write the vtable slot");
+    }
     s.installed = true;
     Log("[horseturn] installed: VHorseMovementComponent::ComputeOrientToMovementRotation exe+0x%llX (vtable slot +0x%X at exe+0x%llX), "
         "PhysicsRotation exe+0x%llX (owner +0x%X, controller +0x%X, desired-rotation slot +0x%X), acceleration +0x%X, raw input +0x%X "

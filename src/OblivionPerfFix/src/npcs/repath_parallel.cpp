@@ -63,6 +63,7 @@
 // t_batch also covers nested findPath calls from the stock loop's events: they may be served from the batch too (each call
 // checks the counter and the full key, so that is the same identity argument).
 #include "common.h"
+#include "rollback_safe.h"
 
 #include <algorithm>
 #include <atomic>
@@ -2172,17 +2173,6 @@ bool BuildHookOnlySlot(uint8_t* fn, const Pattern& expect, void* hook, uint8_t* 
     memcpy(slot + 64 + 6, &hook, 8);
     return true;
 }
-bool Patch(uint8_t* fn, size_t n, uint8_t* stub)
-{
-    const int64_t rel = stub - (fn + 5);
-    if (rel != static_cast<int32_t>(rel)) return false;
-    uint8_t code[24];
-    memset(code, 0x90, sizeof code);
-    code[0] = 0xE9;
-    const int32_t rel32 = static_cast<int32_t>(rel);
-    memcpy(code + 1, &rel32, 4);
-    return WriteCode(fn, std::span<const uint8_t>(code, n));
-}
 
 }  // namespace
 
@@ -2355,13 +2345,27 @@ bool InstallRepathParallel(bool beforeGameCode, int key, int minQueued, int thre
     sites[kN++] = {t.dtFind, kFindPathPro, reinterpret_cast<void*>(&DtFindHook), reinterpret_cast<void**>(&g_dtFind), "findPath", false};
     uint8_t* const region = AllocNearGame(kN * kSlot);
     if (!region) { Log("[repath] RepathParallel: no memory near the game's code: not installed"); return false; }
+    rollback::PatchSite patchSites[10]{};
     for (size_t i = 0; i < kN; ++i) {
         const Pattern pro = ParsePattern(sites[i].pro);
         if (sites[i].hookOnly ? !BuildHookOnlySlot(sites[i].fn, pro, sites[i].hook, region + i * kSlot)
                               : !BuildSlot(sites[i].fn, pro, sites[i].hook, region + i * kSlot)) {
+            FreeOwnCode(region);
             Log("[repath] RepathParallel: %s's entry does not match: not installed", sites[i].name);
             return false;
         }
+        const int64_t rel = (region + i * kSlot + 64) - (sites[i].fn + 5);
+        if (rel != static_cast<int32_t>(rel)) {
+            FreeOwnCode(region);
+            Log("[repath] RepathParallel: %s's trampoline is out of jump range: not installed", sites[i].name);
+            return false;
+        }
+        uint8_t code[24];
+        memset(code, 0x90, sizeof code);
+        code[0] = 0xE9;
+        const int32_t rel32 = static_cast<int32_t>(rel);
+        memcpy(code + 1, &rel32, 4);
+        patchSites[i] = rollback::PatchSite::MakeCode(sites[i].fn, code, pro.bytes.size());
     }
     if (early) {
         g_freeNavBody = reinterpret_cast<FreeNavFn>(et.freeNav + kFreeNavSkip);
@@ -2394,24 +2398,25 @@ bool InstallRepathParallel(bool beforeGameCode, int key, int minQueued, int thre
     if (!helpersAllowed) m = 0;
     g_mode = m;
     g_min = minQueued < 1 ? 1 : minQueued;
+    if (!rollback::SealExecMemoryOrFree(region, kN * kSlot, "repath")) {
+        Log("[repath] RepathParallel: could not make trampolines executable: not installed");
+        return false;
+    }
     for (size_t i = 0; i < kN; ++i)
         if (sites[i].orig) *sites[i].orig = region + i * kSlot;
-    DWORD old;
-    VirtualProtect(region, kN * kSlot, PAGE_EXECUTE_READ, &old);
-    FlushInstructionCache(GetCurrentProcess(), region, kN * kSlot);
     // findPath last: until it is in, the TickActor hook's batches find no served call (g_dtFind is the trampoline already).
-    int n = 0;
-    for (size_t i = 0; i < kN; ++i) {
-        if (Patch(sites[i].fn, ParsePattern(sites[i].pro).bytes.size(), region + i * kSlot + 64)) {
-            ++n;
-            continue;
+    const rollback::RollbackOutcome outcome = rollback::ApplyPatchTransaction(
+        std::span<const rollback::PatchSite>(patchSites, kN), region, {}, /*liveExposed=*/false, "repath");
+    if (!outcome.applied) {
+        Log("[repath] RepathParallel: patching %s failed: off", sites[outcome.failedSite].name);
+        if (outcome.canClearOriginals) {
+            for (size_t i = 0; i < kN; ++i)
+                if (sites[i].orig) *sites[i].orig = nullptr;
         }
-        Log("[repath] RepathParallel: patching %s failed: off", sites[i].name);
         g_mode = 0;
         g_broken = true;
-        break;
+        return false;
     }
-    if (n != static_cast<int>(kN)) return n > 0;
     if (defer) {
         g_resizeGrow = reinterpret_cast<ResizeGrowFn>(resizeGrow);
         g_deferMode = 1;

@@ -27,6 +27,7 @@
 // the calls with 0), then live. Lab: each call is counted by caller, with "loads in flight" and "linker found" (the
 // precondition, checked on this binary at run time: a linker found is logged).
 #include "common.h"
+#include "rollback_safe.h"
 
 #include <atomic>
 #include <intrin.h>
@@ -203,13 +204,10 @@ bool InstallResetLoadersNoFlush(bool beforeGameCode, bool key)
     memcpy(tramp + kPrologue, jmpAbs, sizeof jmpAbs);
     uint8_t* const back = f.reset + kPrologue;
     memcpy(tramp + kPrologue + sizeof jmpAbs, &back, sizeof back);
-    DWORD old;
-    if (!VirtualProtect(region, 64, PAGE_EXECUTE_READ, &old)) {
-        FreeOwnCode(region);
+    if (!rollback::SealExecMemoryOrFree(region, 64, "resetloaders")) {
         Log("[resetloaders] ResetLoadersNoFlush not installed: could not make the trampoline executable");
         return false;
     }
-    FlushInstructionCache(GetCurrentProcess(), region, 64);
     g_game = reinterpret_cast<ResetFn>(tramp);
     g_tramp = tramp;
     g_getPackage = reinterpret_cast<ObjFn>(f.getPackage);
@@ -219,10 +217,14 @@ bool InstallResetLoadersNoFlush(bool beforeGameCode, bool key)
     uint8_t bytes[5] = {0xE9};
     const int32_t rel32 = static_cast<int32_t>(rel);
     memcpy(bytes + 1, &rel32, 4);
-    if (!WriteCode(f.reset, bytes)) {
-        g_game = nullptr;
-        g_tramp = nullptr;
-        FreeOwnCode(region);
+    const rollback::PatchSite site = rollback::PatchSite::MakeCode(f.reset, bytes, 5);
+    const rollback::RollbackOutcome outcome = rollback::ApplyPatchTransaction(
+        std::span<const rollback::PatchSite>(&site, 1), region, {}, /*liveExposed=*/!beforeGameCode, "resetloaders");
+    if (!outcome.applied) {
+        if (outcome.canClearOriginals) {
+            g_game = nullptr;
+            g_tramp = nullptr;
+        }
         Log("[resetloaders] ResetLoadersNoFlush not installed: could not patch the function");
         return false;
     }

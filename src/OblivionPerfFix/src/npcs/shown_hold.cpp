@@ -48,6 +48,7 @@
 // cross-checked with pacing's, the rate at value + 4 included: a mismatch leaves the key off). The due rule (F1, F2, F9,
 // the spread, F4's deadline in the spread) is in npc_pacing.cpp.
 #include "common.h"
+#include "rollback_safe.h"
 
 #include <algorithm>
 #include <atomic>
@@ -533,19 +534,25 @@ bool InstallShownHold(bool beforeGameCode)
     memcpy(tramp + kPrologue, jmpAbs, sizeof jmpAbs);
     uint8_t* const back = a.applier + kPrologue;
     memcpy(tramp + kPrologue + sizeof jmpAbs, &back, sizeof back);
-    DWORD old;
-    VirtualProtect(region, 64, PAGE_EXECUTE_READ, &old);
-    FlushInstructionCache(GetCurrentProcess(), region, 64);
     const int64_t rel = region - (a.applier + 5);
     if (rel != static_cast<int32_t>(rel)) {
+        FreeOwnCode(region);
         Log("[shownhold] out of reach: not installed");
+        return false;
+    }
+    if (!rollback::SealExecMemoryOrFree(region, 64, "shownhold")) {
+        Log("[shownhold] could not make trampoline executable: not installed");
         return false;
     }
     a.orig = reinterpret_cast<ApplyFn>(tramp);
     uint8_t insn[5] = {0xE9};
     const int32_t rel32 = static_cast<int32_t>(rel);
     memcpy(insn + 1, &rel32, 4);
-    if (!WriteCode(a.applier, insn)) {
+    const rollback::PatchSite site = rollback::PatchSite::MakeCode(a.applier, insn, sizeof insn);
+    const rollback::RollbackOutcome outcome =
+        rollback::ApplyPatchTransaction(std::span<const rollback::PatchSite>(&site, 1), region, {}, /*liveExposed=*/false, "shownhold");
+    if (!outcome.applied) {
+        if (outcome.canClearOriginals) a.orig = nullptr;
         Log("[shownhold] code write failed: not installed");
         return false;
     }

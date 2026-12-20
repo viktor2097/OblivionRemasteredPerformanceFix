@@ -19,6 +19,7 @@
 // slot; each 6-byte call [_access] becomes a call to a read-execute jump stub near the game. Any mismatch: not installed,
 // one log line.
 #include "common.h"
+#include "../core/rollback_safe.h"
 
 #include <errno.h>  // ENOENT
 
@@ -119,29 +120,46 @@ bool Discover(const GameModule& game, LooseMissDiscovery* d, const char** why)
     return true;
 }
 
-bool Install(const GameModule& game, const char** why)
+bool Install(const GameModule& game, const char** why, bool liveExposed = false)
 {
     LooseMissDiscovery d{};
     if (!Discover(game, &d, why)) return false;
     uint8_t* const mem = AllocNearGame(64);
     if (!mem) { *why = "no memory near the game's code"; return false; }
+    const size_t offsets[2] = {kSite1, kSite2};
+    rollback::PatchSite patchSites[2]{};
+    for (int i = 0; i < 2; ++i) {
+        const int64_t rel = mem - (d.find + offsets[i] + 5);
+        if (rel != static_cast<int32_t>(rel)) {
+            FreeOwnCode(mem);
+            *why = "out of reach";
+            return false;
+        }
+        uint8_t b[6] = {0xE8, 0, 0, 0, 0, 0x90};
+        const int32_t r = static_cast<int32_t>(rel);
+        memcpy(b + 1, &r, 4);
+        patchSites[i] = rollback::PatchSite::MakeCode(d.find + offsets[i], b, sizeof b);
+    }
     const uint8_t jmpAbs[6] = {0xFF, 0x25, 0, 0, 0, 0};  // jmp [rip]; AccessHook
     const void* const hook = reinterpret_cast<void*>(&AccessHook);
     memcpy(mem, jmpAbs, 6);
     memcpy(mem + 6, &hook, 8);
-    DWORD old;
-    if (!VirtualProtect(mem, 64, PAGE_EXECUTE_READ, &old)) { *why = "could not make the stub executable"; return false; }
-    FlushInstructionCache(GetCurrentProcess(), mem, 64);
+    if (!rollback::SealExecMemoryOrFree(mem, 64, "loosemiss")) {
+        *why = "could not make the stub executable";
+        return false;
+    }
     g_slot = d.slot;
     g_find = d.find;
     if (!g_miss) g_miss = new std::unordered_set<std::string>();
-    for (const size_t site : {kSite1, kSite2}) {
-        uint8_t b[6] = {0xE8, 0, 0, 0, 0, 0x90};
-        const int64_t rel = mem - (d.find + site + 5);
-        if (rel != static_cast<int32_t>(rel)) { *why = "out of reach"; return false; }
-        const int32_t r = static_cast<int32_t>(rel);
-        memcpy(b + 1, &r, 4);
-        if (!WriteCode(d.find + site, std::span<const uint8_t>(b, 6))) { *why = "write failed"; return false; }
+    const rollback::RollbackOutcome ro = rollback::ApplyPatchTransaction(
+        patchSites, mem, {}, liveExposed, "loosemiss");
+    if (!ro.applied) {
+        if (ro.canClearOriginals) {
+            g_slot = nullptr;
+            g_find = nullptr;
+        }
+        *why = "write failed";
+        return false;
     }
     g_installed = true;
     return true;
@@ -177,7 +195,7 @@ bool InstallLooseMissCache(bool beforeGameCode, int mode)
     if (g_installed) return true;
     if (!beforeGameCode) { Log("[loosemiss] LooseMissCache: start-up only (loaded late here), not installed"); return false; }
     const char* why = "";
-    if (!Install(Game(), &why)) {
+    if (!Install(Game(), &why, /*liveExposed=*/!beforeGameCode)) {
         Log("[loosemiss] LooseMissCache: %s, not installed", why);
         return false;
     }

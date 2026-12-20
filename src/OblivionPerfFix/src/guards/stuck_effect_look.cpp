@@ -32,6 +32,7 @@
 // precaches again and builds its render state from those fields when it registers it; UE 5.3 OnRegister of skinned and
 // static meshes). A look is put back only while its MID is still the object that was seen.
 #include "common.h"
+#include "../core/rollback_safe.h"
 
 #include <atomic>
 #include <cstring>
@@ -573,9 +574,15 @@ void ExecHook(uint8_t* context, uint8_t* stack, void* result)
 
 // An entry detour: the first 5 bytes go to a trampoline that jumps back to fn + 5; fn starts with a jmp to a stub that
 // jumps to the hook (one aligned qword written atomically: safe while the game runs).
-bool Detour(uint8_t* fn, void* hook, uint8_t* region, bool beforeGameCode)
+bool Detour(uint8_t* fn, void* hook, uint8_t* region, bool beforeGameCode, bool* canClearOrig)
 {
-    if (memcmp(fn, kExecPrologue, sizeof kExecPrologue) != 0) return false;
+    if (canClearOrig) *canClearOrig = false;
+    const int64_t rel = (region + 32) - (fn + 5);
+    if (memcmp(fn, kExecPrologue, sizeof kExecPrologue) != 0 || rel != static_cast<int32_t>(rel)) {
+        FreeOwnCode(region);
+        if (canClearOrig) *canClearOrig = true;
+        return false;
+    }
     const uint8_t jmpAbs[6] = {0xFF, 0x25, 0, 0, 0, 0};
     uint8_t* const resume = fn + sizeof kExecPrologue;
     memcpy(region, kExecPrologue, sizeof kExecPrologue);
@@ -583,27 +590,17 @@ bool Detour(uint8_t* fn, void* hook, uint8_t* region, bool beforeGameCode)
     memcpy(region + 11, &resume, sizeof resume);
     memcpy(region + 32, jmpAbs, sizeof jmpAbs);
     memcpy(region + 38, &hook, sizeof hook);
-    DWORD old;
-    VirtualProtect(region, 64, PAGE_EXECUTE_READ, &old);
-    FlushInstructionCache(GetCurrentProcess(), region, 64);
-    const int64_t rel = (region + 32) - (fn + 5);
-    if (rel != static_cast<int32_t>(rel)) return false;
+    if (!rollback::SealExecMemoryOrFree(region, 64, "stuckfx")) {
+        if (canClearOrig) *canClearOrig = true;
+        return false;
+    }
     uint8_t jmp[5] = {0xE9, 0, 0, 0, 0};
     const int32_t rel32 = static_cast<int32_t>(rel);
     memcpy(jmp + 1, &rel32, sizeof rel32);
-    const uintptr_t at = reinterpret_cast<uintptr_t>(fn);
-    if ((at & 7) + sizeof jmp <= 8) {
-        auto* q = reinterpret_cast<volatile LONG64*>(at & ~uintptr_t{7});
-        if (!CodeSiteProtect(const_cast<LONG64*>(q), 8, &old)) return false;
-        const LONG64 was = *q;
-        LONG64 now = was;
-        memcpy(reinterpret_cast<uint8_t*>(&now) + (at & 7), jmp, sizeof jmp);
-        const bool ok = InterlockedCompareExchange64(q, now, was) == was;
-        VirtualProtect(const_cast<LONG64*>(q), 8, old, &old);
-        FlushInstructionCache(GetCurrentProcess(), const_cast<LONG64*>(q), 8);
-        return ok;
-    }
-    return beforeGameCode && WriteCode(fn, std::span<const uint8_t>(jmp, sizeof jmp));
+    const rollback::RollbackOutcome outcome =
+        rollback::CommitSingleSiteAtomic(fn, kExecPrologue, jmp, sizeof jmp, beforeGameCode, region, {}, "stuckfx");
+    if (canClearOrig) *canClearOrig = outcome.canClearOriginals;
+    return outcome.applied;
 }
 
 // UActorComponent::MarkRenderStateDirty opens with "IsRegistered() && bRenderStateCreated": a movzx of one byte of the
@@ -683,8 +680,11 @@ bool InstallStuckEffectLook(bool beforeGameCode)
     g.rtSetter = reinterpret_cast<RtFn>(g.info.rtSetter);
     g.fname = reinterpret_cast<FNameFn>(g.info.fnameCtor);
     g.objArray = g.info.objectArray;
-    if (!Detour(g.info.exec, reinterpret_cast<void*>(&ExecHook), region, beforeGameCode))
+    bool canClear = false;
+    if (!Detour(g.info.exec, reinterpret_cast<void*>(&ExecHook), region, beforeGameCode, &canClear)) {
+        if (canClear) g.original = nullptr;
         return Fail("SetOverlayMaterial's first instruction changed or the detour could not be placed");
+    }
     g.installed = true;
     Log("[stuckfx] installed (SetOverlayMaterial's exec function detoured)");
     return true;

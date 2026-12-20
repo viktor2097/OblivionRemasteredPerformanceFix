@@ -17,6 +17,7 @@
 // The site is found by its code (the tile generator's checks before the start, the inlined Start, the pool call); the
 // task's vtable must return its flags from +0x29 (checked) and the byte must be 0 or 1 (ours).
 #include "common.h"
+#include "rollback_safe.h"
 
 #include <atomic>
 
@@ -92,12 +93,26 @@ bool FindNavmeshBuildNoBusyWait()
 
 void SetNavmeshBuildNoBusyWait(bool enabled)
 {
-    if (!g_site || g_on.load() == enabled) return;
-    // One byte of an immediate, written only by this function (atomic for the code that runs it on the game thread).
+    if (!g_site) return;
+    // One byte of an immediate, updated atomically within its aligned qword.
     const uint8_t v = enabled ? kDoNotRunInsideBusyWait : 0;
-    if (!WriteCode(g_site, std::span<const uint8_t>(&v, 1))) {
-        Log("[navmesh] VirtualProtect failed: NavmeshBuildNoBusyWait not switched");
+    uint8_t cur = 0;
+    if (!rollback::SafeCopyBytes(&cur, g_site, 1) || (cur != 0 && cur != kDoNotRunInsideBusyWait)) {
+        Log("[navmesh] unexpected flags byte: NavmeshBuildNoBusyWait not switched");
         return;
+    }
+    if (cur == v && g_on.load() == enabled) return;
+    if (cur != v) {
+        const rollback::RollbackOutcome ro = rollback::CommitSingleSiteAtomic(
+            g_site, &cur, &v, 1, CurrentLoadStage() != LoadStage::Late, nullptr, {}, "navmesh");
+        if (!ro.applied) {
+            uint8_t after = 0;
+            if (rollback::SafeCopyBytes(&after, g_site, 1) && (after == 0 || after == kDoNotRunInsideBusyWait)) {
+                g_on = (after == kDoNotRunInsideBusyWait);
+            }
+            Log("[navmesh] atomic flags update failed: NavmeshBuildNoBusyWait not switched");
+            return;
+        }
     }
     g_on = enabled;
     Log("[navmesh] navmesh tile builds %s", enabled ? "never run inside another task's busy wait" : "as before (may run inside busy waits)");

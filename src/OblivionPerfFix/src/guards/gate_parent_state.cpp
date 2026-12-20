@@ -36,6 +36,7 @@
 // cannot reveal or discover it in between (rev-s113fix S3-2); the full chain walk (2-3 extra-data reads per gate marker)
 // runs when SetDisabled saw a relevant call, for a gate marker not yet cached, or once a second.
 #include "common.h"
+#include "rollback_safe.h"
 
 #include <atomic>
 #include <cstring>
@@ -615,6 +616,29 @@ bool GateParentStateDiscover(const GameModule& game, GateParentStateInfo* out)
     return true;
 }
 
+static rollback::RollbackOutcome PatchGateParentSites(uint8_t* setDisabled, const uint8_t setPatch[5],
+                                                      uint8_t* loopTest, const uint8_t loopPatch[kLoopTestLen],
+                                                      void** hudSlot, void* hudHook,
+                                                      uint8_t* stubs, PRUNTIME_FUNCTION table,
+                                                      bool liveExposed, const rollback::RollbackOps& ops,
+                                                      bool* unwindAddFailed)
+{
+    if (unwindAddFailed) *unwindAddFailed = false;
+    rollback::RollbackOutcome out{};
+    if (!rollback::RegisterUnwindOrFree(stubs, table, 1, "gateparent", ops)) {
+        if (unwindAddFailed) *unwindAddFailed = true;
+        out.codeFreed = (stubs != nullptr);
+        out.canClearOriginals = true;
+        return out;
+    }
+    const rollback::PatchSite sites[3] = {
+        rollback::PatchSite::MakeCode(setDisabled, setPatch, 5),
+        rollback::PatchSite::MakeCode(loopTest, loopPatch, kLoopTestLen),
+        rollback::PatchSite::MakePointer(hudSlot, hudHook),
+    };
+    return rollback::ApplyPatchTransaction(sites, stubs, {table, true}, liveExposed, "gateparent", ops);
+}
+
 bool InstallGateParentStateFix(bool beforeGameCode)
 {
     if (s.installed) return true;
@@ -630,6 +654,11 @@ bool InstallGateParentStateFix(bool beforeGameCode)
     // stubs: [0] jmp [rip] -> SetDisabledHook (16 bytes), [16] the loop stub, [144] its unwind info, [160] its RUNTIME_FUNCTION
     uint8_t* const stubs = AllocNearGame(256);
     if (!stubs) return Fail("no memory near the game's code");
+    const int64_t relSet = stubs - (d.setDisabled + 5), relLoop = stubs + kLoopStubAt - (d.loopTest + 5);
+    if (relSet != static_cast<int32_t>(relSet) || relLoop != static_cast<int32_t>(relLoop)) {
+        FreeOwnCode(stubs);
+        return Fail("stub out of reach");
+    }
     const uint8_t jmp[6] = {0xFF, 0x25, 0, 0, 0, 0};
     void* const setHook = reinterpret_cast<void*>(&SetDisabledHook);
     memcpy(stubs, jmp, sizeof jmp);
@@ -642,24 +671,9 @@ bool InstallGateParentStateFix(bool beforeGameCode)
     table->BeginAddress = static_cast<DWORD>(kLoopStubAt);
     table->EndAddress = static_cast<DWORD>(kLoopStubAt + kLoopCodeLen);
     table->UnwindData = static_cast<DWORD>(kUnwindAt);
-    DWORD old;
-    if (!VirtualProtect(stubs, 256, PAGE_EXECUTE_READ, &old)) {
-        FreeOwnCode(stubs);
+    if (!rollback::SealExecMemoryOrFree(stubs, 256, "gateparent", {}, nullptr, stubs, kLoopStubAt + loopLen)) {
         return Fail("stub protection");
     }
-    FlushInstructionCache(GetCurrentProcess(), stubs, kLoopStubAt + loopLen);
-    const int64_t relSet = stubs - (d.setDisabled + 5), relLoop = stubs + kLoopStubAt - (d.loopTest + 5);
-    if (relSet != static_cast<int32_t>(relSet) || relLoop != static_cast<int32_t>(relLoop)) {
-        FreeOwnCode(stubs);
-        return Fail("stub out of reach");
-    }
-    // crash stacks walk through the loop stub into the HUD update (registered before the loop can reach it)
-    const bool unwind = RtlAddFunctionTable(table, 1, reinterpret_cast<DWORD64>(stubs)) != FALSE;
-    auto undo = [&](const char* why) {
-        if (unwind) RtlDeleteFunctionTable(table);
-        FreeOwnCode(stubs);
-        return Fail(why);
-    };
     s.getExtra = reinterpret_cast<GetExtraFn>(d.getExtra);
     s.disable = reinterpret_cast<RefFn>(d.disable);
     s.hudOriginal = reinterpret_cast<HudFn>(d.hud);
@@ -669,18 +683,23 @@ bool InstallGateParentStateFix(bool beforeGameCode)
     uint8_t loopPatch[kLoopTestLen]{0xE8, 0, 0, 0, 0, 0x0F, 0x1F, 0x80, 0, 0, 0, 0};  // call stub; 7-byte nop
     const int32_t l32 = static_cast<int32_t>(relLoop);
     memcpy(loopPatch + 1, &l32, 4);
-    uint8_t setOrig[5], loopOrig[kLoopTestLen];
-    memcpy(setOrig, d.setDisabled, sizeof setOrig);
-    memcpy(loopOrig, d.loopTest, sizeof loopOrig);
-    if (!WriteCode(d.setDisabled, setPatch)) return undo("could not write SetDisabled's entry");
-    if (!WriteCode(d.loopTest, loopPatch)) {
-        WriteCode(d.setDisabled, setOrig);
-        return undo("could not write the HUD loop's test");
-    }
-    if (!WritePointer(d.hudSlot, reinterpret_cast<void*>(&HudHook))) {
-        WriteCode(d.loopTest, loopOrig);
-        WriteCode(d.setDisabled, setOrig);
-        return undo("could not write the HUD update's vtable slot");
+    bool unwindAddFailed = false;
+    const rollback::RollbackOutcome outcome = PatchGateParentSites(
+        d.setDisabled, setPatch, d.loopTest, loopPatch, d.hudSlot, reinterpret_cast<void*>(&HudHook),
+        stubs, table, /*liveExposed=*/!beforeGameCode, rollback::RollbackOps{}, &unwindAddFailed);
+    if (!outcome.applied) {
+        if (outcome.canClearOriginals) {
+            s.getExtra = nullptr;
+            s.disable = nullptr;
+            s.hudOriginal = nullptr;
+        }
+        if (unwindAddFailed) return Fail("the loop stub's unwind info could not be registered");
+        static const char* const kFailWhy[3] = {
+            "could not write SetDisabled's entry",
+            "could not write the HUD loop's test",
+            "could not write the HUD update's vtable slot",
+        };
+        return Fail(outcome.failedSite < 3 ? kFailWhy[outcome.failedSite] : "could not patch gate parent sites");
     }
     s.setDisabled = d.setDisabled;
     s.sync = d.sync;
@@ -688,15 +707,15 @@ bool InstallGateParentStateFix(bool beforeGameCode)
     s.hud = d.hud;
     s.hudSlot = d.hudSlot;
     s.stubs = stubs;
-    s.unwind = unwind;
+    s.unwind = true;
     s.installed = true;
     Log("[gateparent] SetDisabled exe+0x%llX, enable-parent sync exe+0x%llX (Disable exe+0x%llX, GetExtraData exe+0x%llX), HUD "
-        "update exe+0x%llX (slot exe+0x%llX, map-marker test exe+0x%llX): fix installed (loop stub unwind info %s)",
+        "update exe+0x%llX (slot exe+0x%llX, map-marker test exe+0x%llX): fix installed (loop stub unwind info registered)",
         static_cast<unsigned long long>(d.setDisabled - game.base), static_cast<unsigned long long>(d.sync - game.base),
         static_cast<unsigned long long>(d.disable - game.base), static_cast<unsigned long long>(d.getExtra - game.base),
         static_cast<unsigned long long>(d.hud - game.base),
         static_cast<unsigned long long>(reinterpret_cast<uint8_t*>(d.hudSlot) - game.base),
-        static_cast<unsigned long long>(d.loopTest - game.base), unwind ? "registered" : "NOT registered: crash stacks stop there");
+        static_cast<unsigned long long>(d.loopTest - game.base));
     return true;
 }
 
@@ -790,5 +809,32 @@ void GateParentStateTestSetDisabled(void* ref, uint8_t disabled) { SetDisabledHo
 bool GateParentStateTestMarker(void* ref, const void* data) { return MarkerSkip(static_cast<uint8_t*>(ref), static_cast<const uint8_t*>(data)); }
 void GateParentStateTestHud(void* hud) { HudHook(hud); }
 size_t GateParentStateTestLoopStub(uint8_t* out, const void* hook) { return BuildLoopStub(out, hook); }
+
+rollback::RollbackOutcome GateParentStateTestRollback(uint8_t* setDisabled, const uint8_t setPatch[5],
+                                                      uint8_t* loopTest, const uint8_t loopPatch[12],
+                                                      void** hudSlot, void* hudHook,
+                                                      uint8_t* stubs, PRUNTIME_FUNCTION table,
+                                                      bool liveExposed, const rollback::RollbackOps& ops,
+                                                      bool* unwindAddFailed, bool* originalsKept)
+{
+    const GetExtraFn prevGet = s.getExtra;
+    const RefFn prevDis = s.disable;
+    const HudFn prevHud = s.hudOriginal;
+    s.getExtra = reinterpret_cast<GetExtraFn>(uintptr_t{0x1110});
+    s.disable = reinterpret_cast<RefFn>(uintptr_t{0x2220});
+    s.hudOriginal = reinterpret_cast<HudFn>(uintptr_t{0x3330});
+    const rollback::RollbackOutcome out = PatchGateParentSites(
+        setDisabled, setPatch, loopTest, loopPatch, hudSlot, hudHook, stubs, table, liveExposed, ops, unwindAddFailed);
+    if (!out.applied && out.canClearOriginals) {
+        s.getExtra = nullptr;
+        s.disable = nullptr;
+        s.hudOriginal = nullptr;
+    }
+    if (originalsKept) *originalsKept = (s.getExtra != nullptr && s.disable != nullptr && s.hudOriginal != nullptr);
+    s.getExtra = prevGet;
+    s.disable = prevDis;
+    s.hudOriginal = prevHud;
+    return out;
+}
 
 }  // namespace opf

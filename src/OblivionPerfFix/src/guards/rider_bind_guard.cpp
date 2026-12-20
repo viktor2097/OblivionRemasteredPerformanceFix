@@ -55,6 +55,7 @@
 // that is not: the key stays off). Anything not found or not as expected: the key stays off with a log line (a missing reset
 // only leaves that path as stock, with a log line). Start-up only; `RiderBindGuard=0` in the ini later only stops the nulling.
 #include "common.h"
+#include "../core/rollback_safe.h"
 
 #include <windows.h>
 
@@ -517,22 +518,28 @@ bool InstallRiderBindGuard(bool beforeGameCode, bool enabled)
     if (!Discover(game, &d)) return false;
     uint8_t* const region = AllocNearGame(2 * kStubSize);
     if (!region) return Fail("no free memory near the game's code");
+    const auto reach = [](const uint8_t* site, const uint8_t* to) {
+        const int64_t rel = to - (site + 5);
+        return rel == static_cast<int32_t>(rel);
+    };
+    for (size_t i = 0; i < d.nSites; ++i) {
+        if (!reach(d.sites[i], region)) {
+            FreeOwnCode(region);
+            return Fail("the stub is out of reach");
+        }
+    }
+    if (d.resetSite && !reach(d.resetSite, region + kStubSize)) {
+        FreeOwnCode(region);
+        return Fail("the stub is out of reach");
+    }
     const uint8_t jmpAbs[6] = {0xFF, 0x25, 0, 0, 0, 0};
     void* const hooks[2] = {reinterpret_cast<void*>(&StoreHook), reinterpret_cast<void*>(&ResetHook)};
     for (int i = 0; i < 2; ++i) {
         memcpy(region + i * kStubSize, jmpAbs, 6);
         memcpy(region + i * kStubSize + 6, &hooks[i], 8);
     }
-    DWORD old;
-    VirtualProtect(region, 2 * kStubSize, PAGE_EXECUTE_READ, &old);
-    FlushInstructionCache(GetCurrentProcess(), region, 2 * kStubSize);
-    const auto reach = [](const uint8_t* site, const uint8_t* to) {
-        const int64_t rel = to - (site + 5);
-        return rel == static_cast<int32_t>(rel);
-    };
-    for (size_t i = 0; i < d.nSites; ++i)
-        if (!reach(d.sites[i], region)) return Fail("the stub is out of reach");
-    if (d.resetSite && !reach(d.resetSite, region + kStubSize)) return Fail("the stub is out of reach");
+    if (!rollback::SealExecMemoryOrFree(region, 2 * kStubSize, "riderbind"))
+        return Fail("could not make stubs executable");
     InitSentinel();
     g_noted = new std::unordered_map<const uint8_t*, Entry>();
     g_noted->reserve(1024);
@@ -544,21 +551,35 @@ bool InstallRiderBindGuard(bool beforeGameCode, bool enabled)
     s.reset = reinterpret_cast<ResetFn>(d.reset);
     s.stubs = region;
     // the destructors first (they only drop or null what the store hook notes), then the calls
-    if (!WritePointer(&d.mttVt[0], reinterpret_cast<void*>(&MttDtorHook)) ||
-        !WritePointer(&d.seqVt[0], reinterpret_cast<void*>(&SeqDtorHook)))
-        return Fail("could not write a vtable slot");
-    const auto patch = [](uint8_t* site, const uint8_t* to) {
-        const int32_t rel32 = static_cast<int32_t>(to - (site + 5));
-        return WriteCode(site + 1, std::span<const uint8_t>(reinterpret_cast<const uint8_t*>(&rel32), 4));
-    };
+    rollback::PatchSite patchSites[kMaxSites + 3]{};
+    size_t nPatch = 0;
+    patchSites[nPatch++] = rollback::PatchSite::MakePointer(&d.mttVt[0], reinterpret_cast<void*>(&MttDtorHook));
+    patchSites[nPatch++] = rollback::PatchSite::MakePointer(&d.seqVt[0], reinterpret_cast<void*>(&SeqDtorHook));
     if (d.resetSite) {
-        if (!patch(d.resetSite, region + kStubSize)) return Fail("could not patch the controller reset's call");
-        s.resetSite = d.resetSite;
+        const int32_t rel32 = static_cast<int32_t>((region + kStubSize) - (d.resetSite + 5));
+        patchSites[nPatch++] = rollback::PatchSite::MakeCode(d.resetSite + 1, &rel32, 4);
     }
     for (size_t i = 0; i < d.nSites; ++i) {
-        if (!patch(d.sites[i], region)) return Fail("could not patch a StoreTargets call");  // start-up: nothing runs yet
-        s.sites[i] = d.sites[i];
+        const int32_t rel32 = static_cast<int32_t>(region - (d.sites[i] + 5));
+        patchSites[nPatch++] = rollback::PatchSite::MakeCode(d.sites[i] + 1, &rel32, 4);
     }
+    const rollback::RollbackOutcome outcome = rollback::ApplyPatchTransaction(
+        std::span<const rollback::PatchSite>(patchSites, nPatch), region, {}, /*liveExposed=*/false, "riderbind");
+    if (!outcome.applied) {
+        if (outcome.canClearOriginals) {
+            delete g_noted;
+            g_noted = nullptr;
+            s.mttDtor = nullptr;
+            s.seqDtor = nullptr;
+            s.reset = nullptr;
+            s.stubs = nullptr;
+        }
+        return Fail(outcome.failedSite < 2 ? "could not write a vtable slot"
+                    : (d.resetSite && outcome.failedSite == 2) ? "could not patch the controller reset's call"
+                                                               : "could not patch a StoreTargets call");
+    }
+    s.resetSite = d.resetSite;
+    for (size_t i = 0; i < d.nSites; ++i) s.sites[i] = d.sites[i];
     s.nSites = d.nSites;
     s.found = s.installed = true;
     Log("[riderbind] installed: StoreTargets exe+0x%llX (%zu calls), rider step exe+0x%llX, controller destructor exe+0x%llX "

@@ -29,6 +29,7 @@
 // First person, on foot, interiors, menus and anything not recognised: the game's H, untouched. Off (live): the game's
 // values, bit for bit (the hooks then only call the game's setters with the arguments they came with).
 #include "common.h"
+#include "rollback_safe.h"
 
 #include <atomic>
 #include <cmath>
@@ -393,20 +394,17 @@ bool InstallCompassMountedHeadingFix(bool beforeGameCode)
     }
     uint8_t* const mem = AllocNearGame(0x1000);
     if (!mem) return Fail("no free memory near the game's code");
-    memset(mem, 0xCC, 0x1000);
     uint8_t* const offStub = mem;           // mov r8,rdi; jmp OffsetHook
     uint8_t* const bridgeStub = mem + 0x20; // jmp BridgeHook
-    BuildJump(offStub, reinterpret_cast<const void*>(&OffsetHook), true);
-    BuildJump(bridgeStub, reinterpret_cast<const void*>(&BridgeHook), false);
-    DWORD old;
-    if (!VirtualProtect(mem, 0x1000, PAGE_EXECUTE_READ, &old)) {
-        FreeOwnCode(mem);
-        return Fail("stub");
-    }
-    FlushInstructionCache(GetCurrentProcess(), mem, 0x1000);
     if (!Rel32Fits(d.tailCall + 5, offStub) || !Rel32Fits(d.zeroCall + 5, offStub) || !Rel32Fits(d.bridgeJmp + 5, bridgeStub)) {
         FreeOwnCode(mem);
         return Fail("the stub is out of reach");
+    }
+    memset(mem, 0xCC, 0x1000);
+    BuildJump(offStub, reinterpret_cast<const void*>(&OffsetHook), true);
+    BuildJump(bridgeStub, reinterpret_cast<const void*>(&BridgeHook), false);
+    if (!rollback::SealExecMemoryOrFree(mem, 0x1000, "compass")) {
+        return Fail("stub");
     }
     LARGE_INTEGER f;
     QueryPerformanceFrequency(&f);
@@ -417,26 +415,31 @@ bool InstallCompassMountedHeadingFix(bool beforeGameCode)
     s.get = reinterpret_cast<WeakFn>(d.weakGet);
     s.isValid = reinterpret_cast<ValidFn>(d.isValid);
     s.stub = mem;
-    uint8_t r1[4], r2[4], r3[4], o1[4], o2[4];
+    uint8_t r1[4], r2[4], r3[4];
     Put32(r1, static_cast<int32_t>(offStub - (d.tailCall + 5)));
     Put32(r2, static_cast<int32_t>(offStub - (d.zeroCall + 5)));
     Put32(r3, static_cast<int32_t>(bridgeStub - (d.bridgeJmp + 5)));
-    memcpy(o1, d.tailCall + 1, 4);
-    memcpy(o2, d.zeroCall + 1, 4);
-    if (!WriteCode(d.tailCall + 1, r1)) {
-        FreeOwnCode(mem);
-        return Fail("could not write the offset function's call");
-    }
-    if (!WriteCode(d.zeroCall + 1, r2)) {
-        WriteCode(d.tailCall + 1, o1);
-        FreeOwnCode(mem);
-        return Fail("could not write the offset function's first-person call");
-    }
-    if (!WriteCode(d.bridgeJmp + 1, r3)) {
-        WriteCode(d.tailCall + 1, o1);
-        WriteCode(d.zeroCall + 1, o2);
-        FreeOwnCode(mem);
-        return Fail("could not write the compass bridge's jump");
+    const rollback::PatchSite sites[3] = {
+        rollback::PatchSite::MakeCode(d.tailCall + 1, r1, 4),
+        rollback::PatchSite::MakeCode(d.zeroCall + 1, r2, 4),
+        rollback::PatchSite::MakeCode(d.bridgeJmp + 1, r3, 4),
+    };
+    const rollback::RollbackOutcome outcome = rollback::ApplyPatchTransaction(
+        sites, mem, {}, /*liveExposed=*/!beforeGameCode, "compass");
+    if (!outcome.applied) {
+        if (outcome.canClearOriginals) {
+            s.setter = nullptr;
+            s.offsetSetter = nullptr;
+            s.get = nullptr;
+            s.isValid = nullptr;
+            s.stub = nullptr;
+        }
+        static const char* const kFailWhy[3] = {
+            "could not write the offset function's call",
+            "could not write the offset function's first-person call",
+            "could not write the compass bridge's jump",
+        };
+        return Fail(outcome.failedSite < 3 ? kFailWhy[outcome.failedSite] : "could not patch compass sites");
     }
     s.installed = true;
     Log("[compass] installed: compass setter exe+0x%llX (value +0x%X, offset +0x%X), bridge jump exe+0x%llX, offset function "

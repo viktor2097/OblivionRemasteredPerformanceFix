@@ -26,6 +26,7 @@
 //  - the element-size function (exe+0x26D67E0), called by free-all;
 //  - stream-all (exe+0x30D6CB0): its single vtable slot is replaced (one pointer write).
 #include "common.h"
+#include "rollback_safe.h"
 
 #include <atomic>
 #include <cstring>
@@ -116,27 +117,19 @@ void WriteAbsJump(uint8_t* at, const void* target)
     memcpy(at + sizeof jmp, &target, sizeof target);
 }
 
-// The function's first 5 bytes become "jmp rel32 stub" in one atomic 8-byte write.
-bool PatchEntry(uint8_t* fn, uint8_t* stub, bool beforeGameCode)
+// Builds a 5-byte "jmp rel32 stub" patch site (atomic 8-byte write when aligned within one qword; refused while live otherwise).
+rollback::PatchSite MakeEntrySite(uint8_t* fn, uint8_t* stub, bool beforeGameCode)
 {
     const int64_t rel = stub - (fn + 5);
-    if (rel != static_cast<int32_t>(rel)) return false;
+    if (rel != static_cast<int32_t>(rel)) return rollback::PatchSite{};
     uint8_t insn[5] = {0xE9};
     const int32_t rel32 = static_cast<int32_t>(rel);
     memcpy(insn + 1, &rel32, sizeof rel32);
-    if ((reinterpret_cast<uintptr_t>(fn) & 7) == 0) {
-        auto* q = reinterpret_cast<volatile LONG64*>(fn);
-        DWORD old;
-        if (!CodeSiteProtect(fn, 8, &old)) return false;
-        const LONG64 before = *q;
-        LONG64 after = before;
-        memcpy(&after, insn, sizeof insn);
-        const bool ok = InterlockedCompareExchange64(q, after, before) == before;
-        VirtualProtect(fn, 8, old, &old);
-        FlushInstructionCache(GetCurrentProcess(), fn, 8);
-        return ok;
+    if (WriteCodeAtomicFits(fn, sizeof insn)) {
+        return rollback::PatchSite::MakeCodeAtomic(fn, insn, sizeof insn);
     }
-    return beforeGameCode && WriteCode(fn, insn);
+    if (!beforeGameCode) return rollback::PatchSite{};
+    return rollback::PatchSite::MakeCode(fn, insn, sizeof insn);
 }
 
 // The only qword in .rdata that holds this code address (a vtable slot), or nullptr.
@@ -375,15 +368,31 @@ bool InstallDoorDiag(bool beforeGameCode)
     memcpy(region + 0x60, g.freeAll, kPrologue);
     WriteAbsJump(region + 0x60 + kPrologue, g.freeAll + kPrologue);
     freeOrig = region + 0x60;
-    DWORD old;
-    VirtualProtect(region, kRegion, PAGE_EXECUTE_READ, &old);
-    FlushInstructionCache(GetCurrentProcess(), region, kRegion);
+    if (!rollback::SealExecMemoryOrFree(region, kRegion, "doordiag")) {
+        Log("[doordiag] could not make trampolines executable: not installed");
+        return false;
+    }
+    const FindFreeFn prevFind = g.origFindFree;
+    const FreeAllFn prevFree = g.origFreeAll;
+    const StreamAllFn prevStream = g.origStreamAll;
     g.origFindFree = reinterpret_cast<FindFreeFn>(findOrig);
     g.origFreeAll = reinterpret_cast<FreeAllFn>(freeOrig);
     g.origStreamAll = reinterpret_cast<StreamAllFn>(g.streamAll);
-    if (!PatchEntry(g.findFree, region, beforeGameCode) || !PatchEntry(g.freeAll, region + 0x40, beforeGameCode) ||
-        !WritePointer(g.streamAllSlot, reinterpret_cast<void*>(&StreamAllHook))) {
-        Log("[doordiag] patching failed: diagnostic partly or not installed (restart the game without DoorDiag)");
+    const rollback::PatchSite sites[3] = {
+        MakeEntrySite(g.findFree, region, beforeGameCode),
+        MakeEntrySite(g.freeAll, region + 0x40, beforeGameCode),
+        rollback::PatchSite::MakePointer(g.streamAllSlot, reinterpret_cast<void*>(&StreamAllHook)),
+    };
+    const rollback::RollbackOutcome ro = rollback::ApplyPatchTransaction(
+        sites, region, {}, /*liveExposed=*/!beforeGameCode, "doordiag");
+    if (!ro.applied) {
+        if (ro.canClearOriginals) {
+            g.origFindFree = prevFind;
+            g.origFreeAll = prevFree;
+            g.origStreamAll = prevStream;
+        }
+        Log("[doordiag] patching failed at site %zu (allRestored=%d): diagnostic not installed",
+            ro.failedSite, ro.allRestored ? 1 : 0);
         return false;
     }
     g.installed = true;

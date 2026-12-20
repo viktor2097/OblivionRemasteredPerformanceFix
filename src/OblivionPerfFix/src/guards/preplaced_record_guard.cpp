@@ -40,6 +40,7 @@
 // and cancel test are checked. Without the handler or the copy only mode 2 is installed; any other mismatch: not
 // installed, one log line.
 #include "common.h"
+#include "../core/rollback_safe.h"
 
 #include <atomic>
 #include <cstring>
@@ -293,14 +294,12 @@ size_t BuildStub(uint8_t* code, void* fn, const uint8_t* recheck, const uint8_t*
     return n;
 }
 
-bool PatchJz(uint8_t* site, const uint8_t* to)
+rollback::PatchSite MakeJzSite(uint8_t* site, int64_t rel)
 {
-    const int64_t rel = to - (site + 6);
-    if (rel != static_cast<int32_t>(rel)) return false;
     uint8_t jz[6] = {0x0F, 0x84, 0, 0, 0, 0};
     const int32_t r32 = static_cast<int32_t>(rel);
     memcpy(jz + 2, &r32, 4);
-    return WriteCode(site, std::span<const uint8_t>(jz, 6));
+    return rollback::PatchSite::MakeCode(site, jz, 6);
 }
 
 
@@ -343,35 +342,49 @@ bool InstallPrePlacedRecordGuard(bool beforeGameCode, int mode, int labDrop)
         Log("[preplaced] PrePlacedRecordGuard: no memory near the game's code, not installed");
         return false;
     }
+    const int64_t relSite = stubs - (d.site + 6);
+    const int64_t relNull = (stubs + kStub) - (d.nullSite + 6);
+    if (relSite != static_cast<int32_t>(relSite) || relNull != static_cast<int32_t>(relNull)) {
+        FreeOwnCode(stubs);
+        Log("[preplaced] PrePlacedRecordGuard: stubs out of reach, not installed");
+        return false;
+    }
     uint8_t code[2 * kStub] = {};
     const size_t n1 = BuildStub(code, reinterpret_cast<void*>(&RecreateMissing), d.recheck, d.restore);
     const size_t n2 = BuildStub(code + kStub, reinterpret_cast<void*>(&RecreateNull), d.recheck, d.restore);
-    if (n1 > kStub || n2 > kStub) return false;
+    if (n1 > kStub || n2 > kStub) {
+        FreeOwnCode(stubs);
+        return false;
+    }
     memcpy(stubs, code, sizeof code);
-    DWORD old;
-    if (!VirtualProtect(stubs, 2 * kStub, PAGE_EXECUTE_READ, &old)) {
+    if (!rollback::SealExecMemoryOrFree(stubs, 2 * kStub, "preplaced")) {
         Log("[preplaced] PrePlacedRecordGuard: could not make the stubs executable, not installed");
         return false;
     }
-    FlushInstructionCache(GetCurrentProcess(), stubs, 2 * kStub);
     g_sendState = reinterpret_cast<SendStateFn>(d.sendState);
     g_strCopy = reinterpret_cast<StrCopyFn>(d.strCopy);
     g_hash = reinterpret_cast<HashFn>(d.hash);
     g_findId = reinterpret_cast<FindIdFn>(d.findId);
     g_cancelOff = d.cancelOff ? d.cancelOff : 0x12;
     g_mode = m;
-    if (!PatchJz(d.site, stubs)) {
+    const rollback::PatchSite sites[2] = {
+        MakeJzSite(d.site, relSite),
+        MakeJzSite(d.nullSite, relNull),
+    };
+    const rollback::RollbackOutcome ro = rollback::ApplyPatchTransaction(
+        sites, stubs, {}, /*liveExposed=*/!beforeGameCode, "preplaced");
+    if (!ro.applied) {
+        if (ro.canClearOriginals) {
+            g_sendState = nullptr;
+            g_strCopy = nullptr;
+            g_hash = nullptr;
+            g_findId = nullptr;
+            g_mode = 0;
+        }
         Log("[preplaced] PrePlacedRecordGuard: could not patch the adoption, not installed");
         return false;
     }
-    if (!PatchJz(d.nullSite, stubs + kStub)) {
-        // the first branch is guarded already; the second keeps the game's code
-        Log("[preplaced] PrePlacedRecordGuard: could not patch the record-without-value branch (only the missing-record "
-            "branch is guarded)");
-        d.nullStub = nullptr;
-    } else {
-        d.nullStub = stubs + kStub;
-    }
+    d.nullStub = stubs + kStub;
     d.stub = stubs;
     d.mode = m;
     g_info = d;

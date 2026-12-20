@@ -36,6 +36,7 @@
 // it are identical. Only which thread gets a core when changes; stock already lets any worker or the game thread run any
 // context. Key 0 (live): the wrapper calls the thunk and does nothing else.
 #include "common.h"
+#include "../core/rollback_safe.h"
 
 #include <windows.h>
 
@@ -124,36 +125,36 @@ bool Patch(const GameModule& game, const char** why)
     if (!Find(game, lea, thunk, why)) return false;
     uint8_t* const stubs = AllocNear(game.base, game.sizeOfImage, 32);
     if (!stubs) { *why = "no memory near the game's code"; return false; }
+    rollback::PatchSite patchSites[2]{};
+    for (int i = 0; i < 2; ++i) {
+        const int64_t d = (stubs + 16 * i) - (lea[i] + 7);
+        if (d != static_cast<int32_t>(d)) { FreeOwnCode(stubs); *why = "out of reach"; return false; }
+        const int32_t disp = static_cast<int32_t>(d);
+        uint8_t bytes[4];
+        memcpy(bytes, &disp, 4);
+        patchSites[i] = rollback::PatchSite::MakeCode(lea[i] + 3, bytes, sizeof bytes);
+    }
     void* const wraps[2] = {reinterpret_cast<void*>(&Wrap<0>), reinterpret_cast<void*>(&Wrap<1>)};
     const uint8_t jmpAbs[6] = {0xFF, 0x25, 0, 0, 0, 0};  // jmp [rip+0]; dq target
     for (int i = 0; i < 2; ++i) {
         memcpy(stubs + 16 * i, jmpAbs, sizeof jmpAbs);
         memcpy(stubs + 16 * i + sizeof jmpAbs, &wraps[i], sizeof(void*));
     }
-    DWORD old = 0;
-    if (!VirtualProtect(stubs, 32, PAGE_EXECUTE_READ, &old)) { FreeOwnCode(stubs); *why = "stub protection"; return false; }
-    FlushInstructionCache(GetCurrentProcess(), stubs, 32);
-    int32_t disp[2], oldDisp[2];
-    for (int i = 0; i < 2; ++i) {
-        const int64_t d = (stubs + 16 * i) - (lea[i] + 7);
-        if (d != static_cast<int32_t>(d)) { FreeOwnCode(stubs); *why = "out of reach"; return false; }
-        disp[i] = static_cast<int32_t>(d);
-        memcpy(&oldDisp[i], lea[i] + 3, 4);
+    if (!rollback::SealExecMemoryOrFree(stubs, 32, "gcmark")) {
+        *why = "stub protection";
+        return false;
     }
     g_orig[0] = reinterpret_cast<SyncFn>(thunk[0]);
     g_orig[1] = reinterpret_cast<SyncFn>(thunk[1]);
-    for (int i = 0; i < 2; ++i) {
-        uint8_t bytes[4];
-        memcpy(bytes, &disp[i], 4);
-        if (!WriteCode(lea[i] + 3, bytes) || memcmp(lea[i] + 3, bytes, 4) != 0) {
-            if (i == 1) {  // put the first site back
-                uint8_t b0[4];
-                memcpy(b0, &oldDisp[0], 4);
-                WriteCode(lea[0] + 3, b0);
-            }
-            *why = "the code write failed";
-            return false;  // the stubs stay allocated (the first site may have pointed at them for a moment)
+    const rollback::RollbackOutcome ro = rollback::ApplyPatchTransaction(
+        std::span<const rollback::PatchSite>(patchSites, 2), stubs, {}, /*liveExposed=*/false, "gcmark");
+    if (!ro.applied) {
+        if (ro.canClearOriginals) {
+            g_orig[0] = nullptr;
+            g_orig[1] = nullptr;
         }
+        *why = "the code write failed";
+        return false;
     }
     return true;
 }

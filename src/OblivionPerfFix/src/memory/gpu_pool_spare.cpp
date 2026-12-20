@@ -35,18 +35,22 @@
 // now (0 under MemoryRelief or while video memory is tight, as the keep), and the keep's budget is reduced by them, so kept plus
 // spare pools stay within GpuPoolKeepMB. A request that does not fit gives back the spare of the allocator that grew least recently.
 // Given back (destroyed on our thread, as the game's clean-up does: Destroy, then the deleting destructor): over the cap, off.
-// The game's end (fix-up poolfix, review S1): the allocators are deleted only in the D3D12 device's destructor, through the same
-// vtable's slot 0 (the deleting destructor; no direct call to it in the exe). That slot points to our second hook: the first such
-// delete marks the end, waits (bounded: 2 s, once; review2 F1) until our thread is out of any game call (a spare being made or
-// given back: up to ~45 ms in our data, and only if one is in flight), and from then on our thread calls no game code; each deleted
-// allocator's spares are
-// destroyed on the deleting thread just before the allocator's own pools, as if they were in its list. So no make or give-back
-// can run against a deleted allocator or a device being torn down. Quiet wait (review S3, hidden GpuPoolSpareQuietMs, 0 = at
-// once): a spare is made only once no video-memory pool was made or taken for that many ms (the burst's paging work first).
+// The game's end (fix-up poolfix, review S1):
+// Every DEFAULT-heap (HeapType == 1) FD3D12PoolAllocator in shipping build 19115871 is heap-allocated (0x100 bytes)
+// and destroyed solely through vtable slot 0 (deleting destructor exe+0x25172A0). Big UPLOAD-heap menu-spare requests
+// (HeapType == 2, minSize > defaultPoolSize) are handled separately via UpHook/UpWork (g_up) and drained together in
+// DtorHook when device-side allocators tear down ahead of the adapter's embedded upload allocator.
+// DtorHook marks g_ending, cancels all pending spares, waits unconditionally on a CONDITION_VARIABLE (NO timeout-to-free
+// race) until every in-flight worker call finishes, and retires ALL ready/in-flight spares across ALL allocators before
+// calling OrigDtor. Failed Untouched() uses a documented fail-closed quarantine policy (at most 1 rejected pool untouched,
+// feature permanently disabled) rather than invoking vtable methods on an unverified layout.
+// Quiet wait (review S3, hidden GpuPoolSpareQuietMs, 0 = at once): a spare is made only once no video-memory pool was made
+// or taken for that many ms (the burst's paging work first).
 //
 // [Fixes] GpuPoolSpareAhead = 0: not installed (start-up); 1: installed (needs GpuPoolKeepMB > 0), then live (0 = give back).
 // Hidden GpuPoolSpareQuietMs (0..2000, default 0; live).
 #include "common.h"
+#include "rollback_safe.h"
 
 #include <windows.h>
 
@@ -91,14 +95,13 @@ constexpr char kAllocDtor[] = "48 89 5C 24 08 57 48 83 EC 20 48 8D 05 ?? ?? ?? ?
 // ... then FRHIPoolAllocator::Destroy (its pools: Destroy + delete each), the members, and: test dil,1 (delete this)
 constexpr char kAllocDtorDelete[] = "40 F6 C7 01";
 constexpr size_t kAllocDtorBody = 0xA0;  // 0x78 in build 19115871
-constexpr uint32_t kEndWaitMs = 2000;  // the game's end: longest wait for our thread to leave a game call (a make is ~45 ms)
 
 // allocator (FRHIPoolAllocator + FD3D12PoolAllocator) and pool (FRHIMemoryPool + FD3D12MemoryPool) fields, build 19115871
 constexpr uint32_t kDefaultPoolSize = 0x08, kHeapType = 0x98;
 constexpr uint32_t kPoolIndex = 0x08, kPoolSize = 0x10, kPoolTypes = 0x1C, kFreeSize = 0x28, kWaste = 0x30, kAllocated = 0x38,
                    kHead = 0x40, kFreeBlocks = 0x70, kFreeBlocksNum = 0x78, kLastUsed = 0xD8;
 constexpr uint32_t kBlkSize = 0x00, kBlkOffset = 0x08, kBlkBits = 0x0C, kBlkPrev = 0x10, kBlkNext = 0x18;
-constexpr uint32_t kHeapDefault = 1;  // D3D12_HEAP_TYPE_DEFAULT: video memory
+constexpr uint32_t kHeapDefault = 1;  // D3D12_HEAP_TYPE_DEFAULT: video memory (ONLY admitted heap type)
 constexpr uint16_t kSpareIndex = 0x7FFF;  // our "not placed yet" index (the game's indices are Pools.Num() at most)
 constexpr int kMaxSpares = 64;
 
@@ -110,15 +113,14 @@ CreateFn g_orig = nullptr;
 CreateFn g_testOrig = nullptr;  // self-test only
 DeleteFn g_origDtor = nullptr;
 DeleteFn g_testOrigDtor = nullptr;  // self-test only
-uint32_t g_endWaitMs = kEndWaitMs;  // self-test: shorter
 const void* g_poolVtbl = nullptr;
 bool g_installed = false;      // the CreateNewPool slot is ours (GpuPoolSpareAhead)
 bool g_hostInstalled = false;  // the OPF-PoolAhead thread and the allocator destructor's end hook (also UploadPagePreGrow's host)
 std::atomic<PoolAheadWorkFn> g_extraWork{nullptr};  // UploadPagePreGrow's work item (s083build), run on the same thread after the spares
 bool g_testNoThread = false;  // self-test: requests are made by GpuPoolSpareTestWork, not by the thread
 std::atomic<bool> g_on{false};
-std::atomic<uint64_t> g_cap{0};  // bytes the spares may hold now (half of GpuPoolKeepMB's budget now)
-std::atomic<uint64_t> g_bytes{0};  // bytes held or being made
+std::atomic<uint64_t> g_cap{0};  // bytes the video-memory spares may hold now (half of GpuPoolKeepMB's budget now)
+std::atomic<uint64_t> g_bytes{0};  // video-memory spare bytes held or being made (returned by GpuPoolSpareBytes)
 std::atomic<bool> g_broken{false};  // a spare did not look as Init leaves it: off until the game restarts
 std::atomic<bool> g_ending{false};  // an allocator was deleted (the device's teardown): our thread calls no game code any more
 std::atomic<uint32_t> g_quietMs{0};  // GpuPoolSpareQuietMs: make a spare only once no pool was made or taken for this long
@@ -127,18 +129,22 @@ std::atomic<uint64_t> g_lastGrowth{0};  // QPC of the last video-memory CreateNe
 enum State : uint8_t { kFree, kPending, kMaking, kReady };
 struct Spare {
     void* alloc;
-    uint32_t type, size;
+    uint32_t type, size, defSize;
     void* pool;
     uint64_t grew;   // order of the allocator's last growth (for the give-back when a request does not fit)
     State state;
-    bool cancel;     // given back while being made: destroyed when it is done
+    bool cancel;     // given back while ready: destroyed when our thread runs
 };
 SRWLOCK g_lock = SRWLOCK_INIT;  // taken inside an allocator's CS by the hook; under it only the residency manager's lock
                                 // (ResidencyFreshNew's stamp of held spares), which the game itself takes inside an allocator's CS
+CONDITION_VARIABLE g_cv = CONDITION_VARIABLE_INIT;  // unconditional quiescence for DtorHook (zero timeout-to-free race)
 Spare g_sp[kMaxSpares];
+void* g_endRetire[kMaxSpares] = {};  // under g_lock: valid fresh pools finished after g_ending, retired by DtorHook before OrigDtor
+int g_endRetireCount = 0;
 uint64_t g_growth = 0;
-bool g_busy = false;  // under g_lock: our thread is in a game call (making or giving back a spare), outside the lock
-bool g_endTimedOut = false;  // under g_lock: the end's wait for our thread ran out once: later deletions do not wait again
+uint32_t g_inFlightCount = 0;  // under g_lock: active OPF-PoolAhead game calls (OrigCreate, DestroyPool, or PoolAheadEnterGame)
+uint32_t g_endDestroying = 0;  // under g_lock: DtorHook threads actively destroying drained spares before OrigDtor
+bool g_testBusyFlag = false;   // under g_lock: self-test GpuPoolSpareTestBusy latch
 HANDLE g_wake = nullptr;
 
 std::atomic<uint64_t> g_taken{0}, g_made{0}, g_madeUs{0}, g_madeMaxUs{0}, g_under{0}, g_underUs{0}, g_underMaxUs{0}, g_big{0},
@@ -205,54 +211,86 @@ void DestroyPool(void* pool)
 CreateFn Orig() { return g_testOrig ? g_testOrig : g_orig; }
 DeleteFn OrigDtor() { return g_testOrigDtor ? g_testOrigDtor : g_origDtor; }
 
-// Under g_lock: the slot of (alloc, type), or -1.
-int FindSlot(const void* alloc, uint32_t type)
+// Exact size rule of FD3D12PoolAllocator::CreateNewPool (exe+0x251FAE0..0x251FB2C):
+// DefaultPoolSize when minSize <= DefaultPoolSize, else min(MaxAllocationSize, RoundUpToPowerOfTwo(minSize)).
+uint32_t PoolSizeFor(uint32_t defSize, uint32_t maxAlloc, uint32_t minSize)
+{
+    if (minSize <= defSize) return defSize;
+    if (minSize > 0x80000000u) return maxAlloc;
+    uint32_t p2 = 1;
+    while (p2 < minSize) p2 <<= 1;
+    return p2 < maxAlloc ? p2 : maxAlloc;
+}
+
+// Under g_lock: the slot of (alloc, type, size), or -1.
+int FindSlot(const void* alloc, uint32_t type, uint32_t size)
 {
     for (int i = 0; i < kMaxSpares; ++i)
-        if (g_sp[i].state != kFree && g_sp[i].alloc == alloc && g_sp[i].type == type) return i;
+        if (g_sp[i].state != kFree && g_sp[i].alloc == alloc && g_sp[i].type == type && g_sp[i].size == size) return i;
     return -1;
 }
 
-// Under g_lock: room for `size` more bytes, giving back (cancel) ready spares of allocators that grew longest ago.
-bool MakeRoom(uint64_t size, const void* except)
+// Under g_lock: room for `size` more bytes, giving back (cancel) oldest DEFAULT video-memory spares.
+bool MakeRoom(uint64_t size, const void* except, bool* evicted)
 {
     const uint64_t cap = g_cap.load(std::memory_order_relaxed);
     if (size > cap) return false;
+    uint64_t pinned = 0;
+    for (int i = 0; i < kMaxSpares; ++i) {
+        const Spare& s = g_sp[i];
+        if (s.state == kFree || s.cancel) continue;
+        const bool evictable = (s.state == kReady && s.alloc != except);
+        if (!evictable) pinned += s.size;
+    }
+    if (pinned + size > cap) return false;
     while (g_bytes.load(std::memory_order_relaxed) + size > cap) {
         int old = -1;
-        for (int i = 0; i < kMaxSpares; ++i)
-            if (g_sp[i].state == kReady && !g_sp[i].cancel && g_sp[i].alloc != except && (old < 0 || g_sp[i].grew < g_sp[old].grew)) old = i;
+        for (int i = 0; i < kMaxSpares; ++i) {
+            const Spare& s = g_sp[i];
+            if (s.state != kReady || s.cancel || s.alloc == except) continue;
+            if (old < 0 || s.grew < g_sp[old].grew) old = i;
+        }
         if (old < 0) return false;
-        g_sp[old].cancel = true;  // our thread destroys it and frees the bytes
         g_bytes.fetch_sub(g_sp[old].size, std::memory_order_relaxed);
+        g_sp[old].cancel = true;  // our thread destroys it and frees the bytes
         g_sp[old].size = 0;
+        if (evicted) *evicted = true;
     }
     return true;
 }
 
-void Request(void* alloc, uint32_t type, uint32_t size)
+// Under g_lock: queue one DEFAULT video-memory spare of (alloc, type, size) if absent.
+bool RequestLocked(void* alloc, uint32_t type, uint32_t size, uint32_t defSize, bool countNoRoom, bool* wake)
+{
+    if (g_ending.load(std::memory_order_acquire) || !size) return false;
+    const uint64_t order = ++g_growth;
+    const int at = FindSlot(alloc, type, size);
+    if (at >= 0) {
+        g_sp[at].grew = order;
+        return false;
+    }
+    bool evicted = false;
+    if (MakeRoom(size, alloc, &evicted)) {
+        for (int i = 0; i < kMaxSpares; ++i) {
+            if (g_sp[i].state != kFree) continue;
+            g_sp[i] = {alloc, type, size, defSize, nullptr, order, kPending, false};
+            g_bytes.fetch_add(size, std::memory_order_relaxed);
+            if (wake) *wake = true;
+            return true;
+        }
+    }
+    if (evicted && wake) *wake = true;
+    if (countNoRoom) g_noRoom.fetch_add(1, std::memory_order_relaxed);
+    return false;
+}
+
+void Request(void* alloc, uint32_t type, uint32_t size, uint32_t defSize, bool countNoRoom)
 {
     bool wake = false;
     AcquireSRWLockExclusive(&g_lock);
-    if (g_ending.load(std::memory_order_relaxed)) {
-        ReleaseSRWLockExclusive(&g_lock);
-        return;
-    }
-    const uint64_t order = ++g_growth;
-    const int at = FindSlot(alloc, type);
-    if (at >= 0) g_sp[at].grew = order;
-    else if (MakeRoom(size, alloc)) {
-        for (int i = 0; i < kMaxSpares; ++i) {
-            if (g_sp[i].state != kFree) continue;
-            g_sp[i] = {alloc, type, size, nullptr, order, kPending, false};
-            g_bytes.fetch_add(size, std::memory_order_relaxed);
-            wake = true;
-            break;
-        }
-        if (!wake) g_noRoom.fetch_add(1, std::memory_order_relaxed);
-    } else g_noRoom.fetch_add(1, std::memory_order_relaxed);
+    RequestLocked(alloc, type, size, defSize, countNoRoom, &wake);
     ReleaseSRWLockExclusive(&g_lock);
-    if (wake && g_wake) SetEvent(g_wake);
+    if (wake && g_wake && !g_testNoThread) SetEvent(g_wake);
 }
 
 // ---- The menu spare's upload pool made ahead (spareup, S-051, 2026-12-17) ----
@@ -545,15 +583,17 @@ bool UpWork(DWORD* retryMs)
             size = g_up.size;
         }
     }
-    if (destroy || alloc) g_busy = true;  // the game's end waits until we are out of the game call
+    if (destroy || alloc) ++g_inFlightCount;  // DtorHook waits unconditionally until g_inFlightCount == 0
     ReleaseSRWLockExclusive(&g_lock);
     if (dropWhy) Log("[poolspare] upload pool request behind the loading screen dropped, never made: %s", dropWhy);
     if (destroy) {
         DestroyPool(destroy);
         s_upBack.fetch_add(1, std::memory_order_relaxed);
         AcquireSRWLockExclusive(&g_lock);
-        g_busy = false;
+        if (g_inFlightCount > 0) --g_inFlightCount;
+        const bool wakeEnd = (g_inFlightCount == 0);
         ReleaseSRWLockExclusive(&g_lock);
+        if (wakeEnd) WakeAllConditionVariable(&g_cv);
         Log("[poolspare] upload pool for the menu spare given back unused: %s", why);
         return true;
     }
@@ -564,14 +604,15 @@ bool UpWork(DWORD* retryMs)
     const uint64_t us = Us(t1 - t0);
     const bool fresh = pool && Untouched(pool, size, type);
     bool keep = false, wasScreen = false;
+    bool wakeEnd = false;
     AcquireSRWLockExclusive(&g_lock);
-    const bool ending = g_ending.load(std::memory_order_relaxed);
+    const bool ending = g_ending.load(std::memory_order_acquire);
     if (g_up.state == kMaking && g_up.alloc == alloc) {
         wasScreen = g_up.screen;
-        keep = fresh && (ending || (g_on.load(std::memory_order_relaxed) && g_upOn.load(std::memory_order_relaxed) &&
-                                    !g_upRelief.load(std::memory_order_relaxed) &&
-                                    (g_up.screen ? !g_upBackAsk.load(std::memory_order_relaxed) && KeepIsSession()
-                                                 : !g_upLoadPeak.load(std::memory_order_relaxed))));
+        keep = fresh && !ending && g_on.load(std::memory_order_relaxed) && g_upOn.load(std::memory_order_relaxed) &&
+               !g_upRelief.load(std::memory_order_relaxed) &&
+               (g_up.screen ? !g_upBackAsk.load(std::memory_order_relaxed) && KeepIsSession()
+                            : !g_upLoadPeak.load(std::memory_order_relaxed));
         if (keep) {
             g_up.pool = pool;
             g_up.state = kReady;
@@ -581,11 +622,24 @@ bool UpWork(DWORD* retryMs)
                 g_up.holdUntil = ~0ull;  // review S2-1: the 150 ms bound was for the make only
                 g_upScreenMadeQpc.store(g_up.madeAt, std::memory_order_relaxed);
             }
-        } else g_up = {};
+        } else {
+            g_up = {};
+        }
     }
-    const bool destroy2 = pool && fresh && !keep && !ending;
-    if (!destroy2) g_busy = false;
+    bool destroy2 = false;
+    if (pool && fresh && !keep) {
+        if (ending && g_endRetireCount < kMaxSpares) {
+            g_endRetire[g_endRetireCount++] = pool;
+        } else {
+            destroy2 = true;
+        }
+    }
+    if (!destroy2) {
+        if (g_inFlightCount > 0) --g_inFlightCount;
+        wakeEnd = (g_inFlightCount == 0);
+    }
     ReleaseSRWLockExclusive(&g_lock);
+    if (wakeEnd) WakeAllConditionVariable(&g_cv);
     if (pool && !fresh) {
         g_bad.fetch_add(1, std::memory_order_relaxed);
         g_broken.store(true, std::memory_order_relaxed);
@@ -593,8 +647,10 @@ bool UpWork(DWORD* retryMs)
         DestroyPool(pool);
         s_upBack.fetch_add(1, std::memory_order_relaxed);
         AcquireSRWLockExclusive(&g_lock);
-        g_busy = false;
+        if (g_inFlightCount > 0) --g_inFlightCount;
+        const bool wakeAfter = (g_inFlightCount == 0);
         ReleaseSRWLockExclusive(&g_lock);
+        if (wakeAfter) WakeAllConditionVariable(&g_cv);
     }
     if (wasScreen && pool) {  // review S2-1: the make's end against the fade-in (the game thread logs it at the fade-in too)
         const uint64_t fade = g_upFadeQpc.load(std::memory_order_relaxed);
@@ -613,29 +669,38 @@ bool UpWork(DWORD* retryMs)
 }
 
 // The hook: the game's CreateNewPool call (TryAllocateInternal, the allocator's lock held).
+// Big UPLOAD-heap requests (minSize > defSize) dispatch to UpHook; DEFAULT-heap requests use the video-memory spare
+// table. All other UPLOAD allocations pass straight through with zero state retained.
 void* Hook(void* self, uint16_t index, uint32_t minSize, uint32_t type)
 {
-    const uint32_t size = F<uint32_t>(self, kDefaultPoolSize);
-    if (F<uint32_t>(self, kHeapType) == kHeapUpload && minSize > size)  // spareup: a big upload pool (never a video spare's call)
+    const uint32_t defSize = F<uint32_t>(self, kDefaultPoolSize);
+    const uint32_t heapType = F<uint32_t>(self, kHeapType);
+    if (heapType == kHeapUpload && minSize > defSize)  // spareup: a big upload pool (never a video spare's call)
         return UpHook(self, index, minSize, type,
                       g_on.load(std::memory_order_relaxed) && !g_broken.load(std::memory_order_relaxed) &&
-                          !g_ending.load(std::memory_order_relaxed));
-    const bool video = F<uint32_t>(self, kHeapType) == kHeapDefault;
+                          !g_ending.load(std::memory_order_acquire));
+    const bool video = heapType == kHeapDefault;
     const bool on = g_on.load(std::memory_order_relaxed) && !g_broken.load(std::memory_order_relaxed) &&
-                    !g_ending.load(std::memory_order_relaxed);
+                    !g_ending.load(std::memory_order_acquire);
+    const bool canTake = on && video && defSize > 0 && minSize <= defSize;
     void* pool = nullptr;
     if (on && video) g_lastGrowth.store(Now(), std::memory_order_relaxed);  // the quiet wait counts from here
-    if (on && video && minSize <= size) {
+    if (canTake) {
         AcquireSRWLockExclusive(&g_lock);
-        const int at = FindSlot(self, type);
-        if (at >= 0 && g_sp[at].state == kReady && !g_sp[at].cancel && g_sp[at].size == size) {
-            pool = g_sp[at].pool;
-            g_sp[at] = {};
-            g_bytes.fetch_sub(size, std::memory_order_relaxed);
+        if (!g_ending.load(std::memory_order_acquire)) {
+            const int at = FindSlot(self, type, defSize);
+            if (at >= 0 && g_sp[at].state == kReady && !g_sp[at].cancel && g_sp[at].size == defSize) {
+                pool = g_sp[at].pool;
+                g_sp[at] = {};
+                g_bytes.fetch_sub(defSize, std::memory_order_relaxed);
+            }
         }
         ReleaseSRWLockExclusive(&g_lock);
-        if (pool && !Untouched(pool, size, type)) {
-            // never seen: a layout we do not know. The pool is left alone (not destroyed: we no longer trust it), the key goes off.
+        if (pool && !Untouched(pool, defSize, type)) {
+            // Documented safety-containment policy (fail-closed quarantine):
+            // An Untouched() mismatch indicates an unexpected/corrupted FRHIMemoryPool layout; invoking virtual
+            // Destroy/Delete through an unverified object is unsafe. Permanently disable spare-ahead (g_broken=true)
+            // and quarantine at most this single rejected pool without touching it again.
             g_bad.fetch_add(1, std::memory_order_relaxed);
             g_broken.store(true, std::memory_order_relaxed);
             pool = nullptr;
@@ -654,10 +719,12 @@ void* Hook(void* self, uint16_t index, uint32_t minSize, uint32_t type)
             g_under.fetch_add(1, std::memory_order_relaxed);
             g_underUs.fetch_add(us, std::memory_order_relaxed);
             Max(g_underMaxUs, us);
-            if (minSize > size) g_big.fetch_add(1, std::memory_order_relaxed);
+            if (minSize > defSize) g_big.fetch_add(1, std::memory_order_relaxed);
         }
     }
-    if (on && video && !g_broken.load(std::memory_order_relaxed)) Request(self, type, size);  // Epic: after each new pool, one ahead
+    if (on && video && defSize > 0 && !g_broken.load(std::memory_order_relaxed) && !g_ending.load(std::memory_order_acquire)) {
+        Request(self, type, defSize, defSize, true);  // Epic: after each new pool, one ahead
+    }
     return pool;
 }
 
@@ -671,12 +738,12 @@ bool Work(DWORD* retryMs)
     uint32_t type = 0, size = 0;
     int slot = -1;
     AcquireSRWLockExclusive(&g_lock);
-    if (g_ending.load(std::memory_order_relaxed)) {  // the device's teardown: no game call any more
+    if (g_ending.load(std::memory_order_acquire)) {  // the device's teardown: no game call any more
         ReleaseSRWLockExclusive(&g_lock);
         return false;
     }
     const bool on = g_on.load(std::memory_order_relaxed) && !g_broken.load(std::memory_order_relaxed);
-    const uint64_t cap = on ? g_cap.load(std::memory_order_relaxed) : 0;
+    const uint64_t vCap = on ? g_cap.load(std::memory_order_relaxed) : 0;
     for (int i = 0; i < kMaxSpares && !toDestroy; ++i) {  // off or over the cap: the least recently grown first
         Spare& s = g_sp[i];
         if (s.state == kPending && (s.cancel || !on)) {
@@ -687,11 +754,13 @@ bool Work(DWORD* retryMs)
             s = {};
         }
     }
-    while (!toDestroy && g_bytes.load(std::memory_order_relaxed) > cap) {
+    while (!toDestroy && g_bytes.load(std::memory_order_relaxed) > vCap) {
         int old = -1;
         for (int i = 0; i < kMaxSpares; ++i)
-            if ((g_sp[i].state == kReady || g_sp[i].state == kPending) && !g_sp[i].cancel && (old < 0 || g_sp[i].grew < g_sp[old].grew)) old = i;
-        if (old < 0) break;  // only spares being made: they are cancelled below when they are done
+            if ((g_sp[i].state == kReady || g_sp[i].state == kPending) && !g_sp[i].cancel &&
+                (old < 0 || g_sp[i].grew < g_sp[old].grew))
+                old = i;
+        if (old < 0) break;  // only spares being made: they are discarded below when OrigCreate finishes
         g_bytes.fetch_sub(g_sp[old].size, std::memory_order_relaxed);
         if (g_sp[old].state == kReady) toDestroy = g_sp[old].pool;
         g_sp[old] = {};
@@ -712,7 +781,7 @@ bool Work(DWORD* retryMs)
         quiet = false;
         if (retryMs && *retryMs > 250) *retryMs = 250;
     }
-    if (!toDestroy && quiet)
+    if (!toDestroy && quiet) {
         for (int i = 0; i < kMaxSpares; ++i)
             if (g_sp[i].state == kPending && !g_sp[i].cancel) {
                 g_sp[i].state = kMaking;
@@ -722,14 +791,17 @@ bool Work(DWORD* retryMs)
                 size = g_sp[i].size;
                 break;
             }
-    if (toDestroy || slot >= 0) g_busy = true;  // the game's end waits until we are out of the game call
+    }
+    if (toDestroy || slot >= 0) ++g_inFlightCount;  // DtorHook waits unconditionally until g_inFlightCount == 0
     ReleaseSRWLockExclusive(&g_lock);
     if (toDestroy) {
         DestroyPool(toDestroy);
         g_givenBack.fetch_add(1, std::memory_order_relaxed);
         AcquireSRWLockExclusive(&g_lock);
-        g_busy = false;
+        if (g_inFlightCount > 0) --g_inFlightCount;
+        const bool wakeEnd = (g_inFlightCount == 0);
         ReleaseSRWLockExclusive(&g_lock);
+        if (wakeEnd) WakeAllConditionVariable(&g_cv);
         return true;
     }
     if (slot < 0) return false;
@@ -742,12 +814,14 @@ bool Work(DWORD* retryMs)
     Max(g_madeMaxUs, us);
     const bool fresh = pool && Untouched(pool, size, type);
     bool keep = false;
+    bool destroyNow = false;
+    bool wakeEnd = false;
     AcquireSRWLockExclusive(&g_lock);
     Spare& s = g_sp[slot];
-    const bool ending = g_ending.load(std::memory_order_relaxed);
-    if (s.state == kMaking && s.alloc == alloc && s.type == type) {
-        // at the end the pool is parked as ready whatever else holds: its allocator's deletion destroys it (we call no game code)
-        keep = fresh && (ending || (!s.cancel && g_on.load(std::memory_order_relaxed)));
+    const bool ending = g_ending.load(std::memory_order_acquire);
+    if (s.state == kMaking && s.alloc == alloc && s.type == type && s.size == size) {
+        const uint64_t curCap = g_cap.load(std::memory_order_relaxed);
+        keep = fresh && !ending && !s.cancel && g_on.load(std::memory_order_relaxed) && curCap >= size;
         if (keep) {
             s.pool = pool;
             s.state = kReady;
@@ -756,71 +830,96 @@ bool Work(DWORD* retryMs)
             s = {};
         }
     }
-    // (at the end a pool that lost its slot is left alone: bounded, one, and the process is ending)
-    const bool destroy = pool && fresh && !keep && !ending;
-    if (!destroy) g_busy = false;  // else only once that game call is done (review2 F2): the end waits for it
+    // Every valid fresh pool that is NOT kept is ALWAYS retired exactly once (NEVER abandoned on ending or cap-zero):
+    // - On ending: queued onto g_endRetire so the blocked DtorHook destroys it on the deleting thread before OrigDtor.
+    // - Otherwise (cap-zero / MemoryRelief / off / cancelled): destroyed right now while g_inFlightCount stays held.
+    if (pool && fresh && !keep) {
+        if (ending && g_endRetireCount < kMaxSpares) {
+            g_endRetire[g_endRetireCount++] = pool;
+        } else {
+            destroyNow = true;
+        }
+    }
+    if (!destroyNow) {
+        if (g_inFlightCount > 0) --g_inFlightCount;
+        wakeEnd = (g_inFlightCount == 0);
+    }
     ReleaseSRWLockExclusive(&g_lock);
-    if (pool && !fresh) {  // never seen: a layout we do not know: off, and the pool is not touched again (leaked, bounded: one)
+    if (wakeEnd) WakeAllConditionVariable(&g_cv);
+    if (pool && !fresh) {
+        // Documented safety-containment policy (fail-closed quarantine): never destroy an unverified layout.
         g_bad.fetch_add(1, std::memory_order_relaxed);
         g_broken.store(true, std::memory_order_relaxed);
-    } else if (destroy) {
+    } else if (destroyNow) {
         DestroyPool(pool);
         g_givenBack.fetch_add(1, std::memory_order_relaxed);
         AcquireSRWLockExclusive(&g_lock);
-        g_busy = false;
+        if (g_inFlightCount > 0) --g_inFlightCount;
+        const bool wakeAfterDestroy = (g_inFlightCount == 0);
         ReleaseSRWLockExclusive(&g_lock);
+        if (wakeAfterDestroy) WakeAllConditionVariable(&g_cv);
     }
     return true;
 }
 
-// The allocator's deleting destructor (vtable slot 0): only the D3D12 device's destructor deletes allocators (and the game's end).
+// The allocator's deleting destructor (vtable slot 0): every DEFAULT FD3D12PoolAllocator is destroyed through here.
+// ZERO timeout-to-free race. Waits unconditionally on g_cv until every in-flight worker call has completed,
+// then drains and retires ALL pending, ready, and g_endRetire spares across ALL allocators BEFORE calling OrigDtor.
 void* DtorHook(void* self, uint32_t flags)
 {
-    // the host is not installed (the destructor slot was not written; never here then) or only half: pass through (review2 N-a).
-    // With the host alone (UploadPagePreGrow without GpuPoolSpareAhead) no spare exists: only the end protocol below acts.
     if (!g_hostInstalled && !g_testNoThread) return OrigDtor()(self, flags);
-    const uint64_t t0 = Now();
-    bool waited = false, timedOut = false;
+    bool waited = false;
     AcquireSRWLockExclusive(&g_lock);
-    const bool first = !g_ending.exchange(true);
-    while (g_busy && !g_endTimedOut) {  // our thread is in a game call: bounded wait until it is out (it then calls none)
-        ReleaseSRWLockExclusive(&g_lock);
-        waited = true;
-        if (Us(Now() - t0) >= static_cast<uint64_t>(g_endWaitMs) * 1000) {
-            timedOut = true;
-            AcquireSRWLockExclusive(&g_lock);
-            g_endTimedOut = true;  // once (review2 F1): the next deletions do not wait 2 s each
-            break;
+    const bool first = !g_ending.exchange(true, std::memory_order_acq_rel);
+    for (;;) {
+        while (g_inFlightCount > 0) {
+            waited = true;
+            SleepConditionVariableSRW(&g_cv, &g_lock, INFINITE, 0);
         }
-        Sleep(1);
-        AcquireSRWLockExclusive(&g_lock);
-    }
-    const bool stuck = g_busy;  // still in its call (after a time-out): its slot is left as it is
-    void* mine[kMaxSpares + 1];  // + the upload spare (spareup)
-    int n = 0;
-    for (Spare& s : g_sp) {
-        if (s.state == kFree || s.alloc != self || (stuck && s.state == kMaking)) continue;
-        if (s.state == kReady && s.pool) mine[n++] = s.pool;
-        g_bytes.fetch_sub(s.size, std::memory_order_relaxed);  // 0 for a cancelled one (its bytes went at the cancel)
-        s = {};
-    }
-    // spareup: the upload spare likewise. Defensive (review S3-1): the upload big-block allocator is a member of the upload heap
-    // allocator, destroyed without a vtable call, so this does not run for it in the game (the end leaves a ready one as it is)
-    if (g_up.state != kFree && g_up.alloc == self && !(stuck && g_up.state == kMaking)) {
-        if (g_up.state == kReady && g_up.pool) mine[n++] = g_up.pool;
-        g_up = {};
+        void* mine[kMaxSpares * 2 + 1];
+        int n = 0;
+        for (Spare& s : g_sp) {
+            if (s.state == kFree) continue;
+            if (s.state == kReady && s.pool) mine[n++] = s.pool;
+            if (!s.cancel && s.size) g_bytes.fetch_sub(s.size, std::memory_order_relaxed);
+            s = {};
+        }
+        if (g_up.state != kFree) {
+            if (g_up.state == kReady && g_up.pool) mine[n++] = g_up.pool;
+            g_up = {};
+        }
+        for (int i = 0; i < g_endRetireCount; ++i) {
+            if (g_endRetire[i]) {
+                mine[n++] = g_endRetire[i];
+                g_endRetire[i] = nullptr;
+            }
+        }
+        g_endRetireCount = 0;
+        if (n > 0) {
+            ++g_endDestroying;
+            ReleaseSRWLockExclusive(&g_lock);
+            for (int i = 0; i < n; ++i) DestroyPool(mine[i]);
+            g_givenBack.fetch_add(static_cast<uint64_t>(n), std::memory_order_relaxed);
+            AcquireSRWLockExclusive(&g_lock);
+            if (g_endDestroying > 0) --g_endDestroying;
+            if (g_endDestroying == 0) WakeAllConditionVariable(&g_cv);
+            continue;
+        }
+        if (g_endDestroying > 0) {
+            waited = true;
+            SleepConditionVariableSRW(&g_cv, &g_lock, INFINITE, 0);
+            continue;
+        }
+        break;
     }
     for (UpSeen& u : g_upSeen)
         if (u.alloc == self) u = {};  // a deleted allocator is never requested again
     if (g_upPrefer.alloc == self) g_upPrefer = {};
     if (g_upHaveAlloc == self) g_upHaveAlloc = nullptr;
     ReleaseSRWLockExclusive(&g_lock);
-    for (int i = 0; i < n; ++i) DestroyPool(mine[i]);  // as the allocator's own pools, which its destructor destroys next
-    g_givenBack.fetch_add(static_cast<uint64_t>(n), std::memory_order_relaxed);
-    if (first || timedOut)
+    if (first)
         Log("[poolspare] the game is ending (a pool allocator is deleted): no more spares; %s",
-            timedOut ? "our thread did not leave the game's call within 2 s (left as it is)"
-                     : waited ? "waited for our thread to finish a spare" : "our thread was idle");
+            waited ? "waited for our thread to finish and drained all spares" : "our thread was idle");
     return OrigDtor()(self, flags);
 }
 
@@ -832,7 +931,7 @@ void TouchReady()
 {
     if (!ResidencyFreshHeldRoom()) return;
     AcquireSRWLockExclusive(&g_lock);
-    if (!g_ending.load(std::memory_order_relaxed))
+    if (!g_ending.load(std::memory_order_acquire))
         for (const Spare& s : g_sp)
             if (s.state == kReady && !s.cancel && s.pool) ResidencyFreshTouchPool(s.pool, true);
     ReleaseSRWLockExclusive(&g_lock);
@@ -962,9 +1061,13 @@ bool InstallPoolAheadHost(bool beforeGameCode, const char* who)
     if (!th) { Log("[poolspare] %s: no thread: not installed", who); return false; }
     DescribeThread(th, L"OPF-PoolAhead");
     CloseHandle(th);
-    // the destructor first: once CreateNewPool is ours, every allocator that can hold a spare is deleted through our hook
-    if (!WritePointer(f.slot - 1, reinterpret_cast<void*>(&DtorHook))) {
-        Log("[poolspare] %s: could not write the allocator destructor's vtable slot: not installed (our thread stays idle)", who);
+    // the destructor first: once CreateNewPool is ours, every admitted DEFAULT allocator is deleted through our hook
+    const rollback::PatchSite dtorSite = rollback::PatchSite::MakePointer(f.slot - 1, reinterpret_cast<void*>(&DtorHook));
+    const rollback::RollbackOutcome dtorOutcome = rollback::ApplyPatchTransaction(
+        std::span<const rollback::PatchSite>(&dtorSite, 1), nullptr, {}, /*liveExposed=*/!beforeGameCode, "poolspare");
+    if (!dtorOutcome.applied) {
+        Log("[poolspare] %s: could not write the allocator destructor's vtable slot (%s): not installed (our thread stays idle)",
+            who, dtorOutcome.allRestored ? "verified rolled back" : "rollback INCOMPLETE");
         return false;  // the thread waits for requests that never come
     }
     g_found = f;
@@ -987,8 +1090,8 @@ void PoolAheadWake()
 bool PoolAheadEnterGame()
 {
     AcquireSRWLockExclusive(&g_lock);
-    const bool ok = !g_ending.load(std::memory_order_relaxed);
-    if (ok) g_busy = true;  // the end's first allocator deletion waits (bounded) until PoolAheadLeaveGame
+    const bool ok = !g_ending.load(std::memory_order_acquire);
+    if (ok) ++g_inFlightCount;  // DtorHook waits unconditionally until PoolAheadLeaveGame
     ReleaseSRWLockExclusive(&g_lock);
     return ok;
 }
@@ -996,11 +1099,13 @@ bool PoolAheadEnterGame()
 void PoolAheadLeaveGame()
 {
     AcquireSRWLockExclusive(&g_lock);
-    g_busy = false;
+    if (g_inFlightCount > 0) --g_inFlightCount;
+    const bool wake = (g_inFlightCount == 0);
     ReleaseSRWLockExclusive(&g_lock);
+    if (wake) WakeAllConditionVariable(&g_cv);
 }
 
-bool PoolAheadEnding() { return g_ending.load(std::memory_order_relaxed); }
+bool PoolAheadEnding() { return g_ending.load(std::memory_order_acquire); }
 
 bool InstallGpuPoolSpare(bool beforeGameCode)
 {
@@ -1008,13 +1113,17 @@ bool InstallGpuPoolSpare(bool beforeGameCode)
     if (!InstallPoolAheadHost(beforeGameCode, "GpuPoolSpareAhead")) return false;
     const GameModule& game = Game();
     const Found& f = g_found;
-    if (!WritePointer(f.slot, reinterpret_cast<void*>(&Hook))) {
-        Log("[poolspare] GpuPoolSpareAhead: could not write CreateNewPool's vtable slot: not installed (our thread stays idle)");
+    const rollback::PatchSite createSite = rollback::PatchSite::MakePointer(f.slot, reinterpret_cast<void*>(&Hook));
+    const rollback::RollbackOutcome createOutcome = rollback::ApplyPatchTransaction(
+        std::span<const rollback::PatchSite>(&createSite, 1), nullptr, {}, /*liveExposed=*/!beforeGameCode, "poolspare");
+    if (!createOutcome.applied) {
+        Log("[poolspare] GpuPoolSpareAhead: could not write CreateNewPool's vtable slot (%s): not installed (our thread stays idle)",
+            createOutcome.allRestored ? "verified rolled back" : "rollback INCOMPLETE");
         return false;  // the destructor hook only runs the end protocol (nothing is ever requested)
     }
     g_installed = true;
     Log("[poolspare] GpuPoolSpareAhead installed: CreateNewPool exe+0x%X (vtable slot exe+0x%X), the allocator's destructor exe+0x%X, "
-        "FRHIMemoryPool::Init exe+0x%X, TryAllocateInternal exe+0x%X; spare pools made ahead on OPF-PoolAhead",
+        "FRHIMemoryPool::Init exe+0x%X, TryAllocateInternal exe+0x%X; DEFAULT spare pools made ahead on OPF-PoolAhead",
         static_cast<unsigned>(f.create - game.base), static_cast<unsigned>(reinterpret_cast<uint8_t*>(f.slot) - game.base),
         static_cast<unsigned>(f.dtor - game.base), static_cast<unsigned>(f.poolInit - game.base),
         static_cast<unsigned>(f.tryAlloc - game.base));
@@ -1055,13 +1164,13 @@ namespace {
 int UpRequest(uint64_t bytes, bool screen)
 {
     if ((!g_installed && !g_testNoThread) || !g_on.load(std::memory_order_relaxed) || !g_upOn.load(std::memory_order_relaxed) ||
-        g_broken.load(std::memory_order_relaxed) || g_ending.load(std::memory_order_relaxed) || g_upRelief.load(std::memory_order_relaxed) ||
+        g_broken.load(std::memory_order_relaxed) || g_ending.load(std::memory_order_acquire) || g_upRelief.load(std::memory_order_relaxed) ||
         (!screen && g_upLoadPeak.load(std::memory_order_relaxed)))
         return 3;
     if (screen && !KeepIsSession()) return 5;
     int r = 2;
     AcquireSRWLockExclusive(&g_lock);
-    if (g_ending.load(std::memory_order_relaxed)) r = 3;
+    if (g_ending.load(std::memory_order_acquire)) r = 3;
     else if (g_up.state != kFree) r = 1;
     else
         for (int k = 0; k < 2 * kUpSeenN; ++k) {  // newest first; review4 S3-6: first pass only the kind that last took ours
@@ -1092,19 +1201,8 @@ int UpRequest(uint64_t bytes, bool screen)
     return r;
 }
 }  // namespace
-// Game thread, when a menu starts preparing the spare's zero block of `bytes`: request the upload pool that its make will need.
-// 0 requested, 1 one is already pending / being made / ready, 2 no game call of that pool size seen yet, 3 off (GpuPoolSpareAhead not
-// installed or off, the switch off, broken, the game ending, our keeps being given back), 4 not needed: the game holds a pool of
-// that size since it last made or took one (no freeing upload clean-up since: review S2-1)
-// Matched by pool size (review S3-2): the upload's rows are padded (3440x1440: +92 KB), so the learned minimum is not `bytes`.
 int GpuPoolSpareUploadAhead(uint64_t bytes) { return UpRequest(bytes, false); }
-// spareup2, game thread: behind a loading screen, once the new place's load work is over and the game thread's video memory rule
-// allowed it (gpu_menu_shot.cpp SpareUpScreenRule): request the pool for the next menu make. The same answers, plus 5: UploadMemoryKeep
-// does not keep pools for the session (the held pool would be a keep the player did not configure); 3 also under MemoryRelief only
-// (LoadPeakKeepsBack's episode of this screen does not refuse it)
 int GpuPoolSpareUploadBehindScreen(uint64_t bytes) { return UpRequest(bytes, true); }
-// Game thread (review S3-4): the menu's make was issued, or the menu run that asked ended: a held one goes back kUpAfterMs later
-// (the make's upload is taken on the render thread a few frames after the make), a pending one at once
 void GpuPoolSpareUploadDone()
 {
     AcquireSRWLockExclusive(&g_lock);
@@ -1114,9 +1212,6 @@ void GpuPoolSpareUploadDone()
     ReleaseSRWLockExclusive(&g_lock);
     UpWake();
 }
-// spareup2 fixes, game thread. The fade-in of the screen that requested began (review S2-1): a pending request is dropped by our
-// thread, never made in play. Answers what ours was at that moment: 0 none (never made or given back), 1 pending (dropped now), 2 being
-// made (the make ends after the fade-in; logged by our thread), 3 ready (*madeBeforeMs = how long before the fade-in it was made)
 int GpuPoolSpareUploadScreenFade(double* madeBeforeMs)
 {
     const uint64_t now = Now();
@@ -1130,14 +1225,11 @@ int GpuPoolSpareUploadScreenFade(double* madeBeforeMs)
     if (s == 1) UpWake();
     return s;
 }
-// Game thread (review S1-1): after the screen request, the game's video memory use came back within the pool + 512 MB of the screen's
-// highest before the request (the new place's arrival came after all): the screen pool goes back (a pending one is dropped)
 void GpuPoolSpareUploadScreenBack()
 {
     g_upBackAsk.store(true, std::memory_order_relaxed);
     UpWake();
 }
-// Game thread (review S2-2): a new loading screen began: our thread looks at a held screen pool now (not at its next 1 s wake)
 void GpuPoolSpareUploadScreenBegan()
 {
     g_upBehind.store(false, std::memory_order_relaxed);
@@ -1146,7 +1238,6 @@ void GpuPoolSpareUploadScreenBegan()
     ReleaseSRWLockShared(&g_lock);
     if (held) UpWake();
 }
-// 0 none, 1 pending or being made, 2 ready
 int GpuPoolSpareUploadState()
 {
     AcquireSRWLockShared(&g_lock);
@@ -1154,7 +1245,7 @@ int GpuPoolSpareUploadState()
     ReleaseSRWLockShared(&g_lock);
     return s;
 }
-void GpuPoolSpareTestUpScreen(int64_t sinceMs, int keepSession)  // self-test: LoadingScreenSince as if sinceMs ago (0 none, -1 real); the keep
+void GpuPoolSpareTestUpScreen(int64_t sinceMs, int keepSession)
 {
     g_testSince = sinceMs;
     g_testKeepSession = keepSession;
@@ -1164,23 +1255,38 @@ void GpuPoolSpareTestUpCounts(uint64_t* taken, uint64_t* under, uint64_t* made, 
 {
     *taken = s_upTaken.load(); *under = s_upUnder.load(); *made = s_upMade.load(); *back = s_upBack.load();
 }
-void GpuPoolSpareTestUpAge(uint64_t ms)  // self-test: the held upload spare as if requested / made `ms` ago
+void GpuPoolSpareTestUpAge(uint64_t ms)
 {
     AcquireSRWLockExclusive(&g_lock);
     if (g_up.state != kFree) g_up.madeAt -= ms * (g_qpf / 1000), g_up.holdUntil -= ms * (g_qpf / 1000), g_up.reqAt -= ms * (g_qpf / 1000);
     ReleaseSRWLockExclusive(&g_lock);
 }
-void GpuPoolSpareTestUpKeep(int hooked, uint32_t freeing)  // self-test: UploadMemoryKeep's clean-up as if hooked (1) or not (0); -1 real
+void GpuPoolSpareTestUpKeep(int hooked, uint32_t freeing)
 {
     g_testUpKeep = hooked;
     g_testUpMark = freeing;
 }
-void GpuPoolSpareTestUpMaking(bool making)  // self-test: a pending upload spare as if our thread were making it (true) or back
+void GpuPoolSpareTestUpMaking(bool making)
 {
     AcquireSRWLockExclusive(&g_lock);
     if (making && g_up.state == kPending) g_up.state = kMaking;
     else if (!making && g_up.state == kMaking) g_up.state = kPending;
     ReleaseSRWLockExclusive(&g_lock);
+}
+
+// Growable UPLOAD spare-ahead disabled (BigBlockAllocator is embedded at [owner+0xE8] and torn down via
+// direct non-deleting call exe+0x24EFA87 -> 0x2515230 bypassing DtorHook). Kept as a clean no-op for rt_scene_keep.cpp.
+void GpuPoolSpareHintUpload(uint32_t bytes)
+{
+    (void)bytes;
+}
+
+// Relief-aware throttle query for rt_scene_keep.cpp's stepped InstanceUploadBuffer sizing:
+// false under normal play (keeping stepped sizing intact), true when MemoryRelief / tight VRAM zeros the spare budget.
+bool GpuPoolSpareUploadThrottled()
+{
+    return (g_installed || g_testNoThread) && g_on.load(std::memory_order_relaxed) &&
+           g_cap.load(std::memory_order_relaxed) == 0;
 }
 
 void LogGpuPoolSpareStats()
@@ -1194,20 +1300,24 @@ void LogGpuPoolSpareStats()
     const uint64_t taken = g_taken.exchange(0), made = g_made.exchange(0), madeUs = g_madeUs.exchange(0), madeMax = g_madeMaxUs.exchange(0),
                    under = g_under.exchange(0), underUs = g_underUs.exchange(0), underMax = g_underMaxUs.exchange(0), big = g_big.exchange(0),
                    back = g_givenBack.exchange(0), noRoom = g_noRoom.exchange(0);
-    if (!taken && !made && !under && !back && !noRoom) return;
-    int ready = 0;
-    AcquireSRWLockShared(&g_lock);
-    for (const Spare& s : g_sp) ready += s.state == kReady && !s.cancel;
-    ReleaseSRWLockShared(&g_lock);
-    Log("[poolspare] %llu new pools taken from a spare (no wait under the lock); %llu made under the lock as the game does, "
-        "%.1f ms waited there (longest %.1f; %llu larger than the default size); %llu spares made ahead, %.1f ms on our thread "
-        "(longest %.1f); %d ready, %.0f MB (cap %.0f MB); %llu given back; %llu requests without room",
-        static_cast<unsigned long long>(taken), static_cast<unsigned long long>(under), underUs / 1000.0, underMax / 1000.0,
-        static_cast<unsigned long long>(big), static_cast<unsigned long long>(made), madeUs / 1000.0, madeMax / 1000.0, ready,
-        g_bytes.load() / 1048576.0, g_cap.load() / 1048576.0, static_cast<unsigned long long>(back), static_cast<unsigned long long>(noRoom));
+    if (taken || made || under || back || noRoom) {
+        int ready = 0;
+        AcquireSRWLockShared(&g_lock);
+        for (const Spare& s : g_sp) ready += s.state == kReady && !s.cancel;
+        ReleaseSRWLockShared(&g_lock);
+        Log("[poolspare] %llu new pools taken from a spare (no wait under the lock); %llu made under the lock as the game does, "
+            "%.1f ms waited there (longest %.1f; %llu larger than the default size); %llu spares made ahead, %.1f ms on our thread "
+            "(longest %.1f); %d ready, %.0f MB (cap %.0f MB); %llu given back; %llu requests without room",
+            static_cast<unsigned long long>(taken), static_cast<unsigned long long>(under), underUs / 1000.0, underMax / 1000.0,
+            static_cast<unsigned long long>(big), static_cast<unsigned long long>(made), madeUs / 1000.0, madeMax / 1000.0, ready,
+            g_bytes.load() / 1048576.0, g_cap.load() / 1048576.0, static_cast<unsigned long long>(back), static_cast<unsigned long long>(noRoom));
+    }
 }
 
 // ---- self-test ----
+uint32_t GpuPoolSparePoolSizeFor(uint32_t defSize, uint32_t maxAlloc, uint32_t minSize) { return PoolSizeFor(defSize, maxAlloc, minSize); }
+uint64_t GpuPoolSpareUploadBytes() { return 0; }
+uint64_t GpuPoolSpareUploadCap() { return 0; }
 bool GpuPoolSpareTestDiscover(const GameModule& game, uint32_t* create, uint32_t* slot, uint32_t* poolVtbl, uint32_t* poolInit,
                               uint32_t* tryAlloc, uint32_t* dtor)
 {
@@ -1243,15 +1353,17 @@ void GpuPoolSpareTestSetup(void* orig, const void* vtbl, void* origDtor)
     g_upScreenMadeQpc = 0;
     g_testSince = -1;
     g_testKeepSession = -1;
+    for (void*& p : g_endRetire) p = nullptr;
+    g_endRetireCount = 0;
     g_growth = 0;
-    g_busy = false;
+    g_inFlightCount = 0;
+    g_endDestroying = 0;
+    g_testBusyFlag = false;
     ReleaseSRWLockExclusive(&g_lock);
     s_upTaken = 0; s_upUnder = 0; s_upMade = 0; s_upBack = 0; s_upScreenMade = 0;
-    g_endTimedOut = false;
     g_ending = false;
     g_quietMs = 0;
     g_lastGrowth = 0;
-    g_endWaitMs = 50;
     g_testOrigDtor = reinterpret_cast<DeleteFn>(origDtor);
     g_testOrig = reinterpret_cast<CreateFn>(orig);
     g_poolVtbl = vtbl;
@@ -1272,24 +1384,31 @@ bool GpuPoolSpareTestWork(uint32_t* retryMs)
 void* GpuPoolSpareTestDtor(void* allocator, uint32_t flags) { return DtorHook(allocator, flags); }
 void GpuPoolSpareTestBusy(bool busy)
 {
+    bool wake = false;
     AcquireSRWLockExclusive(&g_lock);
-    g_busy = busy;
+    if (busy && !g_testBusyFlag) {
+        g_testBusyFlag = true;
+        ++g_inFlightCount;
+    } else if (!busy && g_testBusyFlag) {
+        g_testBusyFlag = false;
+        if (g_inFlightCount > 0) --g_inFlightCount;
+        wake = (g_inFlightCount == 0);
+    }
     ReleaseSRWLockExclusive(&g_lock);
+    if (wake) WakeAllConditionVariable(&g_cv);
 }
-bool GpuPoolSpareTestEnding() { return g_ending.load(); }
-bool GpuPoolSpareTestEndTimedOut()
-{
-    AcquireSRWLockShared(&g_lock);
-    const bool t = g_endTimedOut;
-    ReleaseSRWLockShared(&g_lock);
-    return t;
-}
-void GpuPoolSpareTestEndWait(uint32_t ms) { g_endWaitMs = ms; }
+bool GpuPoolSpareTestEnding() { return g_ending.load(std::memory_order_acquire); }
+bool GpuPoolSpareTestEndTimedOut() { return false; }
+void GpuPoolSpareTestEndWait(uint32_t) {}
 bool GpuPoolSpareTestUntouched(void* pool, uint32_t size, uint32_t type) { return Untouched(pool, size, type); }
 void GpuPoolSpareTestCounts(uint64_t* taken, uint64_t* made, uint64_t* under, uint64_t* back, uint64_t* noRoom, bool* broken)
 {
     *taken = g_taken.load(); *made = g_made.load(); *under = g_under.load(); *back = g_givenBack.load(); *noRoom = g_noRoom.load();
     *broken = g_broken.load();
+}
+void GpuPoolSpareTestUploadCounts(uint64_t* taken, uint64_t* made, uint64_t* under, uint64_t* back, uint64_t* hints)
+{
+    *taken = 0; *made = 0; *under = 0; *back = 0; *hints = 0;
 }
 int GpuPoolSpareTestReady(const void* allocator)
 {
@@ -1299,18 +1418,32 @@ int GpuPoolSpareTestReady(const void* allocator)
     ReleaseSRWLockShared(&g_lock);
     return n;
 }
+int GpuPoolSpareTestReadySize(const void* allocator, uint32_t size)
+{
+    int n = 0;
+    AcquireSRWLockShared(&g_lock);
+    for (const Spare& s : g_sp) n += s.state == kReady && !s.cancel && (!allocator || s.alloc == allocator) && s.size == size;
+    ReleaseSRWLockShared(&g_lock);
+    return n;
+}
 void GpuPoolSpareTestEnd()
 {
     g_upOn = false;
+    g_on = false;
+    g_cap = 0;
     while (Work(nullptr)) {}
+    AcquireSRWLockExclusive(&g_lock);
+    for (void*& p : g_endRetire) p = nullptr;
+    g_endRetireCount = 0;
+    g_inFlightCount = 0;
+    g_endDestroying = 0;
+    g_testBusyFlag = false;
+    ReleaseSRWLockExclusive(&g_lock);
     g_testOrig = nullptr;
     g_testOrigDtor = nullptr;
     g_ending = false;
     g_quietMs = 0;
-    g_endWaitMs = kEndWaitMs;
     g_testNoThread = false;
-    g_on = false;
-    g_cap = 0;
 }
 
 

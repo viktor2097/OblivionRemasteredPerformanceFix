@@ -18,6 +18,7 @@
 // with (TESSaveLoadGame, formID) and a jump to the code that uses the result. Installed only while the game starts and
 // only when the key is on; then live (0 = the linear search).
 #include "common.h"
+#include "rollback_safe.h"
 
 #include <atomic>
 #include <cstring>
@@ -217,7 +218,7 @@ bool Fail(const char* why)
 }
 
 // mov rcx,rdi; mov edx,ebx; mov rax,imm64; call rax; jmp resume (rel8)
-bool PatchBlock(uint8_t* block, uint8_t* resume)
+bool MakeBlockSite(uint8_t* block, uint8_t* resume, rollback::PatchSite* out)
 {
     uint8_t code[kBlockLen];
     memset(code, 0xCC, sizeof code);
@@ -234,7 +235,8 @@ bool PatchBlock(uint8_t* block, uint8_t* resume)
     if (rel < -128 || rel > 127) return false;
     code[n++] = 0xEB;
     code[n++] = static_cast<uint8_t>(static_cast<int8_t>(rel));
-    return WriteCode(block, std::span<const uint8_t>(code, kBlockLen));
+    *out = rollback::PatchSite::MakeCode(block, code, kBlockLen);
+    return out->snapshotOk;
 }
 
 }  // namespace
@@ -271,19 +273,28 @@ bool InstallSaveRefIdIndex(bool beforeGameCode)
     uint8_t* const back = saveGame + kSaveGameMoved;
     memcpy(tramp + kSaveGameMoved, jmpAbs, 6);
     memcpy(tramp + kSaveGameMoved + 6, &back, 8);
-    DWORD old;
-    VirtualProtect(tramp, 64, PAGE_EXECUTE_READ, &old);
-    FlushInstructionCache(GetCurrentProcess(), tramp, 64);
-    g_append = reinterpret_cast<AppendFn>(append);
-    g_saveGameTramp = reinterpret_cast<SaveGameFn>(tramp);
-    if (!PatchBlock(sfi[0] + kSfiBlock, sfi[0] + kSfiResume) || !PatchBlock(gri[0] + kGriBlock, gri[0] + kGriResume))
+    rollback::PatchSite patchSites[3]{};
+    if (!MakeBlockSite(sfi[0] + kSfiBlock, sfi[0] + kSfiResume, &patchSites[0]) ||
+        !MakeBlockSite(gri[0] + kGriBlock, gri[0] + kGriResume, &patchSites[1])) {
+        FreeOwnCode(tramp);
         return Fail("a lookup block could not be patched");
+    }
+    if (!rollback::SealExecMemoryOrFree(tramp, 64, "saverefid"))
+        return Fail("could not make trampoline executable");
     uint8_t entry[kSaveGameMoved];
     memset(entry, 0x90, sizeof entry);
     memcpy(entry, jmpAbs, 6);
     void* const hook = reinterpret_cast<void*>(&SaveGameHook);
     memcpy(entry + 6, &hook, 8);
-    if (!WriteCode(saveGame, std::span<const uint8_t>(entry, sizeof entry))) return Fail("SaveGame's entry could not be written");
+    patchSites[2] = rollback::PatchSite::MakeCode(saveGame, entry, sizeof entry);
+    g_append = reinterpret_cast<AppendFn>(append);
+    g_saveGameTramp = reinterpret_cast<SaveGameFn>(tramp);
+    const rollback::RollbackOutcome outcome =
+        rollback::ApplyPatchTransaction(patchSites, tramp, {}, /*liveExposed=*/false, "saverefid");
+    if (!outcome.applied) {
+        if (outcome.canClearOriginals) g_saveGameTramp = nullptr;
+        return Fail(outcome.failedSite < 2 ? "a lookup block could not be patched" : "SaveGame's entry could not be written");
+    }
     g_installed = true;
     Log("[saverefid] SaveGame exe+0x%X (timed), SaveFormIDs lookup exe+0x%X, GetRefID lookup exe+0x%X, append exe+0x%X: installed (%.1f ms)",
         static_cast<unsigned>(saveGame - game.base), static_cast<unsigned>(sfi[0] + kSfiBlock - game.base),

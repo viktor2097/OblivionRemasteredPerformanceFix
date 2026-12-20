@@ -23,6 +23,7 @@
 // play after its flash (no look, nothing pending, the record kept as the game keeps it). Every other effect gets the
 // game's call unchanged; a running shader (inside its timeline) starts and ends as in play. Off (live): the game's call.
 #include "common.h"
+#include "rollback_safe.h"
 
 #include <algorithm>
 #include <atomic>
@@ -257,20 +258,17 @@ bool InstallEffectShaderAfterLoadFix(bool beforeGameCode)
     if (d.site[0] != 0xE8) return Fail("the init's Trigger is not a call (another mod's hook?)");
     uint8_t* const stub = AllocNearGame(16);
     if (!stub) return Fail("no memory near the game's code");
-    const uint8_t jmp[6] = {0xFF, 0x25, 0, 0, 0, 0};
-    void* hook = reinterpret_cast<void*>(&TriggerHook);
-    memcpy(stub, jmp, sizeof jmp);
-    memcpy(stub + 6, &hook, sizeof hook);
-    DWORD old;
-    if (!VirtualProtect(stub, 16, PAGE_EXECUTE_READ, &old)) {
-        FreeOwnCode(stub);
-        return Fail("stub protection");
-    }
-    FlushInstructionCache(GetCurrentProcess(), stub, 16);
     const int64_t rel = stub - (d.site + 5);
     if (rel != static_cast<int32_t>(rel)) {
         FreeOwnCode(stub);
         return Fail("stub out of reach");
+    }
+    const uint8_t jmp[6] = {0xFF, 0x25, 0, 0, 0, 0};
+    void* hook = reinterpret_cast<void*>(&TriggerHook);
+    memcpy(stub, jmp, sizeof jmp);
+    memcpy(stub + 6, &hook, sizeof hook);
+    if (!rollback::SealExecMemoryOrFree(stub, 16, "fxload")) {
+        return Fail("stub protection");
     }
     s.trigger = reinterpret_cast<TriggerFn>(d.trigger);
     s.ownerOff = d.ownerOff;
@@ -284,8 +282,11 @@ bool InstallEffectShaderAfterLoadFix(bool beforeGameCode)
     uint8_t patch[5]{0xE8};
     const int32_t r32 = static_cast<int32_t>(rel);
     memcpy(patch + 1, &r32, 4);
-    if (!WriteCode(d.site, patch)) {
-        FreeOwnCode(stub);
+    const rollback::PatchSite site = rollback::PatchSite::MakeCode(d.site, patch, 5);
+    const rollback::RollbackOutcome outcome = rollback::ApplyPatchTransaction(
+        std::span<const rollback::PatchSite>(&site, 1), stub, {}, /*liveExposed=*/!beforeGameCode, "fxload");
+    if (!outcome.applied) {
+        if (outcome.canClearOriginals) s.trigger = nullptr;
         return Fail("could not write the init's call");
     }
     s.site = d.site;

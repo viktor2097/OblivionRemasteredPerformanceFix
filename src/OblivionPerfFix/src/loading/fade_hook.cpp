@@ -17,6 +17,7 @@
 // Hook: the two call slots (Execute, ExecuteIfSafe) of the fade-to-game delegate's vtable (pointer writes, atomic,
 // safe while the game runs). Everything is found by byte patterns and the offsets are read from the game's code.
 #include "common.h"
+#include "rollback_safe.h"
 
 #include <atomic>
 
@@ -239,7 +240,10 @@ bool PrepareFirst(void* delegateInstance)
 void ExecHook(void* delegateInstance)
 {
     const uint64_t t0 = LedgerClockUs();  // HitchLedger: the fade-to-game frame and its time (PrepareCollisionBehindLoadingScreen included)
-    const bool prepared = PrepareFirst(delegateInstance);
+    void* const lcd = *reinterpret_cast<void**>(static_cast<uint8_t*>(delegateInstance) + g.fadeCapture);
+    const bool earlyDone = LoadFastEarlyCollisionAlreadyDone();
+    const bool prepared = !earlyDone && (PrepareCollisionActive() || PrepareFirst(delegateInstance));
+    LoadFastOnFadeToGame(lcd);
     g_fadeToGameCalls.fetch_add(1, std::memory_order_relaxed);
     CrashEvent(kEvKey, prepared, 0, 0, "screen end");  // CrashReport's ring: a loading screen's end
     g.origExec(delegateInstance);
@@ -250,7 +254,10 @@ void ExecHook(void* delegateInstance)
 bool ExecIfSafeHook(void* delegateInstance)
 {
     const uint64_t t0 = LedgerClockUs();
-    const bool prepared = PrepareFirst(delegateInstance);
+    void* const lcd = *reinterpret_cast<void**>(static_cast<uint8_t*>(delegateInstance) + g.fadeCapture);
+    const bool earlyDone = LoadFastEarlyCollisionAlreadyDone();
+    const bool prepared = !earlyDone && (PrepareCollisionActive() || PrepareFirst(delegateInstance));
+    LoadFastOnFadeToGame(lcd);
     g_fadeToGameCalls.fetch_add(1, std::memory_order_relaxed);
     CrashEvent(kEvKey, prepared, 1, 0, "screen end");  // CrashReport's ring: a loading screen's end
     const bool result = g.origExecIfSafe(delegateInstance);
@@ -267,9 +274,13 @@ bool InstallFadeHook()
     const GameModule& game = Game();
     g.tried = true;
     if (!g.found && !Find(game)) return false;
-    if (!WritePointer(g.execSlot, reinterpret_cast<void*>(&ExecHook)) ||
-        !WritePointer(g.execIfSafeSlot, reinterpret_cast<void*>(&ExecIfSafeHook))) {
-        WritePointer(g.execSlot, g.exec);
+    const rollback::PatchSite sites[2] = {
+        rollback::PatchSite::MakePointer(g.execSlot, reinterpret_cast<void*>(&ExecHook)),
+        rollback::PatchSite::MakePointer(g.execIfSafeSlot, reinterpret_cast<void*>(&ExecIfSafeHook)),
+    };
+    const rollback::RollbackOutcome outcome = rollback::ApplyPatchTransaction(
+        sites, nullptr, {}, CurrentLoadStage() == LoadStage::Late, "fade");
+    if (!outcome.applied) {
         Log("[fade] writing the delegate vtable failed: hook not installed");
         return false;
     }

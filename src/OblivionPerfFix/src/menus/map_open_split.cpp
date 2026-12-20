@@ -73,6 +73,7 @@
 // NpcCreationPacing), then live. MapOpenSplitMarginMs (2, 0-10). The public build reads 2 and 3 as 1.
 // Credit: the blocked-tick path is Epic's own (UE 5.3 UMG, UUMGSequencePlayer::Tick); UE 5.4-5.7 keep it.
 #include "common.h"
+#include "rollback_safe.h"
 
 #include <algorithm>
 #include <atomic>
@@ -1211,6 +1212,68 @@ bool BuildDetour(Detour& d, uint8_t* mem)
     for (size_t i = 5; i < d.steal; ++i) d.bytes[i] = 0x90;
     return true;
 }
+
+bool CommitMapOpenSplitPatch(const Sites& s, const rollback::RollbackOps& ops = {},
+                             rollback::RollbackOutcome* outRo = nullptr, const char** errOut = nullptr)
+{
+    Detour d[6] = {
+        {s.push, kPushSteal, reinterpret_cast<void*>(&PushHook)},
+        {s.pop, kPopSteal, reinterpret_cast<void*>(&PopHook)},
+        {s.set[kHud], kSetterSteal, reinterpret_cast<void*>(kSetHooks[kHud])},
+        {s.set[kReticle], kSetterSteal, reinterpret_cast<void*>(kSetHooks[kReticle])},
+        {s.set[kVis], kSetterSteal, reinterpret_cast<void*>(kSetHooks[kVis])},
+        {s.tick, kTickSteal, reinterpret_cast<void*>(&TickHook)},
+    };
+    constexpr size_t kPer = 48, kSize = kPer * 6;
+    uint8_t* const mem = AllocNearGame(kSize);
+    if (!mem) {
+        if (errOut) *errOut = "no free memory near the game's code";
+        return false;
+    }
+    const auto freeFn = ops.freeCode ? ops.freeCode : &FreeOwnCode;
+    for (int i = 0; i < 6; ++i) {
+        if (!BuildDetour(d[i], mem + kPer * i)) {
+            (void)freeFn(mem);
+            if (errOut) *errOut = "a stub is out of reach";
+            return false;
+        }
+    }
+    if (!rollback::SealExecMemoryOrFree(mem, kSize, "mapsplit", ops)) {
+        if (errOut) *errOut = "stub protection";
+        return false;
+    }
+    g.push = reinterpret_cast<PushFn>(d[0].tramp);
+    g.pop = reinterpret_cast<PopFn>(d[1].tramp);
+    for (int k = 0; k < kNumSetters; ++k) g.set[k] = reinterpret_cast<SetFn>(d[2 + k].tramp);
+    g.tick = reinterpret_cast<TickFn>(d[5].tramp);
+    g.origExec = reinterpret_cast<ExecFn>(s.exec);
+    // All 6 entry detours plus the command vtable slot in one verified transaction (entries first, slot last).
+    rollback::PatchSite patchSites[7];
+    for (int i = 0; i < 6; ++i) {
+        patchSites[i] = rollback::PatchSite::MakeCode(d[i].fn, d[i].bytes, d[i].steal);
+    }
+    patchSites[6] = rollback::PatchSite::MakePointer(s.execSlot, reinterpret_cast<void*>(&ExecHook));
+    const rollback::RollbackOutcome ro =
+        rollback::ApplyPatchTransaction(patchSites, mem, {}, /*liveExposed=*/false, "mapsplit", ops);
+    if (outRo) *outRo = ro;
+    if (!ro.applied) {
+        if (ro.canClearOriginals) {
+            g.push = nullptr;
+            g.pop = nullptr;
+            for (int k = 0; k < kNumSetters; ++k) g.set[k] = nullptr;
+            g.tick = nullptr;
+            g.origExec = nullptr;
+        }
+        if (errOut) {
+            *errOut = ro.failedSite == 6
+                          ? "could not write the command's vtable slot (another mod's hook there?)"
+                          : "could not write an entry (another mod's hook there?)";
+        }
+        return false;
+    }
+    g.mem = mem;
+    return true;
+}
 }  // namespace
 
 bool InstallMapOpenSplit(bool beforeGameCode, bool pacingHooked)
@@ -1230,49 +1293,10 @@ bool InstallMapOpenSplit(bool beforeGameCode, bool pacingHooked)
     g.fname = reinterpret_cast<FNameFn>(FindFNameCtor());
     g.objArray = FindObjectArrayFromDtor();
     if (!g.fname || !g.objArray) return Fail(!g.fname ? "FName's constructor not found" : "GUObjectArray not found");
-    Detour d[6] = {
-        {g.s.push, kPushSteal, reinterpret_cast<void*>(&PushHook)},
-        {g.s.pop, kPopSteal, reinterpret_cast<void*>(&PopHook)},
-        {g.s.set[kHud], kSetterSteal, reinterpret_cast<void*>(kSetHooks[kHud])},
-        {g.s.set[kReticle], kSetterSteal, reinterpret_cast<void*>(kSetHooks[kReticle])},
-        {g.s.set[kVis], kSetterSteal, reinterpret_cast<void*>(kSetHooks[kVis])},
-        {g.s.tick, kTickSteal, reinterpret_cast<void*>(&TickHook)},
-    };
-    constexpr size_t kPer = 48, kSize = kPer * 6;
-    uint8_t* const mem = AllocNearGame(kSize);
-    if (!mem) return Fail("no free memory near the game's code");
-    for (int i = 0; i < 6; ++i)
-        if (!BuildDetour(d[i], mem + kPer * i)) {
-            FreeOwnCode(mem);
-            return Fail("a stub is out of reach");
-        }
-    DWORD old;
-    if (!VirtualProtect(mem, kSize, PAGE_EXECUTE_READ, &old)) {
-        FreeOwnCode(mem);
-        return Fail("stub protection");
+    const char* err = nullptr;
+    if (!CommitMapOpenSplitPatch(g.s, {}, nullptr, &err)) {
+        return Fail(err ? err : "could not write an entry (another mod's hook there?)");
     }
-    FlushInstructionCache(GetCurrentProcess(), mem, kSize);
-    g.push = reinterpret_cast<PushFn>(d[0].tramp);
-    g.pop = reinterpret_cast<PopFn>(d[1].tramp);
-    for (int k = 0; k < kNumSetters; ++k) g.set[k] = reinterpret_cast<SetFn>(d[2 + k].tramp);
-    g.tick = reinterpret_cast<TickFn>(d[5].tramp);
-    g.origExec = reinterpret_cast<ExecFn>(g.s.exec);
-    // the entries first (each inert until a push is held / an open runs), the command's slot last
-    uint8_t saved[6][16];
-    for (int i = 0; i < 6; ++i) {
-        memcpy(saved[i], d[i].fn, d[i].steal);
-        if (!WriteCode(d[i].fn, std::span<const uint8_t>(d[i].bytes, d[i].steal))) {
-            for (int j = 0; j < i; ++j) WriteCode(d[j].fn, std::span<const uint8_t>(saved[j], d[j].steal));
-            FreeOwnCode(mem);
-            return Fail("could not write an entry (another mod's hook there?)");
-        }
-    }
-    if (!WritePointer(g.s.execSlot, reinterpret_cast<void*>(&ExecHook))) {
-        for (int j = 0; j < 6; ++j) WriteCode(d[j].fn, std::span<const uint8_t>(saved[j], d[j].steal));
-        FreeOwnCode(mem);
-        return Fail("could not write the command's vtable slot (another mod's hook there?)");
-    }
-    g.mem = mem;
     g.installed = true;
     Log("[mapsplit] installed: map open handler exe+0x%llX (command Execute exe+0x%llX), held call exe+0x%llX -> context push "
         "exe+0x%llX, pop exe+0x%llX, setters exe+0x%llX / 0x%llX / 0x%llX, UMG player tick exe+0x%llX (+0x%X / +0x%X / +0x%X)",
@@ -1468,7 +1492,7 @@ void* MapOpenSplitTestDetour(uint8_t* fn, size_t steal, void* hook, uint8_t* mem
 {
     Detour d{fn, steal, hook};
     if (steal < 5 || steal > 16 || !BuildDetour(d, mem)) return nullptr;
-    FlushInstructionCache(GetCurrentProcess(), mem, 48);  // test memory stays writable (the next test block shares its page)
+    if (!FlushInstructionCache(GetCurrentProcess(), mem, 48)) return nullptr;  // test memory stays writable (the next test block shares its page)
     if (!WriteCode(fn, std::span<const uint8_t>(d.bytes, steal))) return nullptr;
     return d.tramp;
 }
@@ -1477,6 +1501,226 @@ void MapOpenSplitTestOff()
     g = State{};
     g_mode.store(0);
     g_icons.store(0);
+}
+
+const char* MapOpenSplitTestRollback()
+{
+    const PushFn savedPush = g.push;
+    const PopFn savedPop = g.pop;
+    const SetFn savedSet[kNumSetters] = {g.set[0], g.set[1], g.set[2]};
+    const TickFn savedTick = g.tick;
+    const ExecFn savedOrigExec = g.origExec;
+    uint8_t* const savedMem = g.mem;
+
+    struct Mock {
+        bool failProtect = false;
+        bool failFlush = false;
+        bool failPtrForward = false;
+        int failCodeAt = 0;
+        size_t partialBytes = 0;
+        bool failAllRestore = false;
+        const void* failRestoreAddr = nullptr;
+        bool inReverse = false;
+        int writeCalls = 0;
+        int ptrCalls = 0;
+        int freeCalls = 0;
+        int tornCalls = 0;
+    };
+    static Mock* s_mock = nullptr;
+    auto protFn = +[](void* a, size_t sz, DWORD prot, DWORD* old) -> BOOL {
+        if (s_mock && s_mock->failProtect) return FALSE;
+        return VirtualProtect(a, sz, prot, old);
+    };
+    auto flushFn = +[](HANDLE h, const void* a, size_t sz) -> BOOL {
+        if (s_mock && s_mock->failFlush) return FALSE;
+        return FlushInstructionCache(h, a, sz);
+    };
+    auto freeFn = +[](void* base) -> BOOL {
+        if (s_mock) ++s_mock->freeCalls;
+        return FreeOwnCode(base);
+    };
+    auto tornFn = +[](const char*, const void*, size_t, void*) {
+        if (s_mock) ++s_mock->tornCalls;
+    };
+    auto writeFn = +[](void* at, std::span<const uint8_t> bytes) -> bool {
+        const int call = s_mock ? ++s_mock->writeCalls : 0;
+        if (s_mock && !s_mock->inReverse && s_mock->failCodeAt > 0 && call == s_mock->failCodeAt) {
+            const size_t n = (s_mock->partialBytes > 0 && s_mock->partialBytes < bytes.size()) ? s_mock->partialBytes : bytes.size();
+            memcpy(at, bytes.data(), n);
+            s_mock->inReverse = true;
+            return false;
+        }
+        if (s_mock && s_mock->inReverse) {
+            if (s_mock->failAllRestore) return false;
+            if (s_mock->failRestoreAddr && at == s_mock->failRestoreAddr) return false;
+        }
+        memcpy(at, bytes.data(), bytes.size());
+        return true;
+    };
+    auto ptrFn = +[](void** slot, void* val) -> bool {
+        const int call = s_mock ? ++s_mock->ptrCalls : 0;
+        if (s_mock && s_mock->failPtrForward && call == 1) {
+            *slot = val;  // simulate post-write protect restore failure after pointer store
+            s_mock->inReverse = true;
+            return false;
+        }
+        *slot = val;
+        return true;
+    };
+
+    uint8_t* const fakeExe = AllocNearGame(4096);
+    if (!fakeExe) return "mapsplit rollback: alloc failed";
+    void* fakeExecSlot = nullptr;
+    Sites s{};
+    s.push = fakeExe + 0x00;
+    s.pop = fakeExe + 0x20;
+    s.set[kHud] = fakeExe + 0x40;
+    s.set[kReticle] = fakeExe + 0x60;
+    s.set[kVis] = fakeExe + 0x80;
+    s.tick = fakeExe + 0xA0;
+    s.exec = fakeExe + 0x200;
+    s.execSlot = &fakeExecSlot;
+
+    static constexpr uint8_t kOrigPush[kPushSteal] = {0x40, 0x55, 0x41, 0x55, 0x41, 0x56};
+    static constexpr uint8_t kOrigPop[kPopSteal] = {0x48, 0x89, 0x5C, 0x24, 0x08};
+    static constexpr uint8_t kOrigHud[kSetterSteal] = {0x48, 0x83, 0xEC, 0x38, 0x38, 0x91, 0x40, 0x01, 0x00, 0x00};
+    static constexpr uint8_t kOrigRet[kSetterSteal] = {0x48, 0x83, 0xEC, 0x38, 0x38, 0x91, 0x48, 0x01, 0x00, 0x00};
+    static constexpr uint8_t kOrigVis[kSetterSteal] = {0x48, 0x83, 0xEC, 0x38, 0x38, 0x91, 0x50, 0x01, 0x00, 0x00};
+    static constexpr uint8_t kOrigTick[kTickSteal] = {0x40, 0x56, 0x48, 0x83, 0xEC, 0x40};
+
+    auto resetSites = [&]() {
+        memcpy(s.push, kOrigPush, sizeof kOrigPush);
+        memcpy(s.pop, kOrigPop, sizeof kOrigPop);
+        memcpy(s.set[kHud], kOrigHud, sizeof kOrigHud);
+        memcpy(s.set[kReticle], kOrigRet, sizeof kOrigRet);
+        memcpy(s.set[kVis], kOrigVis, sizeof kOrigVis);
+        memcpy(s.tick, kOrigTick, sizeof kOrigTick);
+        fakeExecSlot = s.exec;
+        g.push = nullptr;
+        g.pop = nullptr;
+        for (int k = 0; k < kNumSetters; ++k) g.set[k] = nullptr;
+        g.tick = nullptr;
+        g.origExec = nullptr;
+        g.mem = nullptr;
+    };
+    auto allRestoredStock = [&]() {
+        return memcmp(s.push, kOrigPush, sizeof kOrigPush) == 0 &&
+               memcmp(s.pop, kOrigPop, sizeof kOrigPop) == 0 &&
+               memcmp(s.set[kHud], kOrigHud, sizeof kOrigHud) == 0 &&
+               memcmp(s.set[kReticle], kOrigRet, sizeof kOrigRet) == 0 &&
+               memcmp(s.set[kVis], kOrigVis, sizeof kOrigVis) == 0 &&
+               memcmp(s.tick, kOrigTick, sizeof kOrigTick) == 0 &&
+               fakeExecSlot == s.exec;
+    };
+    auto allOriginalsNull = [&]() {
+        return g.push == nullptr && g.pop == nullptr && g.set[0] == nullptr && g.set[1] == nullptr &&
+               g.set[2] == nullptr && g.tick == nullptr && g.origExec == nullptr;
+    };
+    auto allOriginalsPreserved = [&]() {
+        return g.push != nullptr && g.pop != nullptr && g.set[0] != nullptr && g.set[1] != nullptr &&
+               g.set[2] != nullptr && g.tick != nullptr && g.origExec != nullptr;
+    };
+
+    const char* fail = nullptr;
+
+    // 0. RX VirtualProtect / FlushInstructionCache failure aborts before any EXE write, frees mem, leaves originals null
+    for (int mode = 0; mode < 2 && !fail; ++mode) {
+        resetSites();
+        Mock m{};
+        m.failProtect = (mode == 0);
+        m.failFlush = (mode == 1);
+        s_mock = &m;
+        rollback::RollbackOps ops{};
+        ops.protectMem = protFn;
+        ops.flushCache = flushFn;
+        ops.freeCode = freeFn;
+        ops.writeCode = writeFn;
+        ops.writePointer = ptrFn;
+        ops.onTornInstruction = tornFn;
+        const bool ok = CommitMapOpenSplitPatch(s, ops);
+        s_mock = nullptr;
+        if (ok || m.writeCalls != 0 || m.ptrCalls != 0 || m.freeCalls != 1 || !allOriginalsNull() || !allRestoredStock()) {
+            fail = "mapsplit rollback: sealing failure must abort before any write, free mem, and leave originals null";
+        }
+    }
+
+    // (a) Failure on execSlot pointer write (7th site) after 6 entries written, with reverse-write failure on entry #2 -> retains mem & all originals
+    if (!fail) {
+        resetSites();
+        Mock m{};
+        m.failPtrForward = true;
+        m.failRestoreAddr = s.set[kHud];  // entry #2 (0-based) fails reverse repair
+        s_mock = &m;
+        rollback::RollbackOps ops{};
+        ops.freeCode = freeFn;
+        ops.writeCode = writeFn;
+        ops.writePointer = ptrFn;
+        ops.onTornInstruction = tornFn;
+        rollback::RollbackOutcome ro{};
+        const bool ok = CommitMapOpenSplitPatch(s, ops, &ro);
+        s_mock = nullptr;
+        if (ok || ro.failedSite != 6 || ro.allRestored || ro.unrestoredSites != 1 || ro.codeFreed ||
+            ro.canClearOriginals || ro.tornInstruction || m.freeCalls != 0 || m.tornCalls != 0 ||
+            !allOriginalsPreserved() || fakeExecSlot != s.exec ||
+            memcmp(s.push, kOrigPush, sizeof kOrigPush) != 0 || memcmp(s.pop, kOrigPop, sizeof kOrigPop) != 0 ||
+            memcmp(s.set[kHud], kOrigHud, sizeof kOrigHud) == 0) {
+            fail = "mapsplit rollback: failed reverse repair on entry #2 after execSlot failure must retain mem and all trampolines/g.origExec";
+        }
+        if (g.push) FreeOwnCode(reinterpret_cast<void*>(g.push));
+    }
+
+    // (b) Failure on execSlot with clean reverse restore -> restores all 6 entries + slot, frees mem, clears originals
+    if (!fail) {
+        resetSites();
+        Mock m{};
+        m.failPtrForward = true;
+        s_mock = &m;
+        rollback::RollbackOps ops{};
+        ops.freeCode = freeFn;
+        ops.writeCode = writeFn;
+        ops.writePointer = ptrFn;
+        ops.onTornInstruction = tornFn;
+        rollback::RollbackOutcome ro{};
+        const bool ok = CommitMapOpenSplitPatch(s, ops, &ro);
+        s_mock = nullptr;
+        if (ok || ro.failedSite != 6 || !ro.allRestored || ro.unrestoredSites != 0 || !ro.codeFreed ||
+            !ro.canClearOriginals || ro.tornInstruction || m.freeCalls != 1 || m.tornCalls != 0 ||
+            !allOriginalsNull() || !allRestoredStock()) {
+            fail = "mapsplit rollback: clean reverse restore after execSlot failure must restore all 6 entries, free mem, and clear originals";
+        }
+    }
+
+    // (c) Partial entry write + failed repair -> triggers onTornInstruction and retains mem + originals
+    if (!fail) {
+        resetSites();
+        Mock m{};
+        m.failCodeAt = 3;  // entry #2 (s.set[kHud])
+        m.partialBytes = 3;
+        m.failAllRestore = true;
+        s_mock = &m;
+        rollback::RollbackOps ops{};
+        ops.freeCode = freeFn;
+        ops.writeCode = writeFn;
+        ops.writePointer = ptrFn;
+        ops.onTornInstruction = tornFn;
+        rollback::RollbackOutcome ro{};
+        const bool ok = CommitMapOpenSplitPatch(s, ops, &ro);
+        s_mock = nullptr;
+        if (ok || ro.failedSite != 2 || ro.allRestored || ro.codeFreed || ro.canClearOriginals ||
+            !ro.tornInstruction || ro.tornSites != 1 || m.freeCalls != 0 || m.tornCalls != 1 || !allOriginalsPreserved()) {
+            fail = "mapsplit rollback: partial entry write with failed repair must trigger onTornInstruction and retain mem";
+        }
+        if (g.push) FreeOwnCode(reinterpret_cast<void*>(g.push));
+    }
+
+    FreeOwnCode(fakeExe);
+    g.push = savedPush;
+    g.pop = savedPop;
+    for (int k = 0; k < kNumSetters; ++k) g.set[k] = savedSet[k];
+    g.tick = savedTick;
+    g.origExec = savedOrigExec;
+    g.mem = savedMem;
+    return fail;
 }
 
 }  // namespace opf

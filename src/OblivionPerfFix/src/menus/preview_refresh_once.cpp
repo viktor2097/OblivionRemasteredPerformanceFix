@@ -48,6 +48,7 @@
 // [Fixes] MenuPreviewRefreshOnce: 0 off (default), 1 on (lab builds log one line per activation; 2 = 1). Installed at start-up when != 0
 // (needs NpcCreationPacing: it knows the game thread), then live.
 #include "common.h"
+#include "rollback_safe.h"
 
 #include <cstring>
 
@@ -442,6 +443,62 @@ size_t PreviewRefreshOnceStub(uint8_t* stub, void* hook)
     return sizeof code + 8;
 }
 
+namespace {
+bool CommitPreviewRefreshOncePatch(const PreviewRefreshOnceSites& s, uint8_t* objArray, OwnerFn owner, ServiceFn service,
+                                   const rollback::RollbackOps& ops = {}, rollback::RollbackOutcome* outRo = nullptr,
+                                   const char** errOut = nullptr)
+{
+    uint8_t* const stub = AllocNearGame(32);
+    if (!stub) {
+        if (errOut) *errOut = "no free memory near the game's code";
+        return false;
+    }
+    PreviewRefreshOnceStub(stub, reinterpret_cast<void*>(&RefreshHook));
+    const int64_t rel = stub - (s.call + 5);
+    const int32_t r32 = static_cast<int32_t>(rel);
+    if (rel != r32) {
+        const auto freeFn = ops.freeCode ? ops.freeCode : &FreeOwnCode;
+        (void)freeFn(stub);
+        if (errOut) *errOut = "the stub is out of reach";
+        return false;
+    }
+    if (!rollback::SealExecMemoryOrFree(stub, 32, "prevonce", ops)) {
+        if (errOut) *errOut = "could not seal stub memory";
+        return false;
+    }
+    g.slot = s.slot;
+    g.effect = s.effect;
+    g.objArray = objArray;
+    g.owner = owner;
+    g.service = service;
+    g.activated = reinterpret_cast<ActivatedFn>(s.activated);
+    uint8_t bytes[6] = {0xE8, 0, 0, 0, 0, 0x90};
+    memcpy(bytes + 1, &r32, 4);
+    const rollback::PatchSite sites[2] = {
+        rollback::PatchSite::MakeCode(s.call, bytes, sizeof bytes),
+        rollback::PatchSite::MakePointer(s.activatedSlot, reinterpret_cast<void*>(&ActivatedHook)),
+    };
+    const rollback::RollbackOutcome ro =
+        rollback::ApplyPatchTransaction(sites, stub, {}, /*liveExposed=*/false, "prevonce", ops);
+    if (outRo) *outRo = ro;
+    if (!ro.applied) {
+        if (ro.canClearOriginals) {
+            g.slot = 0;
+            g.effect = 0;
+            g.objArray = nullptr;
+            g.owner = nullptr;
+            g.service = nullptr;
+            g.activated = nullptr;
+        }
+        if (errOut) {
+            *errOut = ro.failedSite == 1 ? "could not write the activation's slot" : "could not patch the call";
+        }
+        return false;
+    }
+    return true;
+}
+}  // namespace
+
 bool InstallPreviewRefreshOnce(bool beforeGameCode, bool pacingHooked)
 {
     if (g.installed) return true;
@@ -457,36 +514,16 @@ bool InstallPreviewRefreshOnce(bool beforeGameCode, bool pacingHooked)
     }
     g.fname = reinterpret_cast<FNameFn>(FindFNameCtor());
     if (!g.fname) return Fail("FName's constructor not found");
-    uint8_t* const stub = AllocNearGame(32);
-    if (!stub) return Fail("no free memory near the game's code");
-    PreviewRefreshOnceStub(stub, reinterpret_cast<void*>(&RefreshHook));
-    const int64_t rel = stub - (s.call + 5);
-    DWORD old;
-    if (rel != static_cast<int32_t>(rel) || !VirtualProtect(stub, 32, PAGE_EXECUTE_READ, &old)) {
-        FreeOwnCode(stub);
-        return Fail("the stub is out of reach");
-    }
-    FlushInstructionCache(GetCurrentProcess(), stub, 32);
-    g.slot = s.slot;
-    g.effect = s.effect;
-    g.objArray = FindObjectArrayFromDtor();  // MenuPreviewRefreshLater: without it nothing waits
+    uint8_t* const objArray = FindObjectArrayFromDtor();  // MenuPreviewRefreshLater: without it nothing waits
     uint8_t *owner = nullptr, *service = nullptr;
+    OwnerFn ownerFn = nullptr;
+    ServiceFn serviceFn = nullptr;
     if (PreviewRefreshLaterFind(game, &owner, &service))
-        g.owner = reinterpret_cast<OwnerFn>(owner), g.service = reinterpret_cast<ServiceFn>(service);
+        ownerFn = reinterpret_cast<OwnerFn>(owner), serviceFn = reinterpret_cast<ServiceFn>(service);
     else Log("[prevonce] the menus' picture request not found by its byte pattern: MenuPreviewRefreshLater moves nothing");
-    g.activated = reinterpret_cast<ActivatedFn>(s.activated);
-    uint8_t bytes[6] = {0xE8, 0, 0, 0, 0, 0x90}, was[6];
-    const int32_t r32 = static_cast<int32_t>(rel);
-    memcpy(bytes + 1, &r32, 4);
-    memcpy(was, s.call, 6);
-    if (!WriteCode(s.call, std::span<const uint8_t>(bytes, 6))) {
-        FreeOwnCode(stub);
-        return Fail("could not patch the call");
-    }
-    if (!WritePointer(s.activatedSlot, reinterpret_cast<void*>(&ActivatedHook))) {
-        WriteCode(s.call, std::span<const uint8_t>(was, 6));
-        FreeOwnCode(stub);
-        return Fail("could not write the activation's slot");
+    const char* err = nullptr;
+    if (!CommitPreviewRefreshOncePatch(s, objArray, ownerFn, serviceFn, {}, nullptr, &err)) {
+        return Fail(err ? err : "could not patch the call");
     }
     g.installed = true;
     Log("[prevonce] installed: RefreshAppearance's refresh call exe+0x%llX (vtable +0x%X), the menu shell's activation exe+0x%llX, the character's running effect +0x%X",

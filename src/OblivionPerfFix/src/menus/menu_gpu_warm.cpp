@@ -43,6 +43,7 @@
 // preview box opened) and sets the variable; a render-thread-safe change takes effect in render-command order, i.e. from
 // the next frame. Start-up only (the version.dll route; needs MenuOpenFlashFix's hooks), then live.
 #include "common.h"
+#include "rollback_safe.h"
 
 #include <algorithm>
 #include <atomic>
@@ -541,8 +542,7 @@ bool PatchWith(uint8_t* fn, size_t patchLen, uint8_t* stubMem, size_t stubMax, B
     // the stubs share one page: writable while this one is written (an earlier stub made it read-only)
     if (!VirtualProtect(stubMem, stubMax, PAGE_EXECUTE_READWRITE, &old)) return false;
     memcpy(stubMem, buf, n);
-    if (!VirtualProtect(stubMem, stubMax, PAGE_EXECUTE_READ, &old)) return false;
-    FlushInstructionCache(GetCurrentProcess(), stubMem, n);
+    if (!rollback::SealExecMemory(stubMem, stubMax, {}, stubMem, n)) return false;
     const int64_t rel = stubMem - (fn + 5);
     if (rel != static_cast<int32_t>(rel)) return false;
     uint8_t patch[16];
@@ -550,7 +550,8 @@ bool PatchWith(uint8_t* fn, size_t patchLen, uint8_t* stubMem, size_t stubMax, B
     const int32_t rel32 = static_cast<int32_t>(rel);
     memcpy(patch + 1, &rel32, 4);
     for (size_t i = 5; i < patchLen; ++i) patch[i] = 0xCC;
-    return WriteCode(fn, std::span<const uint8_t>(patch, patchLen));
+    const rollback::PatchSite site = rollback::PatchSite::MakeCode(fn, patch, patchLen);
+    return rollback::ApplyPatchTransaction(std::span<const rollback::PatchSite>(&site, 1), nullptr, {}, false, "menuwarm").applied;
 }
 
 // fn's first `patchLen` bytes -> jmp stub (+ int3 fill); the stub counts and runs `moved`, then goes on at `resume`

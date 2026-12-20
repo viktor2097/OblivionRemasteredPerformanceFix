@@ -32,6 +32,7 @@
 //
 // Off (ini 0, live): the two calls behave exactly as the game's. Found by shape (build 19115871 RVAs in comments).
 #include "common.h"
+#include "rollback_safe.h"
 
 #include <emmintrin.h>
 
@@ -522,14 +523,6 @@ bool StartHelpers(int n = 0)
     return g_helpers > 0;
 }
 
-bool Retarget(uint8_t* call, const uint8_t* to)
-{
-    const int64_t rel = to - (call + 5);
-    if (rel != static_cast<int32_t>(rel)) return false;
-    const int32_t rel32 = static_cast<int32_t>(rel);
-    return WriteCode(call + 1, std::span<const uint8_t>(reinterpret_cast<const uint8_t*>(&rel32), 4));
-}
-
 }  // namespace
 
 bool FindAnimTeardownParallel()
@@ -614,15 +607,20 @@ bool InstallAnimTeardownParallel(bool beforeGameCode)
         memcpy(region + i * 16, jmpAbs, 6);
         memcpy(region + i * 16 + 6, &hooks[i], 8);
     }
-    DWORD old;
-    VirtualProtect(region, 64, PAGE_EXECUTE_READ, &old);
-    FlushInstructionCache(GetCurrentProcess(), region, 64);
+    rollback::PatchSite patchSites[3]{};
     for (int i = 0; i < 3; ++i) {
         const int64_t rel = region + i * 16 - (s.sites[i] + 5);
-        if (rel != static_cast<int32_t>(rel)) return Fail("stubs out of reach");
+        if (rel != static_cast<int32_t>(rel)) {
+            FreeOwnCode(region);
+            return Fail("stubs out of reach");
+        }
+        const int32_t rel32 = static_cast<int32_t>(rel);
+        patchSites[i] = rollback::PatchSite::MakeCode(s.sites[i] + 1, &rel32, 4);
     }
-    for (int i = 0; i < 3; ++i)
-        if (!Retarget(s.sites[i], region + i * 16)) return Fail("could not patch a call");  // start-up: nothing runs yet
+    if (!rollback::SealExecMemoryOrFree(region, 64, "animpar"))
+        return Fail("could not make stubs executable");
+    if (!rollback::ApplyPatchTransaction(patchSites, region, {}, /*liveExposed=*/false, "animpar").applied)
+        return Fail("could not patch a call");
     s.installed = true;
     Log("[animpar] installed: 3 calls redirected, %d helper threads", g_helpers);
     return true;

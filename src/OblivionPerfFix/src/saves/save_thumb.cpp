@@ -59,6 +59,7 @@
 //
 // Installed at start-up (from save_bytes.cpp) only when SaveThumbnailAsync is on; then live (0 = the game's read-back).
 #include "common.h"
+#include "rollback_safe.h"
 
 #include <atomic>
 #include <cstring>
@@ -650,18 +651,17 @@ uint8_t* MakeThunk(void* target)
     const uint8_t jmpAbs[6] = {0xFF, 0x25, 0, 0, 0, 0};
     memcpy(region, jmpAbs, sizeof jmpAbs);
     memcpy(region + sizeof jmpAbs, &target, sizeof target);
-    DWORD old;
-    VirtualProtect(region, 16, PAGE_EXECUTE_READ, &old);
-    FlushInstructionCache(GetCurrentProcess(), region, 16);
+    if (!rollback::SealExecMemoryOrFree(region, 16, "savethumb")) return nullptr;
     return region;
 }
 
-bool RedirectCall(uint8_t* call, uint8_t* thunk)
+bool MakeCallSite(uint8_t* call, const uint8_t* thunk, rollback::PatchSite* out)
 {
     const int64_t rel = thunk - (call + 5);
     if (rel != static_cast<int32_t>(rel)) return false;
     const int32_t rel32 = static_cast<int32_t>(rel);
-    return WriteCode(call + 1, std::span<const uint8_t>(reinterpret_cast<const uint8_t*>(&rel32), 4));
+    *out = rollback::PatchSite::MakeCode(call + 1, &rel32, 4);
+    return out->snapshotOk;
 }
 
 uint8_t* FindIn(uint8_t* from, size_t len, const char* pattern)
@@ -733,6 +733,8 @@ bool InstallHdrRoute(uint8_t* readBackCall, uint8_t* flushThunk)
     uint8_t* const hdrLambdaThunk = why ? nullptr : MakeThunk(reinterpret_cast<void*>(&LambdaHookHdr));
     if (!why && (!thunk || !hdrLambdaThunk)) why = "no free memory near the game's code";
     if (why) {
+        if (thunk) FreeOwnCode(thunk);
+        if (hdrLambdaThunk) FreeOwnCode(hdrLambdaThunk);
         Log("[savethumb] the HDR screenshot route: %s: HDR saves keep the game's read-back", why);
         return false;
     }
@@ -746,12 +748,27 @@ bool InstallHdrRoute(uint8_t* readBackCall, uint8_t* flushThunk)
         g_lutG[v] = static_cast<uint8_t>(c >> 8);
         g_lutR[v] = static_cast<uint8_t>(c >> 16);
     }
+    rollback::PatchSite hdrSites[4]{};
+    if (!MakeCallSite(chain.directCall, hdrLambdaThunk, &hdrSites[0]) ||
+        !MakeCallSite(chain.doTaskCall, hdrLambdaThunk, &hdrSites[1]) ||
+        !MakeCallSite(chain.flushCall, flushThunk, &hdrSites[2]) ||
+        !MakeCallSite(call, thunk, &hdrSites[3])) {
+        FreeOwnCode(thunk);
+        FreeOwnCode(hdrLambdaThunk);
+        Log("[savethumb] the HDR screenshot route: a call could not be redirected: HDR saves keep the game's read-back");
+        return false;
+    }
     g_getShotHdr = reinterpret_cast<GetShotFn>(getShot);
     g_lambdaHdr = reinterpret_cast<LambdaFn>(chain.lambda);
-    if (!RedirectCall(chain.directCall, hdrLambdaThunk) || !RedirectCall(chain.doTaskCall, hdrLambdaThunk) ||
-        !RedirectCall(chain.flushCall, flushThunk) || !RedirectCall(call, thunk)) {
+    const rollback::RollbackOutcome hdrOut = rollback::ApplyPatchTransaction(
+        hdrSites, thunk, {}, /*liveExposed=*/false, "savethumb", {}, hdrLambdaThunk);
+    if (!hdrOut.applied) {
+        if (hdrOut.canClearOriginals) {
+            g_getShotHdr = nullptr;
+            g_lambdaHdr = nullptr;
+        }
         Log("[savethumb] the HDR screenshot route: a call could not be redirected: HDR saves keep the game's read-back");
-        return false;  // the read call is redirected last: without it the other three only pass through
+        return false;
     }
     g_hdrCall = call;
     Log("[savethumb] HDR screenshot route: GetViewportScreenShotHDR exe+0x%X (call exe+0x%X), lambda exe+0x%X, ToFColorSRGB exe+0x%X: installed",
@@ -1017,12 +1034,37 @@ bool InstallSaveThumbAsync(uint8_t* readBackCall, void* getViewportScreenShot)
     uint8_t* const lambdaThunk = MakeThunk(reinterpret_cast<void*>(&LambdaHook));
     uint8_t* const broadcastThunk = MakeThunk(reinterpret_cast<void*>(&BroadcastHook));
     uint8_t* const flushThunk = MakeThunk(reinterpret_cast<void*>(&FlushHook));
-    if (!lambdaThunk || !flushThunk || !broadcastThunk) return Fail("no free memory near the game's code");
+    if (!lambdaThunk || !flushThunk || !broadcastThunk) {
+        if (lambdaThunk) FreeOwnCode(lambdaThunk);
+        if (broadcastThunk) FreeOwnCode(broadcastThunk);
+        if (flushThunk) FreeOwnCode(flushThunk);
+        return Fail("no free memory near the game's code");
+    }
+    rollback::PatchSite sdrSites[4]{};
+    if (!MakeCallSite(broadcastCall, broadcastThunk, &sdrSites[0]) ||
+        !MakeCallSite(chain.directCall, lambdaThunk, &sdrSites[1]) ||
+        !MakeCallSite(doTaskCall, lambdaThunk, &sdrSites[2]) ||
+        !MakeCallSite(flush, flushThunk, &sdrSites[3])) {
+        FreeOwnCode(lambdaThunk);
+        FreeOwnCode(broadcastThunk);
+        FreeOwnCode(flushThunk);
+        return Fail("a call could not be redirected");
+    }
     g_wake = CreateEventW(nullptr, FALSE, FALSE, nullptr);
     g_done = CreateEventW(nullptr, TRUE, TRUE, nullptr);
-    if (!g_done) return Fail("no event");
+    if (!g_done) {
+        FreeOwnCode(lambdaThunk);
+        FreeOwnCode(broadcastThunk);
+        FreeOwnCode(flushThunk);
+        return Fail("no event");
+    }
     g_thread = g_wake ? CreateThread(nullptr, 0, &Worker, nullptr, 0, nullptr) : nullptr;
-    if (!g_thread) return Fail("no helper thread");
+    if (!g_thread) {
+        FreeOwnCode(lambdaThunk);
+        FreeOwnCode(broadcastThunk);
+        FreeOwnCode(flushThunk);
+        return Fail("no helper thread");
+    }
     DescribeThread(g_thread, L"OPF save thumbnail");
     g_getShot = reinterpret_cast<GetShotFn>(getShot);
     g_broadcast = reinterpret_cast<BroadcastFn>(broadcastFn);
@@ -1035,8 +1077,7 @@ bool InstallSaveThumbAsync(uint8_t* readBackCall, void* getViewportScreenShot)
     g_readbackVtable = vtable;
     g_reuseFound = SaveThumbTestReuse(static_cast<uint8_t**>(vtable)[1]);
     g_rhiGlobal = rhiGlobal;
-    if (!RedirectCall(broadcastCall, broadcastThunk) || !RedirectCall(chain.directCall, lambdaThunk) ||
-        !RedirectCall(doTaskCall, lambdaThunk) || !RedirectCall(flush, flushThunk))
+    if (!rollback::ApplyPatchTransaction(sdrSites, lambdaThunk, {}, /*liveExposed=*/false, "savethumb", {}, broadcastThunk, flushThunk).applied)
         return Fail("a call could not be redirected");
     g_installed = true;
     InstallHdrRoute(readBackCall, flushThunk);

@@ -14,6 +14,7 @@
 // Start-up only: the end site's rel32 crosses an 8-byte boundary, so it cannot be written atomically while the old-engine
 // thread may run; a late load (OBSE64 classified late) refuses with a log line.
 #include "common.h"
+#include "rollback_safe.h"
 
 #include <atomic>
 #include <cstring>
@@ -135,6 +136,22 @@ bool InstallContainerListWindow(bool beforeGameCode)
         Log("[listwin] container list window not installed: no free memory near the game's code");
         return false;
     }
+    // The end first, then the begin: a build can only open a window when its end is in place.
+    uint8_t* const sites[2] = {s.end, s.begin};
+    uint8_t* const to[2] = {thunks + 16, thunks};
+    rollback::PatchSite patchSites[2]{};
+    for (int i = 0; i < 2; ++i) {
+        const int64_t rel = to[i] - (sites[i] + 5);
+        if (rel != static_cast<int32_t>(rel)) {
+            FreeOwnCode(thunks);
+            Log("[listwin] container list window not installed: thunk out of reach");
+            return false;
+        }
+        uint8_t patch[5]{0xE8};
+        const int32_t rel32 = static_cast<int32_t>(rel);
+        memcpy(patch + 1, &rel32, 4);
+        patchSites[i] = rollback::PatchSite::MakeCode(sites[i], patch, 5);
+    }
     void* const targets[2] = {reinterpret_cast<void*>(&BeginHook), reinterpret_cast<void*>(&EndHook)};
     for (int i = 0; i < 2; ++i) {
         uint8_t* const t = thunks + 16 * i;
@@ -142,40 +159,18 @@ bool InstallContainerListWindow(bool beforeGameCode)
         memcpy(t, jmp, sizeof jmp);
         memcpy(t + 6, &targets[i], sizeof targets[i]);
     }
-    DWORD old;
-    if (!VirtualProtect(thunks, 32, PAGE_EXECUTE_READ, &old)) {
-        FreeOwnCode(thunks);
+    if (!rollback::SealExecMemoryOrFree(thunks, 32, "listwin")) {
         Log("[listwin] container list window not installed: thunk protection");
         return false;
     }
-    FlushInstructionCache(GetCurrentProcess(), thunks, 32);
     g_beginFn = reinterpret_cast<Fn4>(s.beginTarget);
     g_endFn = reinterpret_cast<Fn4>(s.endTarget);
-    // The end first, then the begin: a build can only open a window when its end is in place.
-    uint8_t* const sites[2] = {s.end, s.begin};
-    uint8_t* const to[2] = {thunks + 16, thunks};
-    uint8_t* const orig[2] = {s.endTarget, s.beginTarget};
-    for (int i = 0; i < 2; ++i) {
-        const int64_t rel = to[i] - (sites[i] + 5);
-        bool ok = rel == static_cast<int32_t>(rel);
-        if (ok) {
-            uint8_t patch[5]{0xE8};
-            const int32_t rel32 = static_cast<int32_t>(rel);
-            memcpy(patch + 1, &rel32, 4);
-            ok = WriteCode(sites[i], patch);
-        }
-        if (!ok) {
-            for (int j = 0; j < i; ++j) {  // the sites written so far back to the game's targets
-                uint8_t back[5]{0xE8};
-                const int32_t r = static_cast<int32_t>(orig[j] - (sites[j] + 5));
-                memcpy(back + 1, &r, 4);
-                WriteCode(sites[j], back);
-            }
-            FreeOwnCode(thunks);  // nothing runs them: start-up, and every site points at the game again
-            g_beginFn = g_endFn = nullptr;
-            Log("[listwin] container list window not installed: could not write a call site");
-            return false;
-        }
+    const rollback::RollbackOutcome outcome = rollback::ApplyPatchTransaction(
+        patchSites, thunks, {}, /*liveExposed=*/!beforeGameCode, "listwin");
+    if (!outcome.applied) {
+        if (outcome.canClearOriginals) g_beginFn = g_endFn = nullptr;
+        Log("[listwin] container list window not installed: could not write a call site");
+        return false;
     }
     g_thunks = thunks;
     g_installed = g_result = true;

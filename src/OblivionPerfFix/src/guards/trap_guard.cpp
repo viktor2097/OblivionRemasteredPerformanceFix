@@ -21,6 +21,7 @@
 // What it cannot see: the freed block already reused by another actor before the next physics step; the stock game
 // would call the trap on that actor too.
 #include "common.h"
+#include "rollback_safe.h"
 
 #include <algorithm>
 #include <atomic>
@@ -290,9 +291,13 @@ bool ApplyTrapTargetGuard()
         Log("[trap] crash guard already installed");
         return true;
     }
-    if (!WritePointer(slot, reinterpret_cast<void*>(&GuardedUpdate))) {
+    const rollback::PatchSite site = rollback::PatchSite::MakePointer(
+        slot, reinterpret_cast<void*>(&GuardedUpdate));
+    const rollback::RollbackOutcome ro = rollback::ApplyPatchTransaction(
+        std::span<const rollback::PatchSite>(&site, 1), nullptr, {}, CurrentLoadStage() == LoadStage::Late, "trap");
+    if (!ro.applied) {
         Log("[trap] could not write the vtable slot: crash guard not installed");
-        g_slot = nullptr;
+        if (ro.canClearOriginals) g_slot = nullptr;
         return false;
     }
     Log("[trap] trap listener update exe+0x%llX (slot exe+0x%llX), removal exe+0x%llX; nodes +0x%X, actors +0x%X/+0x%X/+0x%X, "

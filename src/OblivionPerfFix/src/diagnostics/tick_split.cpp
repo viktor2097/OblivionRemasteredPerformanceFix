@@ -28,6 +28,7 @@
 // game thread (~45-50 ns each in the self-test; +0.44 ms per frame, within the noise, in a held crowd of ~1,300 timed calls
 // per frame, 2026-10-16); the csv grows ~0.3 MB per minute and stops at 64 MB per session.
 #include "common.h"
+#include "rollback_safe.h"
 
 #include <atomic>
 #include <cstdio>
@@ -565,11 +566,14 @@ uint8_t* PrepareCall(const GameModule& game, uint8_t* call, uint8_t* slot, void*
     return target;
 }
 
-bool RedirectCall(uint8_t* call, uint8_t* slot)
+rollback::RollbackOutcome RedirectCall(uint8_t* call, uint8_t* slot, bool liveExposed)
 {
     const int64_t rel = slot - (call + 5);
     const int32_t rel32 = static_cast<int32_t>(rel);
-    return rel == rel32 && WriteCode(call + 1, std::span<const uint8_t>(reinterpret_cast<const uint8_t*>(&rel32), 4));
+    rollback::PatchSite site{};
+    if (rel == rel32) site = rollback::PatchSite::MakeCode(call + 1, &rel32, 4);
+    return rollback::ApplyPatchTransaction(
+        std::span<const rollback::PatchSite>(&site, 1), nullptr, {}, liveExposed, "ticksplit");
 }
 
 // ---- names (monitor thread) ----
@@ -858,16 +862,22 @@ bool InstallTickSplit(bool beforeGameCode, const wchar_t* dir)
         *c.orig = target;
         *c.site = base + c.at;
     }
-    DWORD old;
-    VirtualProtect(r, 256, PAGE_EXECUTE_READ, &old);
-    FlushInstructionCache(GetCurrentProcess(), r, 256);
+    if (!rollback::SealExecMemoryOrFree(r, 256, "ticksplit")) {
+        st.region = nullptr;
+        Log("[ticksplit] could not make stubs executable: not installed");
+        return false;
+    }
     // place the patches
     if (st.exec) {
         uint8_t call[6] = {0xE8, 0, 0, 0, 0, 0x90};
         const int64_t rel = r - (st.exec + 5);
         const int32_t rel32 = static_cast<int32_t>(rel);
         memcpy(call + 1, &rel32, 4);
-        if (rel != rel32 || !WriteCode(st.exec, std::span<const uint8_t>(call, 6))) {
+        rollback::PatchSite site{};
+        if (rel == rel32) site = rollback::PatchSite::MakeCode(st.exec, call, 6);
+        const rollback::RollbackOutcome ro = rollback::ApplyPatchTransaction(
+            std::span<const rollback::PatchSite>(&site, 1), nullptr, {}, /*liveExposed=*/!beforeGameCode, "ticksplit");
+        if (!ro.applied) {
             Log("[ticksplit] could not redirect the ExecuteTick call: tick functions not timed");
             st.exec = nullptr;
         }
@@ -877,15 +887,23 @@ bool InstallTickSplit(bool beforeGameCode, const wchar_t* dir)
         const int64_t rel = (r + 32) - (st.tickable + 5);
         const int32_t rel32 = static_cast<int32_t>(rel);
         memcpy(call + 1, &rel32, 4);
-        if (rel != rel32 || !WriteCode(st.tickable, std::span<const uint8_t>(call, 11))) {
+        rollback::PatchSite site{};
+        if (rel == rel32) site = rollback::PatchSite::MakeCode(st.tickable, call, 11);
+        const rollback::RollbackOutcome ro = rollback::ApplyPatchTransaction(
+            std::span<const rollback::PatchSite>(&site, 1), nullptr, {}, /*liveExposed=*/!beforeGameCode, "ticksplit");
+        if (!ro.applied) {
             Log("[ticksplit] could not redirect the tickables' Tick call: tickables not split");
             st.tickable = nullptr;
         }
     }
     for (const CallSite& c : calls)
-        if (*c.site && !RedirectCall(*c.site, r + c.slot)) {
-            Log("[ticksplit] could not redirect %s", c.what);
-            *c.site = nullptr;
+        if (*c.site) {
+            const rollback::RollbackOutcome ro = RedirectCall(*c.site, r + c.slot, /*liveExposed=*/!beforeGameCode);
+            if (!ro.applied) {
+                if (ro.canClearOriginals) *c.orig = nullptr;
+                Log("[ticksplit] could not redirect %s", c.what);
+                *c.site = nullptr;
+            }
         }
     auto place = [&](uint8_t*& site, uint8_t* stub, size_t n, const char* what) {
         if (!site) return;
@@ -894,7 +912,11 @@ bool InstallTickSplit(bool beforeGameCode, const wchar_t* dir)
         const int32_t rel32 = static_cast<int32_t>(rel);
         memcpy(code + 1, &rel32, 4);
         for (size_t i = 5; i < n; ++i) code[i] = 0x90;
-        if (rel != rel32 || !WriteCode(site, std::span<const uint8_t>(code, n))) {
+        rollback::PatchSite patchSite{};
+        if (rel == rel32) patchSite = rollback::PatchSite::MakeCode(site, code, n);
+        const rollback::RollbackOutcome ro = rollback::ApplyPatchTransaction(
+            std::span<const rollback::PatchSite>(&patchSite, 1), nullptr, {}, /*liveExposed=*/!beforeGameCode, "ticksplit");
+        if (!ro.applied) {
             Log("[ticksplit] could not redirect %s", what);
             site = nullptr;
         }

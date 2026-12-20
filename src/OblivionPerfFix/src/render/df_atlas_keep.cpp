@@ -37,6 +37,7 @@
 // Install: entry detour (an aligned 5-byte jump; the 5-byte mov [rsp+20h],rbx moved into the trampoline), start-up when the
 // key is != 0, then live: 1 keep, 0 / 2 the game's way (still logged).
 #include "common.h"
+#include "rollback_safe.h"
 
 #include <atomic>
 #include <cstring>
@@ -220,9 +221,18 @@ bool Fail(const char* why)
     return false;
 }
 
-bool Detour(uint8_t* fn, void* hook, uint8_t* region, bool beforeGameCode)
+bool Detour(uint8_t* fn, void* hook, uint8_t* region, bool beforeGameCode, bool* canClearOrigOut)
 {
-    if (memcmp(fn, kPrologue, sizeof kPrologue) != 0) return false;
+    if (canClearOrigOut) *canClearOrigOut = true;
+    if (memcmp(fn, kPrologue, sizeof kPrologue) != 0) {
+        FreeOwnCode(region);
+        return false;
+    }
+    const int64_t rel = (region + 32) - (fn + 5);
+    if (rel != static_cast<int32_t>(rel)) {
+        FreeOwnCode(region);
+        return false;
+    }
     const uint8_t jmpAbs[6] = {0xFF, 0x25, 0, 0, 0, 0};
     uint8_t* const resume = fn + sizeof kPrologue;
     memcpy(region, kPrologue, sizeof kPrologue);
@@ -230,28 +240,18 @@ bool Detour(uint8_t* fn, void* hook, uint8_t* region, bool beforeGameCode)
     memcpy(region + 11, &resume, sizeof resume);
     memcpy(region + 32, jmpAbs, sizeof jmpAbs);
     memcpy(region + 38, &hook, sizeof hook);
-    DWORD old;
-    VirtualProtect(region, 64, PAGE_EXECUTE_READ, &old);
-    FlushInstructionCache(GetCurrentProcess(), region, 64);
-    const int64_t rel = (region + 32) - (fn + 5);
-    if (rel != static_cast<int32_t>(rel)) return false;
+    if (!rollback::SealExecMemoryOrFree(region, 64, "dfatlas")) return false;
     uint8_t jmp[5] = {0xE9, 0, 0, 0, 0};
     const int32_t rel32 = static_cast<int32_t>(rel);
     memcpy(jmp + 1, &rel32, sizeof rel32);
-    const uintptr_t at = reinterpret_cast<uintptr_t>(fn);
-    if ((at & 7) + sizeof jmp <= 8) {
-        auto* q = reinterpret_cast<volatile LONG64*>(at & ~uintptr_t{7});
-        if (!CodeSiteProtect(const_cast<LONG64*>(q), 8, &old)) return false;
-        const LONG64 was = *q;
-        LONG64 now = was;
-        memcpy(reinterpret_cast<uint8_t*>(&now) + (at & 7), jmp, sizeof jmp);
-        const bool ok = InterlockedCompareExchange64(q, now, was) == was;
-        VirtualProtect(const_cast<LONG64*>(q), 8, old, &old);
-        FlushInstructionCache(GetCurrentProcess(), const_cast<LONG64*>(q), 8);
-        if (ok) RecordOwnWrite(fn, sizeof jmp);
-        return ok;
+    const rollback::RollbackOutcome outcome = rollback::CommitSingleSiteAtomic(
+        fn, kPrologue, jmp, sizeof jmp, beforeGameCode, region, {}, "dfatlas");
+    if (!outcome.applied) {
+        if (canClearOrigOut) *canClearOrigOut = outcome.canClearOriginals;
+        return false;
     }
-    return beforeGameCode && WriteCode(fn, std::span<const uint8_t>(jmp, sizeof jmp));
+    RecordOwnWrite(fn, sizeof jmp);
+    return true;
 }
 
 }  // namespace
@@ -300,9 +300,13 @@ bool InstallDfAtlasKeep(bool beforeGameCode)
         return Fail("FDistanceFieldSceneData::ResizeBrickAtlasIfNeeded not found (byte pattern; another game version?)");
     uint8_t* const region = AllocNearGame(64);
     if (!region) return Fail("no free memory near the game's code");
+    const ResizeFn prevOrig = g_original;
     g_original = reinterpret_cast<ResizeFn>(region);
-    if (!Detour(g.fn, reinterpret_cast<void*>(&Hook), region, beforeGameCode))
+    bool canClearOrig = false;
+    if (!Detour(g.fn, reinterpret_cast<void*>(&Hook), region, beforeGameCode, &canClearOrig)) {
+        if (canClearOrig) g_original = prevOrig;
         return Fail("ResizeBrickAtlasIfNeeded's first instruction changed, another mod hooks it, or the jump could not be placed");
+    }
     g_installed = true;
     Log("[dfatlas] installed: FDistanceFieldSceneData::ResizeBrickAtlasIfNeeded exe+0x%llX detoured (RegisterExternalTexture exe+0x%llX; "
         "XY %d, BrickAtlasMaxSizeZ %d, block %d bricks)",

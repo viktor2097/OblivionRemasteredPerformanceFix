@@ -27,6 +27,7 @@
 // the "flag7 then flag6" test occurs exactly once in that function's first 0x400 bytes. Any mismatch: unavailable, one
 // log line, nothing written.
 #include "common.h"
+#include "../core/rollback_safe.h"
 
 #include <atomic>
 
@@ -101,12 +102,27 @@ bool FindCreatureAnimPreload()
 
 void SetCreatureAnimPreload(bool enabled)
 {
-    if (!g_site || g_on.load() == static_cast<int>(enabled)) return;
+    if (!g_site) return;
     // One byte of an immediate, written only by this function; the old-engine thread reads it each time a creature is queued.
     const uint8_t v = enabled ? 1 : 0;
-    if (*g_site != v && !WriteCode(g_site, std::span<const uint8_t>(&v, 1))) {
-        Log("[creatureanim] VirtualProtect failed: CreatureAnimPreload not switched");
+    uint8_t cur = 0;
+    if (!rollback::SafeCopyBytes(&cur, g_site, 1) || (cur != 0 && cur != 1)) {
+        Log("[creatureanim] unexpected flag byte: CreatureAnimPreload not switched");
         return;
+    }
+    if (cur == v && g_on.load() == static_cast<int>(enabled)) return;
+    if (cur != v) {
+        const bool beforeGameCode = g_on.load() < 0 && CurrentLoadStage() != LoadStage::Late;
+        const rollback::RollbackOutcome ro = rollback::CommitSingleSiteAtomic(
+            g_site, &cur, &v, 1, beforeGameCode, nullptr, {}, "creatureanim");
+        if (!ro.applied) {
+            uint8_t after = 0;
+            if (rollback::SafeCopyBytes(&after, g_site, 1) && (after == 0 || after == 1)) {
+                g_on = static_cast<int>(after);
+            }
+            Log("[creatureanim] atomic flag-byte write failed: CreatureAnimPreload not switched");
+            return;
+        }
     }
     const bool first = g_on.exchange(enabled ? 1 : 0) < 0;
     if (enabled || !first)

@@ -23,6 +23,7 @@
 //    read from the engine's own code) are never held: the batch is submitted, then the list.
 // Only active while parallel translate is on (the monitor thread couples the two).
 #include "common.h"
+#include "rollback_safe.h"
 
 #include <atomic>
 #include <cstring>
@@ -91,10 +92,15 @@ struct State {
     void* rhi = nullptr;
     LONGLONG since = 0;  // QPC time the oldest pending list arrived
     LONGLONG qpcPerSecond = 1;
-    std::atomic<LONGLONG> maxAge{0};  // QPC ticks a list may be held back
+    std::atomic<LONGLONG> maxAge{0};       // QPC ticks held before wave 1 hits the GPU
+    std::atomic<LONGLONG> wave2MaxAge{0};  // QPC ticks held after wave 1 is already executing on the GPU
     std::atomic<int> maxAgeUs{0};
     std::atomic<int> maxLists{0};  // 0 = pass everything through
     HANDLE wake = nullptr;
+    int frameFlushes = 0;    // batches already submitted in the current frame (under g.cs)
+    int curFrameLists = 0;   // mergeable command lists seen in the current frame (under g.cs)
+    int estFrameLists = 40;  // rolling EMA of mergeable lists per frame (under g.cs)
+    int wave1Target = 20;    // adaptive wave-1 kickoff threshold: clamp(estFrameLists/2, 8, min(maxLists, 24)) (under g.cs)
     bool installed = false;
 } g;
 
@@ -103,6 +109,7 @@ thread_local int t_inSubmit = 0;  // > 0 while this thread runs a submit call we
 struct Stats {
     std::atomic<uint64_t> lists{0}, batches{0}, batchedLists{0}, alone{0}, passed{0}, payloadCalls{0};
     std::atomic<uint64_t> byCount{0}, byAge{0}, byDirect{0}, byFlush{0}, byUnmergeable{0}, byOff{0};
+    std::atomic<uint64_t> failCheck[kMaxChecks]{};
 } g_stats;
 
 uint32_t ReadU32(const uint8_t* p) { uint32_t v; memcpy(&v, p, sizeof v); return v; }
@@ -155,7 +162,10 @@ bool Mergeable(const void* cmdList)
             const uint8_t* at = (g.checks[c].onQueue ? queue : p) + g.checks[c].offset;
             uint64_t v = 0;
             memcpy(&v, at, g.checks[c].width);
-            if (v) return false;
+            if (v) {
+                g_stats.failCheck[c].fetch_add(1, std::memory_order_relaxed);
+                return false;
+            }
         }
     }
     return true;
@@ -177,6 +187,7 @@ void FlushLocked(bool flushResources, std::atomic<uint64_t>& reason)
         g_stats.batches.fetch_add(1, std::memory_order_relaxed);
         g_stats.batchedLists.fetch_add(v.num, std::memory_order_relaxed);
         reason.fetch_add(1, std::memory_order_relaxed);
+        ++g.frameFlushes;
     }
     CallSubmit(&v, flushResources);
     g.pending.clear();
@@ -211,6 +222,7 @@ void SubmitListsHook(void* rhi, const View* lists, bool flushResources)
             g_stats.alone.fetch_add(1, std::memory_order_relaxed);
             continue;
         }
+        ++g.curFrameLists;
         if (g.pending.empty()) {
             LARGE_INTEGER now;
             QueryPerformanceCounter(&now);
@@ -219,9 +231,26 @@ void SubmitListsHook(void* rhi, const View* lists, bool flushResources)
         }
         g.pending.push_back(item);
         g.pendingCount.store(static_cast<int>(g.pending.size()));
-        if (static_cast<int>(g.pending.size()) >= maxLists) FlushLocked(false, g_stats.byCount);
+        // Two-Wave Frame Batching:
+        // - Wave 1 (frameFlushes == 0): flush early on RHIThread once wave1Target lists (~50% of the frame,
+        //   clamped 8..24) arrive, so the GPU immediately starts Frame N in parallel with RHIThread recording.
+        // - Wave 2+ (frameFlushes >= 1): GPU is already busy on Wave 1; coalesce all remaining mergeable lists
+        //   up to maxLists so Present / RHIEndFrame submits them as one clean mega-batch with zero AgeThread preemption.
+        const int limit = (g.frameFlushes == 0 && g.wave1Target < maxLists) ? g.wave1Target : maxLists;
+        if (static_cast<int>(g.pending.size()) >= limit) FlushLocked(false, g_stats.byCount);
     }
-    if (flushResources) FlushLocked(true, g_stats.byFlush);
+    if (flushResources) {
+        FlushLocked(true, g_stats.byFlush);
+        if (g.curFrameLists >= 6) {
+            g.estFrameLists = (g.estFrameLists * 3 + g.curFrameLists + 2) / 4;
+            int w1 = g.estFrameLists / 2;
+            if (w1 < 8) w1 = 8;
+            if (w1 > 24) w1 = 24;
+            g.wave1Target = w1;
+        }
+        g.curFrameLists = 0;
+        g.frameFlushes = 0;
+    }
     LeaveCriticalSection(&g.cs);
 }
 
@@ -257,7 +286,8 @@ DWORD WINAPI AgeThread(LPVOID)
             if (!g.pending.empty()) {
                 LARGE_INTEGER now;
                 QueryPerformanceCounter(&now);
-                const LONGLONG age = now.QuadPart - g.since, maxAge = g.maxAge.load();
+                const LONGLONG age = now.QuadPart - g.since;
+                const LONGLONG maxAge = (g.frameFlushes == 0) ? g.maxAge.load() : g.wave2MaxAge.load();
                 if (age >= maxAge) FlushLocked(false, g_stats.byAge);
                 else wait = maxAge - age;
             }
@@ -379,9 +409,7 @@ bool InstallRdgSubmitBatching(bool rhiMayBeRunning)
     memcpy(tramp + kPrologueSize, jmpAbs, sizeof jmpAbs);
     const uint64_t back = reinterpret_cast<uint64_t>(g.submitPayloads + kPrologueSize);
     memcpy(tramp + kPrologueSize + sizeof jmpAbs, &back, sizeof back);
-    DWORD old;
-    VirtualProtect(tramp, 64, PAGE_EXECUTE_READ, &old);
-    FlushInstructionCache(GetCurrentProcess(), tramp, 64);
+    if (!rollback::SealExecMemoryOrFree(tramp, 64, "rdg")) return false;
 
     InitializeCriticalSection(&g.cs);
     g.pending.reserve(256);
@@ -391,9 +419,9 @@ bool InstallRdgSubmitBatching(bool rhiMayBeRunning)
     g.qpcPerSecond = freq.QuadPart;
     g.submit = reinterpret_cast<SubmitListsFn>(g.submitLists);
     g.payloads = reinterpret_cast<SubmitPayloadsFn>(tramp);
-    if (!g.wake) return false;
+    if (!g.wake) { FreeOwnCode(tramp); return false; }
     if (HANDLE t = CreateThread(nullptr, 0, AgeThread, nullptr, 0, nullptr)) CloseHandle(t);
-    else return false;
+    else { FreeOwnCode(tramp); return false; }
 
     // Detour: mov rax, SubmitPayloadsHook ; jmp rax ; nop   (13 bytes, replaces the prologue)
     uint8_t detour[kPrologueSize] = {0x48, 0xB8};
@@ -402,11 +430,13 @@ bool InstallRdgSubmitBatching(bool rhiMayBeRunning)
     detour[10] = 0xFF;
     detour[11] = 0xE0;
     detour[12] = 0x90;
-    if (!WriteCode(g.submitPayloads, detour)) return false;
-    if (!WritePointer(g.vtableSlot, reinterpret_cast<void*>(&SubmitListsHook))) {
-        WriteCode(g.submitPayloads, std::span<const uint8_t>(tramp, kPrologueSize));  // undo
-        return false;
-    }
+    const rollback::PatchSite sites[2] = {
+        rollback::PatchSite::MakeCode(g.submitPayloads, detour, kPrologueSize),
+        rollback::PatchSite::MakePointer(g.vtableSlot, reinterpret_cast<void*>(&SubmitListsHook)),
+    };
+    const rollback::RollbackOutcome outcome = rollback::ApplyPatchTransaction(
+        sites, tramp, {}, CurrentLoadStage() == LoadStage::Late, "rdg");
+    if (!outcome.applied) return false;
     g.installed = true;
     Log("[rdg] submit batching installed: RHISubmitCommandLists exe+0x%X (vtable slot exe+0x%X), SubmitCommands exe+0x%X, "
         "SubmitPayloads exe+0x%X, %d merge checks, Queue at +0x%X",
@@ -424,6 +454,8 @@ void SetRdgSubmitBatch(int maxLists, int maxAgeUs)
     if (maxAgeUs > 20000) maxAgeUs = 20000;
     const int previousAge = g.maxAgeUs.exchange(maxAgeUs);
     g.maxAge.store(g.qpcPerSecond * maxAgeUs / 1000000);
+    const int wave2Us = maxAgeUs < 8000 ? 8000 : maxAgeUs;
+    g.wave2MaxAge.store(g.qpcPerSecond * wave2Us / 1000000);
     const int previous = g.maxLists.exchange(maxLists);
     if (previous == maxLists && (previousAge == maxAgeUs || maxLists == 0)) return;
     if (maxLists == 0) {
@@ -432,7 +464,7 @@ void SetRdgSubmitBatch(int maxLists, int maxAgeUs)
         LeaveCriticalSection(&g.cs);
         if (previous != 0) Log("[rdg] submit batching off (one submission per command list, original behaviour)");
     } else {
-        Log("[rdg] submit batching on: up to %d command lists per submission, held back at most %d us", maxLists, maxAgeUs);
+        Log("[rdg] submit batching on (two-wave adaptive): up to %d command lists per submission, safety holdback %d/%d us", maxLists, maxAgeUs, wave2Us);
     }
 }
 
@@ -470,10 +502,10 @@ void LogRdgSubmitStats()
     }
     lastTick = tick;
     if (!any || seconds <= 0) return;
-    Log("[rdg] submissions per second over %.0f s: %.0f (batching %s): %.0f batches of %.1f command lists, %.0f lists alone, "
+    Log("[rdg] submissions per second over %.0f s: %.0f (batching %s, estLists=%d wave1=%d): %.0f batches of %.1f command lists, %.0f lists alone, "
         "%.0f straight through, %.0f from elsewhere in the RHI; batches closed by size %.0f, age %.0f, other submission %.0f, "
         "flush %.0f, unmergeable list %.0f; descriptor heap guard hits so far %llu",
-        seconds, d[1] + d[3] + d[4] + d[5], g.maxLists.load() ? "on" : "off", d[1], d[1] > 0 ? d[2] / d[1] : 0.0, d[3], d[4], d[5],
+        seconds, d[1] + d[3] + d[4] + d[5], g.maxLists.load() ? "on" : "off", g.estFrameLists, g.wave1Target, d[1], d[1] > 0 ? d[2] / d[1] : 0.0, d[3], d[4], d[5],
         d[6], d[7], d[8], d[9], d[10], DescriptorHeapGuardHits());
 }
 

@@ -6,6 +6,7 @@
 // teleport before the update. Cloth::Update retains reset precedence and consumes the request.
 // No velocity/config changes, particle corrections, or hooks in the normal simulation tick.
 #include "common.h"
+#include "rollback_safe.h"
 #include <atomic>
 #include <cstring>
 
@@ -111,16 +112,20 @@ bool InstallFrozenClothStretchFix(bool beforeGameCode)
     memcpy(stub, code, sizeof code);
     void* hook = reinterpret_cast<void*>(&UpdateHook);
     memcpy(stub + sizeof code, &hook, sizeof hook);
-    DWORD old;
-    if (!VirtualProtect(stub, 32, PAGE_EXECUTE_READ, &old)) { FreeOwnCode(stub); return Fail("trampoline protection"); }
-    FlushInstructionCache(GetCurrentProcess(), stub, 32);
     const int64_t rel = stub - (call + 5);
     if (rel != static_cast<int32_t>(rel)) { FreeOwnCode(stub); return Fail("trampoline out of reach"); }
+    if (!rollback::SealExecMemoryOrFree(stub, 32, "frozencloth")) return Fail("trampoline protection");
     uint8_t patch[5]{0xE8};
     const int32_t disp = static_cast<int32_t>(rel);
     memcpy(patch + 1, &disp, 4);
     g_original = reinterpret_cast<UpdateFn>(update);
-    if (!WriteCode(call, patch)) { FreeOwnCode(stub); return Fail("call patch failed"); }
+    const rollback::PatchSite site = rollback::PatchSite::MakeCode(call, patch, 5);
+    const rollback::RollbackOutcome outcome = rollback::ApplyPatchTransaction(
+        std::span<const rollback::PatchSite>(&site, 1), stub, {}, CurrentLoadStage() == LoadStage::Late, "frozencloth");
+    if (!outcome.applied) {
+        if (outcome.canClearOriginals) g_original = nullptr;
+        return Fail("call patch failed");
+    }
     g_call = call; g_installed = true;
     Log("[frozencloth] suspended LOD call exe+0x%X, Solver::Update exe+0x%X: installed (per-cloth teleport; reset precedence retained)",
         static_cast<unsigned>(call - game.base), static_cast<unsigned>(update - game.base));

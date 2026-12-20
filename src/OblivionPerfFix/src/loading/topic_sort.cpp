@@ -33,6 +33,7 @@
 // Key TopicSort: 0 = the game's bubble sort; 1 = the merge sort. The entry is written at start-up only (version.dll route:
 // before the game's code runs), so switching it on needs a restart; with it installed, 1 -> 0 goes back to the game's sort live.
 #include "common.h"
+#include "../core/rollback_safe.h"
 
 #include <atomic>
 
@@ -193,6 +194,9 @@ bool Patch(const Found& f, const char** why)
 {
     uint8_t* const region = AllocNearGame(64);
     if (!region) { *why = "no memory near the game's code"; return false; }
+    uint8_t* const stub = region + 32;
+    const int64_t rel = stub - (f.fn + 5);
+    if (rel != static_cast<int32_t>(rel)) { FreeOwnCode(region); *why = "out of reach"; return false; }
     // trampoline: the game's first three instructions (9 bytes, no rip-relative operand), then jmp [rip+0] -> fn + 9
     memcpy(region, f.fn, kPrologue);
     const uint8_t jmpAbs[6] = {0xFF, 0x25, 0, 0, 0, 0};
@@ -200,19 +204,13 @@ bool Patch(const Found& f, const char** why)
     uint8_t* const back = f.fn + kPrologue;
     memcpy(region + kPrologue + sizeof jmpAbs, &back, sizeof back);
     // the entry's target: jmp [rip+0] -> TopicSortEntry
-    uint8_t* const stub = region + 32;
     memcpy(stub, jmpAbs, sizeof jmpAbs);
     void* const hook = reinterpret_cast<void*>(&TopicSortEntry);
     memcpy(stub + sizeof jmpAbs, &hook, sizeof hook);
-    DWORD old;
-    if (!VirtualProtect(region, 64, PAGE_EXECUTE_READ, &old)) {
-        FreeOwnCode(region);
+    if (!rollback::SealExecMemoryOrFree(region, 64, "topicsort")) {
         *why = "could not make the stubs executable";
         return false;
     }
-    FlushInstructionCache(GetCurrentProcess(), region, 64);
-    const int64_t rel = stub - (f.fn + 5);
-    if (rel != static_cast<int32_t>(rel)) { FreeOwnCode(region); *why = "out of reach"; return false; }
     g_orig = reinterpret_cast<SortFn>(region);
     g_cmpSlot = f.cmpSlot;
     g_handler = f.handler;
@@ -222,7 +220,18 @@ bool Patch(const Found& f, const char** why)
     uint8_t bytes[5] = {0xE9};
     const int32_t rel32 = static_cast<int32_t>(rel);
     memcpy(bytes + 1, &rel32, 4);
-    if (!WriteCode(f.fn, bytes)) { *why = "could not write the entry"; return false; }
+    const rollback::PatchSite site = rollback::PatchSite::MakeCode(f.fn, bytes, sizeof bytes);
+    const rollback::RollbackOutcome ro = rollback::ApplyPatchTransaction(
+        std::span<const rollback::PatchSite>(&site, 1), region, {}, /*liveExposed=*/false, "topicsort");
+    if (!ro.applied) {
+        if (ro.canClearOriginals) {
+            g_orig = nullptr;
+            g_cmpSlot = nullptr;
+            g_handler = nullptr;
+        }
+        *why = "could not write the entry";
+        return false;
+    }
     return true;
 }
 

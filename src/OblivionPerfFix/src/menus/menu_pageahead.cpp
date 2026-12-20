@@ -66,6 +66,7 @@
 // Lab-only: MenuPageAheadIdle (0; the idle-open-menu build, user decision 1b, NOT implemented: TODO),
 // MenuPageAheadTabs (0; hand-out at tab switches), MenuPageAheadSlate (0; stage 2b, NOT implemented: needs the router hold).
 #include "common.h"
+#include "rollback_safe.h"
 
 #include <psapi.h>
 #include "idle_estimate.h"
@@ -1025,13 +1026,18 @@ bool Patch()
     memcpy(slots, &a, 8), memcpy(slots + 8, &b, 8);
     const int64_t r1 = slots - (site1 + 6), r2 = (slots + 8) - (site2 + 6);
     if (r1 != static_cast<int32_t>(r1) || r2 != static_cast<int32_t>(r2)) {
+        FreeOwnCode(slots);
         Log("[pageahead] MapPageSlateAhead: thunk slots out of reach: off for this session");
         return false;
     }
     uint8_t c1[6] = {0xFF, 0x15}, c2[6] = {0xFF, 0x15};
     const int32_t q1 = static_cast<int32_t>(r1), q2 = static_cast<int32_t>(r2);
     memcpy(c1 + 2, &q1, 4), memcpy(c2 + 2, &q2, 4);
-    if (!WriteCode(site1, std::span<const uint8_t>(c1, 6)) || !WriteCode(site2, std::span<const uint8_t>(c2, 6))) {
+    const rollback::PatchSite patchSites[2] = {
+        rollback::PatchSite::MakeCode(site1, c1, 6),
+        rollback::PatchSite::MakeCode(site2, c2, 6),
+    };
+    if (!rollback::ApplyPatchTransaction(patchSites, slots, {}, /*liveExposed=*/true, "pageahead").applied) {
         Log("[pageahead] MapPageSlateAhead: the tail could not be written: off for this session");
         return false;
     }
@@ -2875,12 +2881,14 @@ bool InstallMenuPageAhead(bool beforeGameCode, bool takeHooked, int mode)
         return false;
     }
     BuildSlot(create, kStolen, reinterpret_cast<void*>(&CreateHook), region);
-    DWORD old;
-    VirtualProtect(region, 96, PAGE_EXECUTE_READ, &old);
-    FlushInstructionCache(GetCurrentProcess(), region, 96);
     const int64_t rel = (region + 64) - (create + 5);
     if (rel != static_cast<int32_t>(rel)) {
+        FreeOwnCode(region);
         Log("[pageahead] MenuPageAhead: the trampoline is out of jump range: not installed");
+        return false;
+    }
+    if (!rollback::SealExecMemoryOrFree(region, 96, "pageahead")) {
+        Log("[pageahead] MenuPageAhead: could not make trampoline executable: not installed");
         return false;
     }
     g.orig = reinterpret_cast<CreateFn>(region);
@@ -2892,7 +2900,14 @@ bool InstallMenuPageAhead(bool beforeGameCode, bool takeHooked, int mode)
     code[0] = 0xE9;
     const int32_t rel32 = static_cast<int32_t>(rel);
     memcpy(code + 1, &rel32, 4);
-    if (!WriteCode(create, std::span<const uint8_t>(code, kStolen))) return false;
+    const rollback::PatchSite site = rollback::PatchSite::MakeCode(create, code, kStolen);
+    const rollback::RollbackOutcome outcome =
+        rollback::ApplyPatchTransaction(std::span<const rollback::PatchSite>(&site, 1), region, {}, /*liveExposed=*/false, "pageahead");
+    if (!outcome.applied) {
+        if (outcome.canClearOriginals) g.orig = nullptr;
+        Log("[pageahead] MenuPageAhead: CreateInstanceInternal could not be patched: not installed");
+        return false;
+    }
     g.installed = true;
     FindMemory(game);
     g_mode.store(mode, std::memory_order_relaxed);

@@ -24,6 +24,7 @@
 // FScene::UpdateCustomPrimitiveData's code at the first use. Any mismatch: the game's behaviour. Installed only before
 // the game's code runs; the key is live.
 #include "common.h"
+#include "rollback_safe.h"
 
 #include <atomic>
 #include <cstring>
@@ -173,16 +174,25 @@ bool InstallNpcFadeInNoRebuild(bool beforeGameCode)
     void* const hook = reinterpret_cast<void*>(&SetterHook);
     memcpy(region, jmpAbs, sizeof jmpAbs);
     memcpy(region + sizeof jmpAbs, &hook, sizeof hook);
-    DWORD old;
-    VirtualProtect(region, 16, PAGE_EXECUTE_READ, &old);
-    FlushInstructionCache(GetCurrentProcess(), region, 16);
     const int64_t rel = region - (s.setter + 5);
-    if (rel != static_cast<int32_t>(rel)) return Fail("the hook is out of reach");
+    if (rel != static_cast<int32_t>(rel)) {
+        FreeOwnCode(region);
+        return Fail("the hook is out of reach");
+    }
+    if (!rollback::SealExecMemoryOrFree(region, 16, "fadein"))
+        return Fail("could not make hook stub executable");
+    const Sites prev = g;
     g = s;
     uint8_t bytes[5] = {0xE9};
     const int32_t rel32 = static_cast<int32_t>(rel);
     memcpy(bytes + 1, &rel32, 4);
-    if (!WriteCode(g.setter, bytes)) return Fail("could not patch the setter");
+    const rollback::PatchSite site = rollback::PatchSite::MakeCode(g.setter, bytes, sizeof bytes);
+    const rollback::RollbackOutcome outcome =
+        rollback::ApplyPatchTransaction(std::span<const rollback::PatchSite>(&site, 1), region, {}, /*liveExposed=*/false, "fadein");
+    if (!outcome.applied) {
+        if (outcome.canClearOriginals) g = prev;
+        return Fail("could not patch the setter");
+    }
     g_installed = true;
     Log("[fadein] float setter exe+0x%X (component +0x%X, bool +0x%X; proxy +0x%X / +0x%X), MarkRenderStateDirty exe+0x%X, "
         "GetWorld exe+0x%X, scene world+0x%X, UpdateCustomPrimitiveData slot +0x%X: installed",

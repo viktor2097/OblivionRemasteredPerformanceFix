@@ -29,6 +29,7 @@
 // D3D12.EmitRgpFrameMarkers=1 in Engine.ini is left as it is (and its AGS markers are always passed on).
 // Live: the key is re-read every second; installed at start-up when it is not 0 (both routes: only two call sites change).
 #include "common.h"
+#include "rollback_safe.h"
 
 #include <d3d12.h>
 
@@ -196,9 +197,10 @@ bool InstallGpuPassMarkers(int mode, const wchar_t* ctlPath)
     void* const popHook = reinterpret_cast<void*>(&PopHook);
     memcpy(mem, jmpAbs, 6), memcpy(mem + 6, &pushHook, 8);
     memcpy(mem + 16, jmpAbs, 6), memcpy(mem + 22, &popHook, 8);
-    DWORD old;
-    VirtualProtect(mem, 32, PAGE_EXECUTE_READ, &old);
-    FlushInstructionCache(GetCurrentProcess(), mem, 32);
+    if (!rollback::SealExecMemoryOrFree(mem, 32, "gpucrash")) {
+        Log("[gpucrash] GpuPassMarkers: could not make stubs executable: off");
+        return false;
+    }
     auto rel = [](uint8_t* call, uint8_t* stub, int32_t* out) {
         const int64_t d = stub - (call + 5);
         *out = static_cast<int32_t>(d);
@@ -206,19 +208,19 @@ bool InstallGpuPassMarkers(int mode, const wchar_t* ctlPath)
     };
     int32_t relPush = 0, relPop = 0;
     if (!rel(s.pushCall, mem, &relPush) || !rel(s.popCall, mem + 16, &relPop)) {
+        FreeOwnCode(mem);
         Log("[gpucrash] GpuPassMarkers: stub out of reach: off");
         return false;
     }
-    if (!WriteCode(s.pushCall + 1, std::span<const uint8_t>(reinterpret_cast<const uint8_t*>(&relPush), 4))) {
-        Log("[gpucrash] GpuPassMarkers: could not patch the push call: off");
-        return false;
-    }
-    if (!WriteCode(s.popCall + 1, std::span<const uint8_t>(reinterpret_cast<const uint8_t*>(&relPop), 4))) {
-        // the push call alone: point it back at AGS
-        int32_t back = 0;
-        rel(s.pushCall, s.push, &back);
-        WriteCode(s.pushCall + 1, std::span<const uint8_t>(reinterpret_cast<const uint8_t*>(&back), 4));
-        Log("[gpucrash] GpuPassMarkers: could not patch the pop call: off");
+    const rollback::PatchSite sites[2] = {
+        rollback::PatchSite::MakeCode(s.pushCall + 1, &relPush, 4),
+        rollback::PatchSite::MakeCode(s.popCall + 1, &relPop, 4),
+    };
+    const rollback::RollbackOutcome outcome = rollback::ApplyPatchTransaction(
+        sites, mem, {}, CurrentLoadStage() == LoadStage::Late, "gpucrash");
+    if (!outcome.applied) {
+        Log("[gpucrash] GpuPassMarkers: could not patch the %s call: off",
+            outcome.failedSite == 0 ? "push" : "pop");
         return false;
     }
     g_installed = true;

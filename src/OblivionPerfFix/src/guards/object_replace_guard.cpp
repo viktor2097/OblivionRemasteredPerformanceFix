@@ -26,6 +26,7 @@
 // (%TEMP%\OblivionPerfFix-crash\OblivionPerfFix-guard-<time>.dmp; stacks, the memory they point to, the object, its slot,
 // class and outer), at most 3 per game; the public build only logs.
 #include "common.h"
+#include "rollback_safe.h"
 
 #include <intrin.h>
 
@@ -241,18 +242,19 @@ bool ApplyObjectReplaceGuard()
         return Fail("~UObjectBase differs from build 19115871");
     uint8_t* const stub = AllocNearGame(64);
     if (!stub) return Fail("no memory near the game's code");
+    uint8_t* const call = at + kSiteCall;
+    const int64_t rel = stub - (call + 8);
+    if (rel != static_cast<int32_t>(rel)) {
+        FreeOwnCode(stub);
+        return Fail("the jump is out of reach");
+    }
     // jump: jmp [rip+0]; dq ReplaceDestroy (no stack change: ReplaceDestroy returns straight to the game)
     memset(stub, 0xCC, 64);
     const uint8_t jmp[6] = {0xFF, 0x25, 0, 0, 0, 0};
     memcpy(stub, jmp, sizeof jmp);
     void* const fn = reinterpret_cast<void*>(&ReplaceDestroy);
     memcpy(stub + 6, &fn, 8);
-    DWORD old;
-    if (!VirtualProtect(stub, 64, PAGE_EXECUTE_READ, &old)) return Fail("could not make the jump executable");
-    FlushInstructionCache(GetCurrentProcess(), stub, 64);
-    uint8_t* const call = at + kSiteCall;
-    const int64_t rel = stub - (call + 8);
-    if (rel != static_cast<int32_t>(rel)) return Fail("the jump is out of reach");
+    if (!rollback::SealExecMemoryOrFree(stub, 64, "replace")) return Fail("could not make the jump executable");
     uint8_t patch[8] = {0x48, 0x8B, 0xCF, 0xE8, 0, 0, 0, 0};
     const int32_t rel32 = static_cast<int32_t>(rel);
     memcpy(patch + 4, &rel32, 4);
@@ -262,8 +264,11 @@ bool ApplyObjectReplaceGuard()
     g_objInit = RipTarget(dtors[0] + kDtorInit, 2, 7);
     g_critical = RipTarget(dtors[0] + kDtorCrit, 2, 7);
     g_stub = stub;
-    if (!WriteCode(call, patch)) {
-        g_stub = nullptr;
+    const rollback::PatchSite site = rollback::PatchSite::MakeCode(call, patch, sizeof patch);
+    const rollback::RollbackOutcome ro = rollback::ApplyPatchTransaction(
+        std::span<const rollback::PatchSite>(&site, 1), stub, {}, CurrentLoadStage() == LoadStage::Late, "replace");
+    if (!ro.applied) {
+        if (ro.canClearOriginals) g_stub = nullptr;
         return Fail("could not patch the destroy call");
     }
     g_site = at;

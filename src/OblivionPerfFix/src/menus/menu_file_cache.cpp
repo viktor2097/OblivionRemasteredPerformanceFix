@@ -30,6 +30,7 @@
 // the {len, data} block (giving operator new and checking that both of its allocations use it) are checked; the rel32 call is
 // pointed at a jump stub near the game. Any mismatch: not installed, one log line. Start-up only (the patch is not atomic).
 #include "common.h"
+#include "../core/rollback_safe.h"
 
 #include <atomic>
 #include <cstring>
@@ -266,21 +267,26 @@ bool Discover(const GameModule& game, MenuFileDiscovery* d, const char** why)
     return true;
 }
 
-bool Install(const GameModule& game, const char** why)
+bool Install(const GameModule& game, const char** why, bool liveExposed = false)
 {
     MenuFileDiscovery d{};
     if (!Discover(game, &d, why)) return false;
     uint8_t* const mem = AllocNearGame(64);
     if (!mem) { *why = "no memory near the game's code"; return false; }
+    const int64_t rel = mem - (d.call + 5);
+    if (rel != static_cast<int32_t>(rel)) {
+        FreeOwnCode(mem);
+        *why = "out of reach";
+        return false;
+    }
     const uint8_t jmpAbs[6] = {0xFF, 0x25, 0, 0, 0, 0};  // jmp [rip]; LoaderHook
     const void* const hook = reinterpret_cast<void*>(&LoaderHook);
     memcpy(mem, jmpAbs, 6);
     memcpy(mem + 6, &hook, 8);
-    DWORD old;
-    if (!VirtualProtect(mem, 64, PAGE_EXECUTE_READ, &old)) { *why = "could not make the stub executable"; return false; }
-    FlushInstructionCache(GetCurrentProcess(), mem, 64);
-    const int64_t rel = mem - (d.call + 5);
-    if (rel != static_cast<int32_t>(rel)) { *why = "out of reach"; return false; }
+    if (!rollback::SealExecMemoryOrFree(mem, 64, "menufile")) {
+        *why = "could not make the stub executable";
+        return false;
+    }
     g_loader = reinterpret_cast<LoaderFn>(d.loader);
     g_new = reinterpret_cast<NewFn>(d.opNew);
     g_site = d.call;
@@ -289,7 +295,18 @@ bool Install(const GameModule& game, const char** why)
     uint8_t b[5] = {0xE8, 0, 0, 0, 0};
     const int32_t r = static_cast<int32_t>(rel);
     memcpy(b + 1, &r, 4);
-    if (!WriteCode(d.call, std::span<const uint8_t>(b, 5))) { *why = "write failed"; return false; }
+    const rollback::PatchSite site = rollback::PatchSite::MakeCode(d.call, b, sizeof b);
+    const rollback::RollbackOutcome ro = rollback::ApplyPatchTransaction(
+        std::span<const rollback::PatchSite>(&site, 1), mem, {}, liveExposed, "menufile");
+    if (!ro.applied) {
+        if (ro.canClearOriginals) {
+            g_loader = nullptr;
+            g_new = nullptr;
+            g_site = nullptr;
+        }
+        *why = "write failed";
+        return false;
+    }
     g_installed = true;
     return true;
 }
@@ -345,7 +362,7 @@ bool InstallMenuFileCache(bool beforeGameCode, int mode)
     if (g_installed) return true;
     if (!beforeGameCode) { Log("[menufile] MenuFileCache: start-up only (loaded late here), not installed"); return false; }
     const char* why = "";
-    if (!Install(Game(), &why)) {
+    if (!Install(Game(), &why, /*liveExposed=*/!beforeGameCode)) {
         Log("[menufile] MenuFileCache: %s, not installed", why);
         return false;
     }

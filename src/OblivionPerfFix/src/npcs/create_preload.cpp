@@ -39,6 +39,7 @@
 // LoadPackageAsync(FString); the create command's form id (+0x70, its Execute's reads, inside NpcCreationPacing's create
 // Execute); Altar's create's class-rule reads (+0x58, +0x80, virtual +0x2C8). Any mismatch: not installed, one log line.
 #include "common.h"
+#include "rollback_safe.h"
 
 #include <atomic>
 #include <cmath>
@@ -506,16 +507,25 @@ bool InstallCreatePreload(bool beforeGameCode)
     memcpy(region + kN + 6, &resume, 8);
     memcpy(region + 64, jmpAbs, 6);
     memcpy(region + 64 + 6, &hook, 8);
-    DWORD old;
-    VirtualProtect(region, 96, PAGE_EXECUTE_READ, &old);
-    FlushInstructionCache(GetCurrentProcess(), region, 96);
     const int64_t rel = (region + 64) - (f.lookup + 5);
-    if (rel != static_cast<int32_t>(rel)) return false;
+    if (rel != static_cast<int32_t>(rel)) {
+        FreeOwnCode(region);
+        Log("[createpreload] CreatePreload: trampoline out of jump range, not installed");
+        return false;
+    }
+    if (!rollback::SealExecMemoryOrFree(region, 96, "createpreload")) {
+        Log("[createpreload] CreatePreload: could not make trampoline executable, not installed");
+        return false;
+    }
     uint8_t code[kN] = {0xE9, 0, 0, 0, 0, 0x90};
     const int32_t rel32 = static_cast<int32_t>(rel);
     memcpy(code + 1, &rel32, 4);
     g.origLookup = region;
-    if (!WriteCode(f.lookup, std::span<const uint8_t>(code, kN))) {
+    const rollback::PatchSite site = rollback::PatchSite::MakeCode(f.lookup, code, kN);
+    const rollback::RollbackOutcome outcome =
+        rollback::ApplyPatchTransaction(std::span<const rollback::PatchSite>(&site, 1), region, {}, /*liveExposed=*/false, "createpreload");
+    if (!outcome.applied) {
+        if (outcome.canClearOriginals) g.origLookup = nullptr;
         Log("[createpreload] CreatePreload: could not patch the form-asset lookup, not installed");
         return false;
     }

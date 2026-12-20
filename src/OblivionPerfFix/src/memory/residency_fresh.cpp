@@ -41,6 +41,7 @@
 //
 // [Fixes] ResidencyFreshNew = 0: not installed (start-up); 1: installed, then live (0 = the game's own insert at the head).
 #include "common.h"
+#include "../core/rollback_safe.h"
 
 #include <windows.h>
 #include <dxgi1_4.h>
@@ -281,19 +282,20 @@ bool Patch(uint8_t* at, const char** why)
 {
     uint8_t* const stub = AllocNearGame(16);
     if (!stub) { *why = "no memory near the game's code"; return false; }
+    const int64_t d = stub - (at + 5);
+    if (d != static_cast<int32_t>(d)) { FreeOwnCode(stub); *why = "out of reach"; return false; }
     const uint8_t jmpAbs[6] = {0xFF, 0x25, 0, 0, 0, 0};  // jmp [rip+0]; dq TrackHook
     void* const target = reinterpret_cast<void*>(&TrackHook);
     memcpy(stub, jmpAbs, sizeof jmpAbs);
     memcpy(stub + sizeof jmpAbs, &target, sizeof target);
-    DWORD old = 0;
-    if (!VirtualProtect(stub, 16, PAGE_EXECUTE_READ, &old)) { FreeOwnCode(stub); *why = "stub protection"; return false; }
-    FlushInstructionCache(GetCurrentProcess(), stub, 16);
-    const int64_t d = stub - (at + 5);
-    if (d != static_cast<int32_t>(d)) { FreeOwnCode(stub); *why = "out of reach"; return false; }
+    if (!rollback::SealExecMemoryOrFree(stub, 16, "resfresh")) { *why = "stub protection"; return false; }
     uint8_t jmp[5] = {0xE9};
     const int32_t d32 = static_cast<int32_t>(d);
     memcpy(jmp + 1, &d32, 4);
-    if (!WriteCode(at, jmp) || memcmp(at, jmp, 5) != 0) { *why = "the code write failed"; return false; }  // the stub stays
+    const rollback::PatchSite site = rollback::PatchSite::MakeCode(at, jmp, sizeof jmp);
+    const rollback::RollbackOutcome ro = rollback::ApplyPatchTransaction(
+        std::span<const rollback::PatchSite>(&site, 1), stub, {}, /*liveExposed=*/false, "resfresh");
+    if (!ro.applied) { *why = "the code write failed"; return false; }
     return true;
 }
 

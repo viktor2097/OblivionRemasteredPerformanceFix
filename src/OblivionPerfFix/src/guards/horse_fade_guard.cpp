@@ -23,6 +23,7 @@
 // OblivionThread; every path found does so). A clear made on any other thread is counted and logged, so a report would
 // show it; the check runs only when the destroyed reference is the remembered horse.
 #include "common.h"
+#include "rollback_safe.h"
 
 #include <atomic>
 #include <cstdio>
@@ -162,6 +163,57 @@ bool Discover(const GameModule& game, HorseFadeGuardInfo* d, const char** why)
     return true;
 }
 
+bool CommitHorseFadeGuard(const HorseFadeGuardInfo& d, bool liveExposed, const char** why,
+                          const rollback::RollbackOps& ops = {},
+                          rollback::RollbackOutcome* outOutcome = nullptr)
+{
+    uint8_t* const mem = AllocNearGame(64);
+    if (!mem) { *why = "no memory near the game's code"; return false; }
+    const auto freeFn = ops.freeCode ? ops.freeCode : &FreeOwnCode;
+    const int64_t rel = (mem + 32) - (d.dtor + 5);
+    if (rel != static_cast<int32_t>(rel)) {
+        (void)freeFn(mem);
+        *why = "stub out of reach";
+        return false;
+    }
+    // mem+0: trampoline (the destructor's first 5 bytes, jmp [rip] back); +32: jmp [rip] to DtorHook
+    const uint8_t jmpAbs[6] = {0xFF, 0x25, 0, 0, 0, 0};
+    uint8_t* const resume = d.dtor + kDtorEntry;
+    const void* const hook = reinterpret_cast<void*>(&DtorHook);
+    memcpy(mem, d.dtor, kDtorEntry);
+    memcpy(mem + kDtorEntry, jmpAbs, 6);
+    memcpy(mem + kDtorEntry + 6, &resume, 8);
+    memcpy(mem + 32, jmpAbs, 6);
+    memcpy(mem + 32 + 6, &hook, 8);
+    if (!rollback::SealExecMemoryOrFree(mem, 64, "horsefade", ops)) {
+        *why = "could not make the stub executable";
+        return false;
+    }
+    g_faded = reinterpret_cast<void* volatile*>(d.faded);
+    g_tramp = reinterpret_cast<DtorFn>(mem);
+    g_mem = mem;
+    g_fade = d.fade;
+    uint8_t jmp[kDtorEntry] = {0xE9};
+    const int32_t r32 = static_cast<int32_t>(rel);
+    memcpy(jmp + 1, &r32, 4);
+    const rollback::PatchSite site = rollback::PatchSite::MakeCode(d.dtor, jmp, kDtorEntry);
+    const rollback::RollbackOutcome ro = rollback::ApplyPatchTransaction(
+        std::span<const rollback::PatchSite>(&site, 1), mem, {}, liveExposed, "horsefade", ops);
+    if (outOutcome) *outOutcome = ro;
+    if (!ro.applied) {
+        if (ro.canClearOriginals) {
+            g_tramp = nullptr;
+            g_mem = nullptr;
+            g_faded = nullptr;
+            g_fade = nullptr;
+        }
+        *why = "could not patch the reference destructor";
+        return false;
+    }
+    g_dtor = d.dtor;
+    return true;
+}
+
 }  // namespace
 
 bool HorseFadeGuardDiscover(const GameModule& game, HorseFadeGuardInfo* out)
@@ -173,41 +225,16 @@ bool HorseFadeGuardDiscover(const GameModule& game, HorseFadeGuardInfo* out)
 bool ApplyHorseFadeGuard()
 {
     const GameModule& game = Game();
-    if (g_tramp) { Log("[horsefade] crash guard already installed"); return true; }
+    if (g_dtor) { Log("[horsefade] crash guard already installed"); return true; }
     HorseFadeGuardInfo d{};
     const char* why = "";
     // The destructor's pattern starts with its own first 5 bytes (the ones the entry jump replaces), so another program's
     // hook there already fails the search ("not found"); no separate foreign-jump check is needed.
     if (!Discover(game, &d, &why)) { Log("[horsefade] %s: crash guard not installed", why); return false; }
-    uint8_t* const mem = AllocNearGame(64);
-    if (!mem) { Log("[horsefade] no memory near the game's code: crash guard not installed"); return false; }
-    // mem+0: trampoline (the destructor's first 5 bytes, jmp [rip] back); +32: jmp [rip] to DtorHook
-    const uint8_t jmpAbs[6] = {0xFF, 0x25, 0, 0, 0, 0};
-    uint8_t* const resume = d.dtor + kDtorEntry;
-    const void* const hook = reinterpret_cast<void*>(&DtorHook);
-    memcpy(mem, d.dtor, kDtorEntry);
-    memcpy(mem + kDtorEntry, jmpAbs, 6);
-    memcpy(mem + kDtorEntry + 6, &resume, 8);
-    memcpy(mem + 32, jmpAbs, 6);
-    memcpy(mem + 32 + 6, &hook, 8);
-    DWORD old;
-    if (!VirtualProtect(mem, 64, PAGE_EXECUTE_READ, &old)) { Log("[horsefade] could not make the stub executable: crash guard not installed"); return false; }
-    FlushInstructionCache(GetCurrentProcess(), mem, 64);
-    const int64_t rel = (mem + 32) - (d.dtor + 5);
-    if (rel != static_cast<int32_t>(rel)) { Log("[horsefade] stub out of reach: crash guard not installed"); return false; }
-    g_faded = reinterpret_cast<void* volatile*>(d.faded);
-    g_tramp = reinterpret_cast<DtorFn>(mem);
-    g_mem = mem;
-    g_fade = d.fade;
-    uint8_t jmp[kDtorEntry] = {0xE9};
-    const int32_t r32 = static_cast<int32_t>(rel);
-    memcpy(jmp + 1, &r32, 4);
-    if (!WriteCode(d.dtor, std::span<const uint8_t>(jmp, kDtorEntry))) {
-        g_tramp = nullptr;
-        Log("[horsefade] could not patch the reference destructor: crash guard not installed");
+    if (!CommitHorseFadeGuard(d, CurrentLoadStage() == LoadStage::Late, &why)) {
+        Log("[horsefade] %s: crash guard not installed", why);
         return false;
     }
-    g_dtor = d.dtor;
     Log("[horsefade] camera fade exe+0x%llX (faded-horse pointer exe+0x%llX, alpha update exe+0x%llX), reference destructor "
         "exe+0x%llX (TESObjectREFR vtable exe+0x%llX): crash guard installed",
         static_cast<unsigned long long>(d.fade - game.base),
@@ -251,5 +278,215 @@ void HorseFadeGuardTestRedirect(void** faded, void* fakeDtor)
 }
 
 void HorseFadeGuardTestOnOt(int onOt) { g_testOt = onOt < 0 ? 0 : (onOt ? 1 : 2); }
+
+const char* HorseFadeGuardTestRollback()
+{
+    void* volatile* const savedFaded = g_faded;
+    const DtorFn savedTramp = g_tramp;
+    uint8_t* const savedDtor = g_dtor;
+    uint8_t* const savedFade = g_fade;
+    uint8_t* const savedMem = g_mem;
+    const bool savedEnabled = g_enabled.load();
+    const uint64_t savedCleared = g_cleared.load();
+    const uint64_t savedOffOt = g_offOt.load();
+    const int savedTestOt = g_testOt.load();
+
+    struct Mock {
+        bool failProtect = false;
+        bool failFlush = false;
+        bool failRestore = false;
+        size_t partialBytes = kDtorEntry;
+        int writeCalls = 0;
+        int freeCalls = 0;
+        int tornCalls = 0;
+    };
+    static Mock* s_m = nullptr;
+    auto protFn = +[](void* addr, size_t size, DWORD prot, DWORD* old) -> BOOL {
+        if (s_m && s_m->failProtect) return FALSE;
+        return VirtualProtect(addr, size, prot, old);
+    };
+    auto flushFn = +[](HANDLE proc, const void* addr, size_t size) -> BOOL {
+        if (s_m && s_m->failFlush) return FALSE;
+        return FlushInstructionCache(proc, addr, size);
+    };
+    auto freeFn = +[](void* base) -> BOOL {
+        if (s_m) ++s_m->freeCalls;
+        return FreeOwnCode(base);
+    };
+    auto tornFn = +[](const char*, const void*, size_t, void*) {
+        if (s_m) ++s_m->tornCalls;
+    };
+    auto writeFn = +[](void* at, std::span<const uint8_t> bytes) -> bool {
+        const int n = s_m ? ++s_m->writeCalls : 0;
+        if (n == 1) {
+            const size_t copyN = s_m && s_m->partialBytes < bytes.size() ? s_m->partialBytes : bytes.size();
+            DWORD old = 0;
+            if (!VirtualProtect(at, bytes.size(), PAGE_EXECUTE_READWRITE, &old)) return false;
+            memcpy(at, bytes.data(), copyN);
+            (void)VirtualProtect(at, bytes.size(), old, &old);
+            (void)FlushInstructionCache(GetCurrentProcess(), at, bytes.size());
+            return false;  // simulate write landed followed by failed protect/flush
+        }
+        if (s_m && s_m->failRestore) return false;
+        DWORD old = 0;
+        if (!VirtualProtect(at, bytes.size(), PAGE_EXECUTE_READWRITE, &old)) return false;
+        memcpy(at, bytes.data(), bytes.size());
+        const BOOL protOk = VirtualProtect(at, bytes.size(), old, &old);
+        const BOOL flushOk = FlushInstructionCache(GetCurrentProcess(), at, bytes.size());
+        return protOk != FALSE && flushOk != FALSE;
+    };
+
+    uint8_t* const fakeDtor = AllocNearGame(4096);
+    if (!fakeDtor) return "horsefade rollback: alloc failed";
+    // mov [rsp+8], rbx (5 bytes); mov rax, rcx; ret
+    static constexpr uint8_t kFakeCode[] = {0x48, 0x89, 0x5C, 0x24, 0x08, 0x48, 0x89, 0xC8, 0xC3};
+    void* fakeFadedSlot = nullptr;
+    HorseFadeGuardInfo d{};
+    d.fade = fakeDtor + 64;
+    d.faded = &fakeFadedSlot;
+    d.dtor = fakeDtor;
+
+    auto resetFakeCode = [&]() {
+        DWORD old = 0;
+        if (!VirtualProtect(fakeDtor, 4096, PAGE_READWRITE, &old)) return false;
+        memcpy(fakeDtor, kFakeCode, sizeof kFakeCode);
+        return rollback::SealExecMemory(fakeDtor, 4096);
+    };
+
+    const char* fail = nullptr;
+    const char* why = "";
+
+    // (a) Completed 5-byte write + failed protect/flush + restore succeeds -> restores code, frees stub, clears g_tramp.
+    if (!resetFakeCode()) {
+        fail = "horsefade rollback clean: seal fake target failed";
+    } else {
+        g_tramp = nullptr;
+        g_mem = nullptr;
+        g_dtor = nullptr;
+        g_faded = nullptr;
+        Mock m{};
+        m.partialBytes = kDtorEntry;
+        m.failRestore = false;
+        s_m = &m;
+        rollback::RollbackOps ops{};
+        ops.writeCode = writeFn;
+        ops.freeCode = freeFn;
+        ops.onTornInstruction = tornFn;
+        rollback::RollbackOutcome ro{};
+        const bool ok = CommitHorseFadeGuard(d, /*liveExposed=*/false, &why, ops, &ro);
+        s_m = nullptr;
+        if (ok || !ro.allRestored || !ro.codeFreed || !ro.canClearOriginals || m.writeCalls != 2 || m.freeCalls != 1 ||
+            m.tornCalls != 0 || g_tramp != nullptr || g_mem != nullptr || g_dtor != nullptr ||
+            memcmp(fakeDtor, kFakeCode, kDtorEntry) != 0) {
+            fail = "horsefade rollback clean: expected restored code, freed stub, and cleared g_tramp";
+        }
+    }
+
+    // (b) Completed 5-byte write + failed protect/flush + restore fails -> retains stub and g_tramp non-null and callable.
+    if (!fail) {
+        if (!resetFakeCode()) {
+            fail = "horsefade rollback retained: seal fake target failed";
+        } else {
+            g_tramp = nullptr;
+            g_mem = nullptr;
+            g_dtor = nullptr;
+            g_faded = nullptr;
+            g_enabled.store(true);
+            g_testOt.store(1);
+            Mock m{};
+            m.partialBytes = kDtorEntry;
+            m.failRestore = true;
+            s_m = &m;
+            rollback::RollbackOps ops{};
+            ops.writeCode = writeFn;
+            ops.freeCode = freeFn;
+            ops.onTornInstruction = tornFn;
+            rollback::RollbackOutcome ro{};
+            const bool ok = CommitHorseFadeGuard(d, /*liveExposed=*/false, &why, ops, &ro);
+            s_m = nullptr;
+            uint8_t* const retainedMem = g_mem;
+            if (ok || ro.allRestored || ro.codeFreed || ro.canClearOriginals || ro.tornInstruction || m.tornCalls != 0 ||
+                m.freeCalls != 0 || !g_tramp || !retainedMem || g_dtor != nullptr) {
+                fail = "horsefade rollback retained: expected stub and g_tramp preserved after failed restore";
+            } else {
+                uint64_t dummyHorse = 0;
+                fakeFadedSlot = &dummyHorse;
+                void* const res = reinterpret_cast<DtorFn>(fakeDtor)(&dummyHorse, nullptr, nullptr, nullptr);
+                if (res != &dummyHorse || fakeFadedSlot != nullptr) {
+                    fail = "horsefade rollback retained: surviving detour did not execute and forward through g_tramp";
+                }
+            }
+            if (retainedMem) FreeOwnCode(retainedMem);
+        }
+    }
+
+    // (c) Partial 3-byte write + failed restore -> triggers onTornInstruction and retains stub/g_tramp.
+    if (!fail) {
+        if (!resetFakeCode()) {
+            fail = "horsefade rollback torn: seal fake target failed";
+        } else {
+            g_tramp = nullptr;
+            g_mem = nullptr;
+            g_dtor = nullptr;
+            g_faded = nullptr;
+            Mock m{};
+            m.partialBytes = 3;
+            m.failRestore = true;
+            s_m = &m;
+            rollback::RollbackOps ops{};
+            ops.writeCode = writeFn;
+            ops.freeCode = freeFn;
+            ops.onTornInstruction = tornFn;
+            rollback::RollbackOutcome ro{};
+            const bool ok = CommitHorseFadeGuard(d, /*liveExposed=*/false, &why, ops, &ro);
+            s_m = nullptr;
+            uint8_t* const retainedMem = g_mem;
+            if (ok || ro.allRestored || !ro.tornInstruction || m.tornCalls != 1 || m.freeCalls != 0 ||
+                !g_tramp || !retainedMem) {
+                fail = "horsefade rollback torn: partial write with failed restore must invoke onTornInstruction and retain stub";
+            }
+            if (retainedMem) FreeOwnCode(retainedMem);
+        }
+    }
+
+    // (d) SealExecMemoryOrFree failure (protectMem / flushCache) aborts before any target write and frees stub.
+    for (int mode = 0; mode < 2 && !fail; ++mode) {
+        if (!resetFakeCode()) {
+            fail = "horsefade rollback seal: seal fake target failed";
+            break;
+        }
+        g_tramp = nullptr;
+        g_mem = nullptr;
+        g_dtor = nullptr;
+        g_faded = nullptr;
+        Mock m{};
+        m.failProtect = (mode == 0);
+        m.failFlush = (mode == 1);
+        s_m = &m;
+        rollback::RollbackOps ops{};
+        ops.protectMem = protFn;
+        ops.flushCache = flushFn;
+        ops.freeCode = freeFn;
+        ops.writeCode = writeFn;
+        const bool ok = CommitHorseFadeGuard(d, /*liveExposed=*/false, &why, ops);
+        s_m = nullptr;
+        if (ok || m.writeCalls != 0 || m.freeCalls != 1 || g_tramp != nullptr ||
+            memcmp(fakeDtor, kFakeCode, kDtorEntry) != 0) {
+            fail = "horsefade rollback seal: RX/flush failure must abort before EXE write and free stub";
+        }
+    }
+
+    FreeOwnCode(fakeDtor);
+    g_faded = savedFaded;
+    g_tramp = savedTramp;
+    g_dtor = savedDtor;
+    g_fade = savedFade;
+    g_mem = savedMem;
+    g_enabled.store(savedEnabled);
+    g_cleared.store(savedCleared);
+    g_offOt.store(savedOffOt);
+    g_testOt.store(savedTestOt);
+    return fail;
+}
 
 }  // namespace opf

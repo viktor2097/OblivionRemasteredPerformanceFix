@@ -46,6 +46,7 @@
 // Self-check: with the key at 1, every 64th skipped trace still runs the game's function and compares; a difference turns
 // the gate off for the rest of the session with one log line (never seen: that is what WaterLineGate=2 measures).
 #include "common.h"
+#include "rollback_safe.h"
 
 #include <atomic>
 #include <cmath>
@@ -364,6 +365,12 @@ uint8_t* Detour(uint8_t* site, size_t prologue, void* hook)
 {
     uint8_t* const region = AllocNearGame(64);
     if (!region) { Log("[waterline] no memory near the game's code"); return nullptr; }
+    const int64_t rel = region - (site + 5);
+    if (rel != static_cast<int32_t>(rel)) {
+        FreeOwnCode(region);
+        Log("[waterline] trampoline out of reach");
+        return nullptr;
+    }
     const uint8_t jmpAbs[6] = {0xFF, 0x25, 0, 0, 0, 0};
     memcpy(region, jmpAbs, sizeof jmpAbs);
     memcpy(region + sizeof jmpAbs, &hook, sizeof hook);
@@ -372,16 +379,11 @@ uint8_t* Detour(uint8_t* site, size_t prologue, void* hook)
     memcpy(tramp + prologue, jmpAbs, sizeof jmpAbs);
     uint8_t* const back = site + prologue;
     memcpy(tramp + prologue + sizeof jmpAbs, &back, sizeof back);
-    DWORD old;
-    if (!VirtualProtect(region, 64, PAGE_EXECUTE_READ, &old)) {
-        FreeOwnCode(region);
+    if (!rollback::SealExecMemoryOrFree(region, 64, "waterline")) {
         Log("[waterline] could not make the trampoline executable");
         return nullptr;
     }
-    FlushInstructionCache(GetCurrentProcess(), region, 64);
-    const int64_t rel = region - (site + 5);
-    if (rel != static_cast<int32_t>(rel)) { FreeOwnCode(region); Log("[waterline] trampoline out of reach"); return nullptr; }
-    return tramp;
+    return region;
 }
 
 uint64_t g_statFrame = 0;
@@ -422,15 +424,27 @@ bool InstallWaterLineGate(bool beforeGameCode)
     }
     char hook[160];
     if (const char* d = ForeignHookOverlap(site, 5, hook, sizeof hook)) { Log("[waterline] %s: not installed", d); return false; }
-    uint8_t* const tramp = Detour(site, kPrologue, reinterpret_cast<void*>(&Hook));
-    if (!tramp) { Log("[waterline] WaterLineGate not installed"); return false; }
+    uint8_t* const region = Detour(site, kPrologue, reinterpret_cast<void*>(&Hook));
+    if (!region) { Log("[waterline] WaterLineGate not installed"); return false; }
+    uint8_t* const tramp = region + 16;
     s.orig = reinterpret_cast<FindFn>(tramp);
     s.objArray = objArray;
     s.pending = hf.pending;
     uint8_t bytes[5] = {0xE9};
-    const int32_t rel32 = static_cast<int32_t>((tramp - 16) - (site + 5));
+    const int32_t rel32 = static_cast<int32_t>(region - (site + 5));
     memcpy(bytes + 1, &rel32, 4);
-    if (!WriteCode(site, bytes)) { Log("[waterline] could not patch FindWaterLine: WaterLineGate not installed"); return false; }
+    const rollback::PatchSite patchSite = rollback::PatchSite::MakeCode(site, bytes, sizeof bytes);
+    const rollback::RollbackOutcome ro = rollback::ApplyPatchTransaction(
+        std::span<const rollback::PatchSite>(&patchSite, 1), region, {}, /*liveExposed=*/!beforeGameCode, "waterline");
+    if (!ro.applied) {
+        if (ro.canClearOriginals) {
+            s.orig = nullptr;
+            s.objArray = nullptr;
+            s.pending = 0;
+        }
+        Log("[waterline] could not patch FindWaterLine: WaterLineGate not installed");
+        return false;
+    }
     s.installed = true;
     g_statFrame = NpcPacingFrame();
     Log("[waterline] FindWaterLine exe+0x%X hooked (WaterLineGate installed, live; CurrentLevelPendingVisibility +0x%X)",

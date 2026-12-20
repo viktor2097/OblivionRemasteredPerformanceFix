@@ -91,6 +91,7 @@
 // nearer the player are left to stock).
 // The log tag is [bodyspread].
 #include "common.h"
+#include "rollback_safe.h"
 
 #include <algorithm>
 #include <atomic>
@@ -98,6 +99,7 @@
 #include <cstdio>
 #include <cstring>
 #include <deque>
+#include <new>
 #include <string>
 #include <vector>
 
@@ -244,9 +246,13 @@ struct Batch {
     double box[6] = {};  // the component's bounds box at queue time (min xyz, max xyz; UE units)
     bool hasBox = false;
 };
+static_assert(std::is_nothrow_move_constructible_v<Batch> && std::is_nothrow_move_assignable_v<Batch>,
+              "Batch must be nothrow-movable for exception-safe linear partition");
 
 SRWLOCK g_lock = SRWLOCK_INIT;
-std::deque<Batch> g_q;  // under g_lock
+std::deque<Batch> g_q;             // under g_lock
+std::vector<uint8_t> g_partFlags;  // under g_lock: reusable dead flags for DrainQuota's O(N) stable partition
+std::vector<Batch> g_partLive;     // under g_lock: reusable live scratch for DrainQuota's O(N) stable partition
 size_t g_pending = 0;   // under g_lock
 uint64_t g_frame = 0;   // game thread: frame starts (a batch's age is counted in these)
 uint64_t g_drains = 0;  // game thread: drain points
@@ -1265,13 +1271,12 @@ void UseFound(const Found& f)
     g_frozenOff = f.frozen;
 }
 
-bool Install(const GameModule& game, const char** why)
+bool CommitInstall(const Found& f, bool liveExposed, const char** why, const rollback::RollbackOps& ops = {})
 {
-    Found f;
-    if (!Discover(game, &f, why)) return false;
     constexpr size_t kStub = 16;
     uint8_t* const mem = AllocNearGame(3 * kStub);
     if (!mem) { *why = "no memory near the game's code"; return false; }
+    const auto freeFn = ops.freeCode ? ops.freeCode : &FreeOwnCode;
     const uint8_t jmpAbs[6] = {0xFF, 0x25, 0, 0, 0, 0};
     const void* const hooks[3] = {reinterpret_cast<void*>(&ClearHook), reinterpret_cast<void*>(&UnregHook),
                                   reinterpret_cast<void*>(&DestroySolverHook)};
@@ -1281,33 +1286,80 @@ bool Install(const GameModule& game, const char** why)
         memcpy(mem + i * kStub, jmpAbs, 6);
         memcpy(mem + i * kStub + 6, &hooks[i], 8);
         const int64_t d = (mem + i * kStub) - (sites[i] + 5);
-        if (d != static_cast<int32_t>(d)) { *why = "stub out of reach"; return false; }
+        if (d != static_cast<int32_t>(d)) {
+            (void)freeFn(mem);
+            *why = "stub out of reach";
+            return false;
+        }
         rel[i] = static_cast<int32_t>(d);
     }
-    DWORD old;
-    VirtualProtect(mem, 3 * kStub, PAGE_EXECUTE_READ, &old);
-    FlushInstructionCache(GetCurrentProcess(), mem, 3 * kStub);
+    if (!rollback::SealExecMemoryOrFree(mem, 3 * kStub, "bodyspread", ops)) {
+        *why = "could not make stubs executable";
+        return false;
+    }
     UseFound(f);
     g_found = f;
     // the query filter first: without it nothing else is patched (the 1.3.0-beta bug was the spread without it)
-    if (!WritePointer(f.filterSlot, reinterpret_cast<void*>(&PreFilterHook)) ||
-        !WritePointer(f.filterSlotPT, reinterpret_cast<void*>(&PreFilterHookPT))) {  // a wrapper already written stays: nothing is hidden
+    const rollback::PatchSite filterSites[2] = {
+        rollback::PatchSite::MakePointer(f.filterSlot, reinterpret_cast<void*>(&PreFilterHook)),
+        rollback::PatchSite::MakePointer(f.filterSlotPT, reinterpret_cast<void*>(&PreFilterHookPT)),
+    };
+    const rollback::RollbackOutcome filterRo = rollback::ApplyPatchTransaction(
+        filterSites, nullptr, {}, liveExposed, "bodyspread-filter", ops);
+    if (!filterRo.applied) {
+        // No code site has been patched to point at mem yet, so releasing mem here is safe.
+        (void)freeFn(mem);
+        if (filterRo.canClearOriginals) {
+            g_origPreFilter = nullptr;
+            g_origPreFilterPT = nullptr;
+        }
         *why = "could not wrap the query filter's PreFilter slots";
         return false;
     }
     g_filterOn = true;
     // order: the scene destructor and solver wrappers and the removal flag first, the clear hook (which queues) last
-    if (f.sceneSlot && !WritePointer(f.sceneSlot, reinterpret_cast<void*>(&SceneDeleteHook))) {
-        g_sceneSlot = nullptr;
-        g_sceneDel = nullptr;
-        g_found.sceneSlot = nullptr;
-        Log("[bodyspread] could not wrap the physics scene's destructor slot: a dying scene's queued bodies are dropped (fallback)");
+    if (f.sceneSlot) {
+        const rollback::PatchSite sceneSite =
+            rollback::PatchSite::MakePointer(f.sceneSlot, reinterpret_cast<void*>(&SceneDeleteHook));
+        const rollback::RollbackOutcome sceneRo = rollback::ApplyPatchTransaction(
+            std::span<const rollback::PatchSite>(&sceneSite, 1), nullptr, {}, liveExposed, "bodyspread-scene", ops);
+        if (!sceneRo.applied) {
+            if (sceneRo.canClearOriginals) {
+                g_sceneSlot = nullptr;
+                g_sceneDel = nullptr;
+                g_found.sceneSlot = nullptr;
+            }
+            Log("[bodyspread] could not wrap the physics scene's destructor slot: a dying scene's queued bodies are dropped (fallback)");
+        }
     }
-    if (!WriteCode(sites[2] + 1, std::span<const uint8_t>(reinterpret_cast<const uint8_t*>(&rel[2]), 4))) { *why = "could not patch DestroySolver's call"; return false; }
-    if (!WriteCode(sites[1] + 1, std::span<const uint8_t>(reinterpret_cast<const uint8_t*>(&rel[1]), 4))) { *why = "could not patch the unregister call"; return false; }
     g_unregStub = mem + kStub;  // StreamOutEndPlaySlice chains its own call-site stub onto this one
-    if (!WriteCode(sites[0] + 1, std::span<const uint8_t>(reinterpret_cast<const uint8_t*>(&rel[0]), 4))) { *why = "could not patch the clear call"; return false; }
+    const rollback::PatchSite codeSites[3] = {
+        rollback::PatchSite::MakeCode(sites[2] + 1, &rel[2], 4),
+        rollback::PatchSite::MakeCode(sites[1] + 1, &rel[1], 4),
+        rollback::PatchSite::MakeCode(sites[0] + 1, &rel[0], 4),
+    };
+    const rollback::RollbackOutcome codeRo = rollback::ApplyPatchTransaction(
+        codeSites, mem, {}, liveExposed, "bodyspread", ops);
+    if (!codeRo.applied) {
+        if (codeRo.canClearOriginals) {
+            g_unregStub = nullptr;
+        }
+        static const char* const kReasons[3] = {
+            "could not patch DestroySolver's call",
+            "could not patch the unregister call",
+            "could not patch the clear call",
+        };
+        *why = codeRo.failedSite < 3 ? kReasons[codeRo.failedSite] : "could not patch the call sites";
+        return false;
+    }
     return true;
+}
+
+bool Install(const GameModule& game, bool liveExposed, const char** why)
+{
+    Found f;
+    if (!Discover(game, &f, why)) return false;
+    return CommitInstall(f, liveExposed, why);
 }
 
 }  // namespace
@@ -1334,7 +1386,7 @@ bool InstallBodyRemovalSpread(bool beforeGameCode, int key, int perFrame, int ma
     QueryPerformanceFrequency(&fq);
     g_qpcMs = 1000.0 / static_cast<double>(fq.QuadPart);
     const char* why = "";
-    if (!Install(game, &why)) {
+    if (!Install(game, /*liveExposed=*/!beforeGameCode, &why)) {
         Log("[bodyspread] BodyRemovalSpread: %s: off", why);
         return false;
     }
@@ -1393,6 +1445,90 @@ void BodySpreadFrame()
     }
 }
 
+struct PartitionResult {
+    uint64_t oldest = 0;
+    size_t deadBodies = 0;
+    bool fellBack = false;  // true if scratch reserve failed and the deque was left intact without reordering
+};
+
+// O(N) linear stable partition of dead batches (whose weak owner no longer matches b.comp) ahead of live/exhausted batches.
+// Calls weakGet at most once per eligible batch (skipping b.next >= b.bodies.size()) in original deque order, preserves
+// stable order in both dead and live groups, and reserves scratch capacity BEFORE mutating `q` (leaving `q` intact on
+// std::bad_alloc). `testFailAlloc`: self-test only (0 normal, 1 simulate flag-reserve OOM, 2 simulate live-reserve OOM).
+static PartitionResult PartitionDeadBatches(std::deque<Batch>& q, uint64_t curFrame, WeakGetFn weakGet, uint32_t weakOff,
+                                            std::vector<uint8_t>& flags, std::vector<Batch>& liveScratch, int testFailAlloc = 0)
+{
+    PartitionResult r{curFrame, 0, false};
+    const size_t n = q.size();
+    if (n == 0) return r;
+
+    flags.clear();
+    try {
+        if (testFailAlloc == 1) throw std::bad_alloc();
+        if (flags.capacity() < n) flags.reserve(n);
+        flags.resize(n);
+    } catch (const std::bad_alloc&) {
+        flags.clear();
+        for (size_t i = 0; i < n; ++i) r.oldest = std::min(r.oldest, q[i].frame);
+        r.fellBack = true;
+        return r;
+    }
+
+    size_t dead = 0;
+    size_t firstLive = n;
+    size_t lastDead = 0;
+    for (size_t i = 0; i < n; ++i) {
+        const Batch& b = q[i];
+        r.oldest = std::min(r.oldest, b.frame);
+        const bool isDead = b.next < b.bodies.size() && weakGet(b.bodies[b.next] + weakOff) != b.comp;
+        flags[i] = isDead ? 1u : 0u;
+        if (isDead) {
+            r.deadBodies += b.bodies.size() - b.next;
+            ++dead;
+            lastDead = i;
+        } else if (firstLive == n) {
+            firstLive = i;
+        }
+    }
+
+    // Fast path: already stably partitioned (all live, all dead, or every dead batch already precedes every live one).
+    if (dead == 0 || firstLive > lastDead) {
+        flags.clear();
+        return r;
+    }
+
+    // Reserve live scratch BEFORE mutating `q`; Batch is nothrow-movable, so the move-partition below cannot throw.
+    const size_t liveInRange = (lastDead + 1) - dead;
+    liveScratch.clear();
+    try {
+        if (testFailAlloc == 2) throw std::bad_alloc();
+        if (liveScratch.capacity() < liveInRange) liveScratch.reserve(liveInRange);
+    } catch (const std::bad_alloc&) {
+        flags.clear();
+        liveScratch.clear();
+        size_t leadingDeadBodies = 0;
+        for (size_t i = 0; i < firstLive; ++i) leadingDeadBodies += q[i].bodies.size() - q[i].next;
+        r.deadBodies = leadingDeadBodies;
+        r.fellBack = true;
+        return r;
+    }
+
+    size_t writeDead = firstLive;
+    for (size_t i = firstLive; i <= lastDead; ++i) {
+        if (flags[i]) {
+            q[writeDead++] = std::move(q[i]);
+        } else {
+            liveScratch.push_back(std::move(q[i]));
+        }
+    }
+    for (size_t j = 0; j < liveScratch.size(); ++j) {
+        q[writeDead + j] = std::move(liveScratch[j]);
+    }
+    liveScratch.clear();
+    flags.clear();
+    return r;
+}
+
 // The frame's quota: batches whose component was garbage-collected first (their bodies' weak owner reads null: no reason
 // to keep them), then the oldest; at least BodyRemovalSpreadPerFrame, more when needed so that no batch waits longer than
 // BodyRemovalSpreadMaxFrames frames.
@@ -1402,25 +1538,12 @@ static void DrainQuota(bool atStart)
     ++g_drains;
     AcquireSRWLockExclusive(&g_lock);
     if (!g_q.empty()) {
-        uint64_t oldest = g_frame;
-        size_t dead = 0, deadBodies = 0;
-        for (size_t i = 0; i < g_q.size(); ++i) {
-            Batch& b = g_q[i];
-            oldest = std::min(oldest, b.frame);
-            if (b.next >= b.bodies.size() || g_weakGet(b.bodies[b.next] + g_weakOff) == b.comp) continue;
-            if (i != dead) {  // move it in front of the live ones (keeping both groups' order)
-                Batch moved = std::move(g_q[i]);
-                g_q.erase(g_q.begin() + static_cast<std::ptrdiff_t>(i));
-                g_q.insert(g_q.begin() + static_cast<std::ptrdiff_t>(dead), std::move(moved));
-            }
-            deadBodies += g_q[dead].bodies.size() - g_q[dead].next;
-            ++dead;
-        }
-        const uint64_t age = g_frame - oldest;
+        const PartitionResult pr = PartitionDeadBatches(g_q, g_frame, g_weakGet, g_weakOff, g_partFlags, g_partLive);
+        const uint64_t age = g_frame - pr.oldest;
         s.maxAge.max(age);
         const int64_t left = std::max<int64_t>(1, static_cast<int64_t>(g_maxFrames.load(std::memory_order_relaxed)) - static_cast<int64_t>(age));
         const int64_t q = std::max<int64_t>(g_perFrame.load(std::memory_order_relaxed), (static_cast<int64_t>(g_pending) + left - 1) / left);
-        g_fForced += std::min(DrainLocked(static_cast<size_t>(q)), deadBodies);
+        g_fForced += std::min(DrainLocked(static_cast<size_t>(q)), pr.deadBodies);
     }
     ReleaseSRWLockExclusive(&g_lock);
 }
@@ -2093,6 +2216,366 @@ int BodySpreadTestLogic()
     UseFound(saved);
     g_found = saved;
     t_log = nullptr;
+    return fail;
+}
+
+void BodySpreadTestPartition(const std::vector<BodySpreadPartitionBatchIn>& in, uint64_t curFrame, int failAlloc,
+                             BodySpreadPartitionOut* out)
+{
+    if (!out) return;
+    *out = BodySpreadPartitionOut{};
+    struct FakeBody {
+        uint32_t batchIdx;
+        uint32_t bodyIdx;
+        uint8_t* comp;
+    };
+    struct ProbeCtx {
+        const std::vector<BodySpreadPartitionBatchIn>* in = nullptr;
+        std::vector<uint32_t>* calls = nullptr;
+    };
+    static thread_local ProbeCtx* t_probe = nullptr;
+
+    size_t totalBodySlots = 0;
+    for (const auto& item : in) totalBodySlots += item.totalBodies;
+    std::vector<FakeBody> fakeBodies(totalBodySlots);
+    std::vector<uint8_t> fakeComps(in.size() + 1, 0);
+    std::deque<Batch> q;
+
+    size_t cursor = 0;
+    for (size_t i = 0; i < in.size(); ++i) {
+        const auto& item = in[i];
+        Batch b;
+        b.comp = &fakeComps[i];
+        b.solver = reinterpret_cast<void*>(static_cast<uintptr_t>(0x1000u + item.id));
+        b.scene = reinterpret_cast<uint8_t*>(static_cast<uintptr_t>(0x2000u + item.id));
+        b.next = item.next;
+        b.frame = item.frame;
+        b.hasBox = (item.id & 1u) != 0;
+        for (int k = 0; k < 6; ++k) b.box[k] = static_cast<double>(item.id * 10u + static_cast<uint32_t>(k));
+        b.bodies.reserve(item.totalBodies);
+        for (size_t k = 0; k < item.totalBodies; ++k) {
+            fakeBodies[cursor] = FakeBody{static_cast<uint32_t>(i), static_cast<uint32_t>(k), item.dead ? nullptr : b.comp};
+            b.bodies.push_back(reinterpret_cast<uint8_t*>(&fakeBodies[cursor]));
+            ++cursor;
+        }
+        q.push_back(std::move(b));
+    }
+
+    auto weakFn = [](const void* weak) -> uint8_t* {
+        const auto* fb = static_cast<const FakeBody*>(weak);
+        if (t_probe && t_probe->calls && t_probe->in && fb->batchIdx < t_probe->in->size())
+            t_probe->calls->push_back((*t_probe->in)[fb->batchIdx].id);
+        return fb->comp;
+    };
+
+    // Exercise reusable scratch on normal calls, and fresh scratch on simulated OOM calls.
+    static std::vector<uint8_t> s_reusedFlags;
+    static std::vector<Batch> s_reusedLive;
+    std::vector<uint8_t> localFlags;
+    std::vector<Batch> localLive;
+    std::vector<uint8_t>& useFlags = failAlloc == 0 ? s_reusedFlags : localFlags;
+    std::vector<Batch>& useLive = failAlloc == 0 ? s_reusedLive : localLive;
+
+    ProbeCtx ctx{&in, &out->weakCalls};
+    t_probe = &ctx;
+    const PartitionResult pr = PartitionDeadBatches(q, curFrame, +weakFn, 0, useFlags, useLive, failAlloc);
+    t_probe = nullptr;
+
+    out->oldest = pr.oldest;
+    out->deadBodies = pr.deadBodies;
+    out->fellBack = pr.fellBack;
+    out->order.reserve(q.size());
+    out->nexts.reserve(q.size());
+    out->sizes.reserve(q.size());
+    out->intact = useFlags.empty() && useLive.empty() && q.size() == in.size();
+    for (const Batch& b : q) {
+        const size_t origIdx = static_cast<size_t>(b.comp - fakeComps.data());
+        if (origIdx >= in.size()) {
+            out->intact = false;
+            continue;
+        }
+        const auto& item = in[origIdx];
+        out->order.push_back(item.id);
+        out->nexts.push_back(b.next);
+        out->sizes.push_back(b.bodies.size());
+        if (b.next != item.next || b.frame != item.frame || b.bodies.size() != item.totalBodies ||
+            b.solver != reinterpret_cast<void*>(static_cast<uintptr_t>(0x1000u + item.id)) ||
+            b.scene != reinterpret_cast<uint8_t*>(static_cast<uintptr_t>(0x2000u + item.id)) ||
+            b.hasBox != ((item.id & 1u) != 0)) {
+            out->intact = false;
+        }
+        for (int k = 0; k < 6 && out->intact; ++k)
+            if (b.box[k] != static_cast<double>(item.id * 10u + static_cast<uint32_t>(k))) out->intact = false;
+        for (size_t k = 0; k < b.bodies.size() && out->intact; ++k) {
+            const auto* fb = reinterpret_cast<const FakeBody*>(b.bodies[k]);
+            if (fb->batchIdx != origIdx || fb->bodyIdx != k) out->intact = false;
+        }
+    }
+}
+
+int BodySpreadTestDrainQuotaOrder()
+{
+    int fail = 0;
+    TestLog log;
+    t_log = &log;
+    const Found saved = g_found;
+    const PosFn savedPos = g_playerPos;
+    const bool wasInstalled = g_installed;
+    const int sm = g_mode, sp = g_perFrame, smf = g_maxFrames, smn = g_min, snm = g_nearM;
+    const uint64_t savedFrame = g_frame, savedDrains = g_drains, savedSincePost = g_sincePost;
+    const uint64_t savedForced = g_fForced, savedDrained = g_fDrained;
+
+    Found f{};
+    f.term = reinterpret_cast<uint8_t*>(&TestTerm);
+    f.weakGet = reinterpret_cast<uint8_t*>(&TestWeakGet);
+    f.weak = 0x160;
+    f.handle = 0x158;
+    UseFound(f);
+    g_filterOn = false;
+    g_playerPos = &TestPos;
+    g_installed = true;
+    if (g_qpcMs == 0) {
+        LARGE_INTEGER fq;
+        QueryPerformanceFrequency(&fq);
+        g_qpcMs = 1000.0 / static_cast<double>(fq.QuadPart);
+    }
+    g_mode = 1;
+    g_perFrame = 5;
+    g_maxFrames = 30;
+    g_q.clear();
+    g_pending = 0;
+    g_frame = 20;
+    g_fForced = 0;
+    g_fDrained = 0;
+
+    // 5 batches: [0: live partial (next=1 of 3), 1: dead (2 bodies), 2: exhausted (next=2 of 2), 3: dead partial (next=2 of 5), 4: live (2 bodies)]
+    // Dead order must be [1 (2 bodies), 3 (3 bodies)] -> 5 dead bodies total; live order must remain [0 (2 left), 2 (0 left), 4 (2 left)].
+    constexpr int kComps = 5, kBodiesPer = 5;
+    static uint8_t comps[kComps][0x100];
+    static uint8_t bodies[kComps][kBodiesPer][0x200];
+    const size_t counts[kComps] = {3, 2, 2, 5, 2};
+    const size_t nexts[kComps] = {1, 0, 2, 2, 0};
+    const uint64_t frames[kComps] = {12, 15, 10, 18, 19};
+    for (int c = 0; c < kComps; ++c) {
+        Batch b;
+        b.comp = comps[c];
+        b.frame = frames[c];
+        b.next = nexts[c];
+        for (size_t k = 0; k < counts[c]; ++k) {
+            memset(bodies[c][k], 0, 0x200);
+            *reinterpret_cast<DelFn**>(bodies[c][k]) = t_vtbl;
+            *reinterpret_cast<uint8_t**>(bodies[c][k] + 0x160) = comps[c];
+            b.bodies.push_back(bodies[c][k]);
+        }
+        g_pending += counts[c] - nexts[c];
+        g_q.push_back(std::move(b));
+    }
+    log.dead.push_back(comps[1]);
+    log.dead.push_back(comps[3]);
+    // Frame 1 (quota 5): must terminate batch 1 (bodies 0,1) then batch 3 (bodies 2,3,4), forced == 5, remaining queue [0, 2, 4].
+    DrainQuota(false);
+    if (log.terms.size() != 5 || log.terms[0] != bodies[1][0] || log.terms[1] != bodies[1][1] ||
+        log.terms[2] != bodies[3][2] || log.terms[3] != bodies[3][3] || log.terms[4] != bodies[3][4] ||
+        g_fForced != 5 || g_pending != 4 || g_q.size() != 3 || g_q[0].comp != comps[0] || g_q[1].comp != comps[2] ||
+        g_q[2].comp != comps[4] || g_q[0].next != 1)
+        fail |= 1;
+    // Frame 2 (quota 5): drains remaining 4 live bodies in stable order: batch 0 (1,2), skips exhausted batch 2, batch 4 (0,1).
+    DrainQuota(false);
+    if (log.terms.size() != 9 || log.terms[5] != bodies[0][1] || log.terms[6] != bodies[0][2] ||
+        log.terms[7] != bodies[4][0] || log.terms[8] != bodies[4][1] || g_pending != 0 || !g_q.empty() || g_fForced != 5)
+        fail |= 2;
+
+    g_q.clear();
+    g_pending = 0;
+    g_mode = sm;
+    g_perFrame = sp;
+    g_maxFrames = smf;
+    g_min = smn;
+    g_nearM = snm;
+    g_frame = savedFrame;
+    g_drains = savedDrains;
+    g_sincePost = savedSincePost;
+    g_fForced = savedForced;
+    g_fDrained = savedDrained;
+    g_installed = wasInstalled;
+    g_playerPos = savedPos;
+    UseFound(saved);
+    g_found = saved;
+    t_log = nullptr;
+    return fail;
+}
+
+const char* BodySpreadTestRollback()
+{
+    const Found saved = g_found;
+    const bool savedFilterOn = g_filterOn;
+    uint8_t* const savedUnregStub = g_unregStub;
+    void** const savedSceneSlot = g_sceneSlot;
+    const DelFn savedSceneDel = g_sceneDel;
+    const int savedSceneVtOk = g_sceneVtOk;
+    const bool savedInstalled = g_installed;
+
+    struct Mock {
+        bool failProtect = false;
+        bool failFlush = false;
+        bool failSceneRestore = false;
+        void** sceneSlotPtr = nullptr;
+        int sceneWrites = 0;
+        int writeCalls = 0;
+        int freeCalls = 0;
+        int delCalls = 0;
+    };
+    static Mock* s_m = nullptr;
+    auto fakePreFilter = +[](void*, const void*, const void*, const void*) -> uint8_t { return 2; };
+    auto fakeSceneDel = +[](void* obj, uint32_t) -> void* {
+        if (s_m) ++s_m->delCalls;
+        return obj;
+    };
+    auto protFn = +[](void* addr, size_t size, DWORD prot, DWORD* old) -> BOOL {
+        if (s_m && s_m->failProtect) return FALSE;
+        return VirtualProtect(addr, size, prot, old);
+    };
+    auto flushFn = +[](HANDLE proc, const void* addr, size_t size) -> BOOL {
+        if (s_m && s_m->failFlush) return FALSE;
+        return FlushInstructionCache(proc, addr, size);
+    };
+    auto freeFn = +[](void* base) -> BOOL {
+        if (s_m) ++s_m->freeCalls;
+        return FreeOwnCode(base);
+    };
+    auto writePtr = +[](void** slot, void* value) -> bool {
+        if (s_m) ++s_m->writeCalls;
+        if (s_m && slot == s_m->sceneSlotPtr) {
+            const int n = ++s_m->sceneWrites;
+            if (n == 1) {
+                // Completed sceneSlot pointer exchange followed by failed reprotection.
+                *slot = value;
+                return false;
+            }
+            if (s_m->failSceneRestore) return false;
+            *slot = value;
+            return true;
+        }
+        *slot = value;
+        return true;
+    };
+    auto writeCodeFailClean = +[](void*, std::span<const uint8_t>) -> bool {
+        if (s_m) ++s_m->writeCalls;
+        return false;  // abort cleanly before modifying code sites so mem is freed cleanly
+    };
+
+    uint8_t* const fakeCode = AllocNearGame(4096);
+    if (!fakeCode) return "bodyspread rollback: alloc failed";
+    static constexpr uint8_t kCall0[5] = {0xE8, 0x11, 0x22, 0x33, 0x44};
+    static constexpr uint8_t kCall1[5] = {0xE8, 0x55, 0x66, 0x77, 0x88};
+    static constexpr uint8_t kCall2[5] = {0xE8, 0x99, 0xAA, 0xBB, 0xCC};
+
+    void* filterSlot = nullptr;
+    void* filterSlotPT = nullptr;
+    void* sceneSlot = nullptr;
+    auto resetTargets = [&]() {
+        memcpy(fakeCode, kCall0, 5);
+        memcpy(fakeCode + 16, kCall1, 5);
+        memcpy(fakeCode + 32, kCall2, 5);
+        filterSlot = reinterpret_cast<void*>(fakePreFilter);
+        filterSlotPT = reinterpret_cast<void*>(fakePreFilter);
+        sceneSlot = reinterpret_cast<void*>(fakeSceneDel);
+        g_filterOn = false;
+        g_unregStub = nullptr;
+        g_sceneSlot = nullptr;
+        g_sceneDel = nullptr;
+    };
+
+    Found f{};
+    f.filterSlot = &filterSlot;
+    f.filterSlotPT = &filterSlotPT;
+    f.preFilter = reinterpret_cast<uint8_t*>(fakePreFilter);
+    f.preFilterPT = reinterpret_cast<uint8_t*>(fakePreFilter);
+    f.sceneSlot = &sceneSlot;
+    f.sceneDel = reinterpret_cast<uint8_t*>(fakeSceneDel);
+    f.destroySite = fakeCode;
+    f.unregSite = fakeCode + 16;
+    f.dsSite = fakeCode + 32;
+
+    const char* fail = nullptr;
+    const char* why = "";
+
+    // (a) Failed RX SealExecMemoryOrFree (protectMem & flushCache) aborts before any EXE write and frees stubs.
+    for (int mode = 0; mode < 2 && !fail; ++mode) {
+        resetTargets();
+        Mock m{};
+        m.failProtect = (mode == 0);
+        m.failFlush = (mode == 1);
+        s_m = &m;
+        rollback::RollbackOps ops{};
+        ops.protectMem = protFn;
+        ops.flushCache = flushFn;
+        ops.freeCode = freeFn;
+        ops.writePointer = writePtr;
+        ops.writeCode = writeCodeFailClean;
+        const bool ok = CommitInstall(f, /*liveExposed=*/false, &why, ops);
+        s_m = nullptr;
+        if (ok || m.writeCalls != 0 || m.freeCalls != 1 || filterSlot != reinterpret_cast<void*>(fakePreFilter) ||
+            filterSlotPT != reinterpret_cast<void*>(fakePreFilter) || sceneSlot != reinterpret_cast<void*>(fakeSceneDel) ||
+            memcmp(fakeCode, kCall0, 5) != 0 || memcmp(fakeCode + 16, kCall1, 5) != 0 ||
+            memcmp(fakeCode + 32, kCall2, 5) != 0 || g_unregStub != nullptr) {
+            fail = "bodyspread rollback seal: RX/flush failure must abort before any EXE write and free stubs";
+        }
+    }
+
+    // (b) Completed sceneSlot pointer exchange + failed reprotection + failed restore -> retains g_sceneDel non-null.
+    if (!fail) {
+        resetTargets();
+        Mock m{};
+        m.sceneSlotPtr = &sceneSlot;
+        m.failSceneRestore = true;
+        s_m = &m;
+        rollback::RollbackOps ops{};
+        ops.freeCode = freeFn;
+        ops.writePointer = writePtr;
+        ops.writeCode = writeCodeFailClean;
+        const bool ok = CommitInstall(f, /*liveExposed=*/false, &why, ops);
+        if (ok || m.sceneWrites != 2 || m.freeCalls != 1 || sceneSlot != reinterpret_cast<void*>(&SceneDeleteHook) ||
+            g_sceneDel != fakeSceneDel || g_sceneSlot != &sceneSlot || g_unregStub != nullptr) {
+            fail = "bodyspread rollback scene retained: expected g_sceneDel preserved after unrestored sceneSlot exchange";
+        } else {
+            uint8_t dummyScene[16] = {};
+            void* const res = reinterpret_cast<DelFn>(sceneSlot)(dummyScene, 1u);
+            if (res != dummyScene || m.delCalls != 1) {
+                fail = "bodyspread rollback scene retained: surviving SceneDeleteHook did not forward to g_sceneDel";
+            }
+        }
+        s_m = nullptr;
+    }
+
+    // (c) Completed sceneSlot pointer exchange + clean restore -> restores sceneSlot and clears g_sceneDel/g_sceneSlot.
+    if (!fail) {
+        resetTargets();
+        Mock m{};
+        m.sceneSlotPtr = &sceneSlot;
+        m.failSceneRestore = false;
+        s_m = &m;
+        rollback::RollbackOps ops{};
+        ops.freeCode = freeFn;
+        ops.writePointer = writePtr;
+        ops.writeCode = writeCodeFailClean;
+        const bool ok = CommitInstall(f, /*liveExposed=*/false, &why, ops);
+        s_m = nullptr;
+        if (ok || m.sceneWrites != 2 || m.freeCalls != 1 || sceneSlot != reinterpret_cast<void*>(fakeSceneDel) ||
+            g_sceneDel != nullptr || g_sceneSlot != nullptr || g_found.sceneSlot != nullptr) {
+            fail = "bodyspread rollback scene clean: expected restored sceneSlot and cleared g_sceneDel/g_sceneSlot";
+        }
+    }
+
+    FreeOwnCode(fakeCode);
+    UseFound(saved);
+    g_found = saved;
+    g_filterOn = savedFilterOn;
+    g_unregStub = savedUnregStub;
+    g_sceneSlot = savedSceneSlot;
+    g_sceneDel = savedSceneDel;
+    g_sceneVtOk = savedSceneVtOk;
+    g_installed = savedInstalled;
     return fail;
 }
 

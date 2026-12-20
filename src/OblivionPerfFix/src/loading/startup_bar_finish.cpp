@@ -40,6 +40,7 @@
 // start-up loop has already run), then live (decided when a loop starts). Each loop is logged (site, process age, bar at
 // the start and the end, step calls, ms) up to 40 lines.
 #include "common.h"
+#include "../core/rollback_safe.h"
 
 #include <atomic>
 
@@ -247,7 +248,7 @@ bool InstallStartupBarFinish(bool beforeGameCode, int key)
     if (!region) { Log("[barfinish] StartupBarFinish not installed: no memory near the game's code"); return false; }
     // the three call sites and what each calls in the game: the two loops' step calls, the deleting destructor's call
     uint8_t* const site[kStubs] = {f.call[0], f.call[1], f.dtorCall};
-    uint8_t* const orig[kStubs] = {f.step, f.step, f.dtor};
+    rollback::PatchSite patchSites[kStubs]{};
     for (int i = 0; i < kStubs; ++i) {
         const int64_t rel = (region + i * kStub) - (site[i] + 5);
         if (rel != static_cast<int32_t>(rel)) {
@@ -255,6 +256,10 @@ bool InstallStartupBarFinish(bool beforeGameCode, int key)
             Log("[barfinish] StartupBarFinish not installed: out of reach");
             return false;
         }
+        uint8_t bytes[5] = {0xE8};
+        const int32_t rel32 = static_cast<int32_t>(rel);
+        memcpy(bytes + 1, &rel32, 4);
+        patchSites[i] = rollback::PatchSite::MakeCode(site[i], bytes, sizeof bytes);
     }
     BuildStub(region, 0, reinterpret_cast<void*>(&StartupBarFinishStep));
     BuildStub(region + kStub, 1, reinterpret_cast<void*>(&StartupBarFinishStep));
@@ -264,30 +269,19 @@ bool InstallStartupBarFinish(bool beforeGameCode, int key)
         memcpy(region + 2 * kStub, jmpAbs, sizeof jmpAbs);
         memcpy(region + 2 * kStub + sizeof jmpAbs, &hook, sizeof hook);
     }
-    DWORD old;
-    if (!VirtualProtect(region, kStubs * kStub, PAGE_EXECUTE_READ, &old)) {
-        FreeOwnCode(region);
+    if (!rollback::SealExecMemoryOrFree(region, kStubs * kStub, "barfinish")) {
         Log("[barfinish] StartupBarFinish not installed: could not make the stubs executable");
         return false;
     }
-    FlushInstructionCache(GetCurrentProcess(), region, kStubs * kStub);
     g_step = reinterpret_cast<StepFn>(f.step);
     g_dtor = reinterpret_cast<DtorFn>(f.dtor);
     g_mode = key == 1 || key == 2 ? key : 0;
-    int patched = 0;
-    for (int i = 0; i < kStubs; ++i) {
-        uint8_t bytes[5] = {0xE8};
-        const int32_t rel32 = static_cast<int32_t>((region + i * kStub) - (site[i] + 5));
-        memcpy(bytes + 1, &rel32, 4);
-        if (WriteCode(site[i], bytes)) ++patched;
-    }
-    if (patched != kStubs) {
-        // every site goes back to its direct call of the game's function
-        for (int i = 0; i < kStubs; ++i) {
-            uint8_t bytes[5] = {0xE8};
-            const int32_t rel32 = static_cast<int32_t>(orig[i] - (site[i] + 5));
-            memcpy(bytes + 1, &rel32, 4);
-            WriteCode(site[i], bytes);
+    const rollback::RollbackOutcome ro = rollback::ApplyPatchTransaction(
+        std::span<const rollback::PatchSite>(patchSites, kStubs), region, {}, /*liveExposed=*/!beforeGameCode, "barfinish");
+    if (!ro.applied) {
+        if (ro.canClearOriginals) {
+            g_step = nullptr;
+            g_dtor = nullptr;
         }
         Log("[barfinish] StartupBarFinish not installed: could not patch the loops");
         return false;

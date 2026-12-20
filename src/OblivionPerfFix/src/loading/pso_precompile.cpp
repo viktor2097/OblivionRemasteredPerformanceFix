@@ -49,6 +49,9 @@
 // (sub rsp,28h; cmp qword [singleton],0) move to a trampoline with the comparison re-targeted; a 5-byte jump to a stub
 // replaces them (one atomic 8-byte write).
 #include "common.h"
+#include "rollback_safe.h"
+
+#include <dxgi1_4.h>
 
 #include <atomic>
 #include <cstdarg>
@@ -57,6 +60,7 @@
 #include <vector>
 
 namespace opf {
+IDXGIAdapter3* GameAdapter();  // memory_monitor.cpp: the game's GPU once it renders (not AddRef'd, set once)
 namespace {
 
 // FShaderPipelineCache::SetBatchMode(BatchMode) (exe+0x2702390): sub rsp,28h / cmp qword [ShaderPipelineCache],0 / je /
@@ -73,7 +77,7 @@ constexpr size_t kFastJe = 0x27;         // je rel8 (mode 1, after sub ecx,1)
 constexpr size_t kPrecompileJne = 0x2C;  // jne rel32 (anything but 2 -> Background)
 constexpr size_t kPrecompileBlock = 0x32;
 constexpr size_t kBlockStore = 0x2E;     // each case's mov [BatchSize],eax, from the case's start
-constexpr uint8_t kEntry[4] = {0x48, 0x83, 0xEC, 0x28};
+constexpr uint8_t kEntry[5] = {0x48, 0x83, 0xEC, 0x28, 0x48};
 // FShaderPipelineCache::IsPrecompiling (exe+0x26FDB30): mov rax,[ShaderPipelineCache] / test rax,rax / je /
 // movzx eax,byte [rax+bHasShaderPipelineTask] / nop / ret / ret
 constexpr const char* kIsPrecompiling = "48 8B 05 ?? ?? ?? ?? 48 85 C0 74 09 0F B6 80 ?? ?? ?? ?? 90 C3 C3";
@@ -102,6 +106,13 @@ void** g_singleton = nullptr;       // static FShaderPipelineCache*
 uint32_t g_flagOffset = 0;          // bHasShaderPipelineTask (what IsPrecompiling reads)
 uint32_t* g_batchSize = nullptr;    // statics the mode sets (for the log)
 float* g_batchTime = nullptr;
+int32_t* g_minInFlight = nullptr;   // shaderpipeline.MinPrecompileTasksInFlight (stock 10 < 14 PSOPrecompilePool workers!)
+int32_t g_origMinInFlight = 10;
+bool g_minInFlightRaised = false;
+int32_t g_lastWrittenMinInFlight = 0;  // exact value last written while g_minInFlightRaised == true (under g_applyLock)
+void (*g_testBeforeNonBurstLockHook)() = nullptr;  // self-test interleaving hook (always nullptr in production)
+void (*g_testBeforeApplyLockHook)() = nullptr;     // self-test pre-Apply lock interleaving hook (always nullptr in production)
+void (*g_testBeforeHookApplyLockHook)() = nullptr; // self-test SetBatchModeHook pre-Apply lock hook (always nullptr in production)
 bool g_freezeKnown = false;
 DWORD g_gameThread = 0;
 uint8_t* g_region = nullptr;
@@ -117,6 +128,8 @@ std::atomic<bool> g_inGameMenus{false};  // PsoPrecompileFastInGameMenus: Fast i
 std::atomic<float> g_budgetMs{4.0f};    // PsoPrecompileFastBudgetMs: render-thread ms per frame at the faster pace (>= 16: UE's Fast as is)
 std::atomic<int> g_coldQueue{1000};     // PsoPrecompileColdQueue: fetched-not-dispatched pipelines that mean "the driver compiles"
                                         // (0: no cold-cache guard at all: no queue, driver-thread or 60 s limit)
+std::atomic<int> g_loadingBatch{400};   // PsoPrecompileLoadingBatch: warm-cache BatchSize behind opaque loading screens (0 = off)
+std::atomic<bool> g_inBurst{false};     // true while loading-screen burst has raised BatchSize/BatchTime
 std::atomic<bool> g_cold{false};        // this precompile goes slowly (cold driver cache): the game's own pace until it ends
 std::atomic<bool> g_screenHold{false};  // ShaderScreenAfterDriverChange took the game's first-launch path: until the
                                         // main menu (nobody can interact behind that screen) UE's Fast values, cold or not
@@ -142,6 +155,60 @@ double g_drvSearchMs = 0.0;             // the last search's duration
 uint64_t g_drvLastCpu = 0;
 int g_drvBusySeconds = 0;
 std::atomic<int> g_drvPeakPct{0};   // the busiest second seen during this precompile (percent of one core)
+std::atomic<int32_t> g_testGpuVendor{-1};  // self-test override for GPU VendorId (-1 = live)
+std::atomic<int> g_testDrvCount{-1};       // self-test override for driver thread count (-1 = live)
+std::atomic<uint32_t> g_cachedAdapterVendor{0};  // cached once from GameAdapter() when live
+
+constexpr uint32_t kVendorNvidia = 0x10DE;
+constexpr double kDefaultDriverBusyCores = 0.5;
+constexpr int kDefaultDriverBusySeconds = 2;
+// Modern NVIDIA D3D12 drivers create 4 "D3D Background Thread"s that deserialize warm cached PSOs at 61-200% of one core
+// (15-50% per thread) during menu/loading Fast-pace bursts (28/28 warm runs false-tripped the 50%/2s AMD heuristic).
+// On a real cold NVIDIA cache, synchronous PSOPrecompilePool compiles trip the queue guard (TotalActiveTasks >= 1000)
+// and/or sustained background-thread saturation trips this higher multi-thread threshold (e.g., >= 300% for 4 s on 4 threads).
+constexpr double kNvidiaDriverBusyMinCores = 2.5;
+constexpr double kNvidiaDriverBusyPerThread = 0.75;
+constexpr int kNvidiaDriverBusySeconds = 4;
+
+uint32_t ActiveGpuVendorId()
+{
+    const int32_t testV = g_testGpuVendor.load(std::memory_order_relaxed);
+    if (testV >= 0) return static_cast<uint32_t>(testV);
+    // Prefer the game's actual active DXGI adapter once available (hybrid/multi-GPU safe),
+    // falling back to ShaderScreen's pre-init DXGI adapter enumeration only before GameAdapter() exists.
+    const uint32_t cached = g_cachedAdapterVendor.load(std::memory_order_relaxed);
+    if (cached != 0) return cached;
+    if (IDXGIAdapter3* a = GameAdapter()) {
+        DXGI_ADAPTER_DESC1 desc{};
+        if (SUCCEEDED(a->GetDesc1(&desc)) && desc.VendorId != 0) {
+            g_cachedAdapterVendor.store(desc.VendorId, std::memory_order_relaxed);
+            return desc.VendorId;
+        }
+    }
+    const uint32_t shsV = ShaderScreenGpuVendorId();
+    if (shsV != 0) return shsV;
+    return 0;
+}
+
+void DriverBusyThreshold(uint32_t vendorId, int drvCount, double* minCores, int* needSeconds)
+{
+    if (vendorId == kVendorNvidia) {
+        // Keep threshold reachable when only 1-3 NVIDIA driver threads are identified
+        // (75% of identified threads, floored at 0.5 cores), while preserving the >= 2.5/3.0 core threshold
+        // on standard 4+ thread NVIDIA D3D12 background pools so warm deserialization never false-trips.
+        if (drvCount > 0 && drvCount < 4) {
+            const double scaled = kNvidiaDriverBusyPerThread * static_cast<double>(drvCount);
+            *minCores = scaled > kDefaultDriverBusyCores ? scaled : kDefaultDriverBusyCores;
+        } else {
+            const double scaled = drvCount > 0 ? kNvidiaDriverBusyPerThread * static_cast<double>(drvCount) : 0.0;
+            *minCores = scaled > kNvidiaDriverBusyMinCores ? scaled : kNvidiaDriverBusyMinCores;
+        }
+        *needSeconds = kNvidiaDriverBusySeconds;
+    } else {
+        *minCores = kDefaultDriverBusyCores;
+        *needSeconds = kDefaultDriverBusySeconds;
+    }
+}
 std::atomic<bool> g_played{false};  // play has been seen for g_playMs in a row since launch (game thread writes)
 ULONGLONG g_playSince = 0;          // game thread: start of the current in-play stretch + 1 (0: not in play)
 uint32_t g_playMs = 3000;           // the main menu shows no named freeze for ~0.25 s after its arrival: not play
@@ -156,7 +223,7 @@ KillTimerFn g_killTimer = nullptr;
 UINT_PTR g_timer = 0;
 ULONGLONG g_timerStart = 0;
 ULONGLONG g_lastCheck = 0;
-bool g_faulted = false;
+std::atomic<bool> g_faulted{false};
 std::atomic<int> g_eventLines{0};   // game and monitor threads
 
 // timeline (ms since the install)
@@ -227,11 +294,122 @@ int InPlayNow(ULONGLONG now)
 bool ScreenHold() { return g_screenHold.load() && !g_menuSeen; }
 bool Bounded() { return g_budgetMs.load() < 16.0f && !g_loadingNow.load() && !ScreenHold(); }
 
+bool SafeWriteI32(int32_t* p, int32_t v) noexcept
+{
+    if (!p) return false;
+    __try {
+        *p = v;
+        return true;
+    } __except (EXCEPTION_EXECUTE_HANDLER) {
+        return false;
+    }
+}
+
+bool SafeReadI32(const int32_t* p, int32_t* out) noexcept
+{
+    if (!p || !out) return false;
+    __try {
+        *out = *p;
+        return true;
+    } __except (EXCEPTION_EXECUTE_HANDLER) {
+        return false;
+    }
+}
+
+bool SafeRaiseBurstValues(uint32_t* batchSize, uint32_t minBatch, float* batchTime, float minTime) noexcept
+{
+    bool changedBatch = false;
+    uint32_t prevBatch = 0;
+    __try {
+        // Probe batchTime readability before modifying batchSize so an unreadable batchTime leaves batchSize untouched.
+        const float curTime = batchTime ? *batchTime : minTime;
+        if (batchSize) {
+            prevBatch = *batchSize;
+            if (prevBatch < minBatch) {
+                *batchSize = minBatch;
+                changedBatch = true;
+            }
+        }
+        if (batchTime && curTime < minTime) *batchTime = minTime;
+        return true;
+    } __except (EXCEPTION_EXECUTE_HANDLER) {
+        if (changedBatch && batchSize) {
+            __try {
+                *batchSize = prevBatch;
+            } __except (EXCEPTION_EXECUTE_HANDLER) {
+            }
+        }
+        return false;
+    }
+}
+
+// Restores g_minInFlight under caller-held g_applyLock. SEH-guarded so a fault cannot escape.
+// Preserves external writes (compares against g_lastWrittenMinInFlight) and retains g_minInFlightRaised = true
+// if the read or restore write fails so a later attempt knows restoration is still pending.
+bool RestoreMinInFlightUnderLock() noexcept
+{
+    if (!g_minInFlight || !g_minInFlightRaised) return true;
+    int32_t cur = 0;
+    if (!SafeReadI32(g_minInFlight, &cur)) return false;
+    if (cur != g_lastWrittenMinInFlight) {
+        // An external writer changed the cvar since our last write: release ownership without clobbering their value.
+        g_minInFlightRaised = false;
+        g_lastWrittenMinInFlight = 0;
+        return true;
+    }
+    if (!SafeWriteI32(g_minInFlight, g_origMinInFlight)) return false;
+    g_minInFlightRaised = false;
+    g_lastWrittenMinInFlight = 0;
+    return true;
+}
+
+bool RestoreMinInFlightLocked() noexcept
+{
+    AcquireSRWLockExclusive(&g_applyLock);
+    const bool ok = RestoreMinInFlightUnderLock();
+    ReleaseSRWLockExclusive(&g_applyLock);
+    return ok;
+}
+
+// Updates g_minInFlight to at least wantVal (or adjusts an owned value to wantVal) under caller-held g_applyLock.
+// Sets g_minInFlightRaised ONLY when this plugin actually writes a changed value, and never overwrites a higher external value.
+bool SetMinInFlightUnderLock(int32_t wantVal, bool allowLowerOwned, int32_t* observedOut, bool* wroteOut) noexcept
+{
+    if (wroteOut) *wroteOut = false;
+    if (!g_minInFlight) return true;
+    int32_t cur = 0;
+    if (!SafeReadI32(g_minInFlight, &cur)) return false;
+    if (observedOut) *observedOut = cur;
+    if (g_minInFlightRaised && cur != g_lastWrittenMinInFlight) {
+        // External writer took over: drop ownership of the prior write before evaluating the new value.
+        g_minInFlightRaised = false;
+        g_lastWrittenMinInFlight = 0;
+    }
+    const bool needRaise = cur < wantVal;
+    const bool needLowerOwned = allowLowerOwned && g_minInFlightRaised && cur > wantVal;
+    if (!needRaise && !needLowerOwned) return true;
+    if (!g_minInFlightRaised) {
+        g_origMinInFlight = cur;
+    }
+    if (!SafeWriteI32(g_minInFlight, wantVal)) return false;
+    if (wroteOut) *wroteOut = true;
+    if (observedOut) *observedOut = wantVal;
+    if (wantVal == g_origMinInFlight) {
+        g_minInFlightRaised = false;
+        g_lastWrittenMinInFlight = 0;
+    } else {
+        g_minInFlightRaised = true;
+        g_lastWrittenMinInFlight = wantVal;
+    }
+    return true;
+}
+
 int Wanted(int requested, int inPlay, bool precompiling)
 {
     const bool notPlaying = inPlay == 0 || (inPlay == 2 && g_inGameMenus.load(std::memory_order_relaxed));
-    if (g_enabled.load(std::memory_order_relaxed) && !g_faulted && precompiling && requested == kBackground && ScreenHold()) return kFast;
-    if (g_enabled.load(std::memory_order_relaxed) && !g_faulted && !g_cold.load() && precompiling && requested == kBackground && notPlaying)
+    const bool faulted = g_faulted.load(std::memory_order_relaxed);
+    if (g_enabled.load(std::memory_order_relaxed) && !faulted && precompiling && requested == kBackground && ScreenHold()) return kFast;
+    if (g_enabled.load(std::memory_order_relaxed) && !faulted && !g_cold.load() && precompiling && requested == kBackground && notPlaying)
         return kFast;
     return requested;
 }
@@ -250,10 +428,23 @@ void StopTimer()
 }
 
 // Passes a mode on to the game's SetBatchMode (every time: the game's own call goes through, re-reading its cvars).
-void Apply(int mode, const char* why)
+// Revalidates disable/cold/fault state under g_applyLock before applying any non-game-requested faster mode.
+// Real engine calls (fromGameCall=true) ALWAYS forward to g_orig(mode) even after demotion so the engine rereads its settings.
+void Apply(int mode, const char* why, bool requireWarm = false, bool fromGameCall = false)
 {
     AcquireSRWLockExclusive(&g_applyLock);
-    const bool ours = mode != g_requested.load();
+    const int req = g_requested.load(std::memory_order_relaxed);
+    bool ours = mode != req;
+    const bool coldBlocks = g_cold.load(std::memory_order_relaxed) && (requireWarm || !ScreenHold());
+    if (ours && (!g_enabled.load(std::memory_order_relaxed) || g_faulted.load(std::memory_order_relaxed) || coldBlocks)) {
+        mode = req;
+        ours = false;
+        if (!fromGameCall && g_applied.load(std::memory_order_relaxed) == req && !g_ours.load(std::memory_order_relaxed)) {
+            RestoreMinInFlightUnderLock();
+            ReleaseSRWLockExclusive(&g_applyLock);
+            return;
+        }
+    }
     g_applied = mode;
     const bool wasOurs = g_ours.exchange(ours);
     g_orig(mode);
@@ -268,6 +459,10 @@ void Apply(int mode, const char* why)
     }
     g_appliedBounded = bounded;
     g_appliedBudget = bounded ? budget : 0.0f;
+    if (!ours || !g_enabled.load(std::memory_order_relaxed) || g_cold.load(std::memory_order_relaxed) ||
+        g_faulted.load(std::memory_order_relaxed)) {
+        RestoreMinInFlightUnderLock();
+    }
     ReleaseSRWLockExclusive(&g_applyLock);
     if (ours && !wasOurs) {
         g_switchesFast.fetch_add(1, std::memory_order_relaxed);
@@ -284,6 +479,7 @@ void MarkCold(ULONGLONG now, const char* why, long long queued)
     if (g_cold.exchange(true)) return;
     g_coldWhy = why;
     g_coldMs = now ? now : 1;
+    RestoreMinInFlightLocked();
     Log("[pso] +%.1f s: cold-cache guard tripped, %s (%lld fetched, not yet dispatched): the game's own pace for the rest of this "
         "precompile", now / 1000.0, why, queued);
 }
@@ -317,9 +513,12 @@ void Look(ULONGLONG now)
         const int64_t queued = g_active ? *g_active : 0;
         if (queued > g_maxQueue.load()) g_maxQueue = queued;
         const int coldQueue = g_coldQueue.load();
+        const int burstBatch = g_loadingBatch.load(std::memory_order_relaxed);
+        const int effColdQueue =
+            (coldQueue > 0 && g_inBurst.load(std::memory_order_relaxed) && coldQueue < burstBatch * 8) ? (burstBatch * 8) : coldQueue;
         if (!g_cold.load()) {
             const char* why = nullptr;
-            if (coldQueue > 0 && queued >= coldQueue) why = "queue: pipelines queue up, the driver compiles them for real (a cold shader cache)";
+            if (effColdQueue > 0 && queued >= effColdQueue) why = "queue: pipelines queue up, the driver compiles them for real (a cold shader cache)";
             else if (coldQueue > 0 && g_ours.load() && g_fastMs.load() - g_fastAtStart >= g_fastMaxMs)
                 why = "60 s: the faster pace has run for 60 s in this precompile without finishing";
             if (why) MarkCold(now, why, static_cast<long long>(queued));
@@ -343,13 +542,15 @@ void Look(ULONGLONG now)
 // Look under SEH: a fault (the game tearing its objects down while a look is due) leaves the game's own pace for good.
 bool LookGuarded()
 {
-    if (g_faulted) return false;
+    if (g_faulted.load(std::memory_order_relaxed)) return false;
     __try {
         Look(Now());
         return true;
     } __except (EXCEPTION_EXECUTE_HANDLER) {
-        g_faulted = true;
+        g_faulted.store(true, std::memory_order_relaxed);
         g_inPlay = -1;
+        g_inBurst.store(false, std::memory_order_relaxed);
+        RestoreMinInFlightLocked();
         return false;
     }
 }
@@ -367,7 +568,7 @@ void CALLBACK TimerProc(HWND, UINT, UINT_PTR, DWORD)
     g_timerChecks.fetch_add(1, std::memory_order_relaxed);
     const bool ok = LookGuarded();
     const int req = g_requested.load();
-    if (req >= 0) {
+    if (req >= 0 && !g_inBurst.load(std::memory_order_relaxed)) {
         const int want = Wanted(req, g_inPlay.load(), g_running);
         // also when the faster pace stays but its budget changes (a menu <-> a loading screen, the key switched)
         const bool rebudget = want == kFast && want != req &&
@@ -386,13 +587,18 @@ void CALLBACK TimerProc(HWND, UINT, UINT_PTR, DWORD)
 
 void SetBatchModeHook(int mode)
 {
+    if (!g_fn) {
+        if (g_orig) g_orig(mode);
+        return;
+    }
     g_calls.fetch_add(1, std::memory_order_relaxed);
     g_requested = mode;
     if (GetCurrentThreadId() == g_gameThread && LookGuarded()) StartTimer();
     // on another thread (the render thread's MaxPrecompileTime drop) the game thread's last look decides
     const int want = Wanted(mode, g_inPlay.load(), Precompiling());
     if (want != mode) g_replaced.fetch_add(1, std::memory_order_relaxed);
-    Apply(want, Why(Precompiling(), g_inPlay.load()));
+    if (g_testBeforeHookApplyLockHook) g_testBeforeHookApplyLockHook();
+    Apply(want, Why(Precompiling(), g_inPlay.load()), /*requireWarm=*/false, /*fromGameCall=*/true);
 }
 
 // The driver-thread decision: cores of CPU its compile threads used in the last second (monitor thread, or the self-test).
@@ -400,8 +606,13 @@ void DriverBusy(double cores)
 {
     const int pct = static_cast<int>(cores * 100.0 + 0.5);
     if (pct > g_drvPeakPct.load()) g_drvPeakPct = pct;
-    g_drvBusySeconds = cores >= 0.5 ? g_drvBusySeconds + 1 : 0;
-    if (g_drvBusySeconds >= 2 && g_coldQueue.load() > 0)
+    const int testN = g_testDrvCount.load(std::memory_order_relaxed);
+    const int drvN = testN >= 0 ? testN : g_drvCount;
+    double minCores = kDefaultDriverBusyCores;
+    int needSeconds = kDefaultDriverBusySeconds;
+    DriverBusyThreshold(ActiveGpuVendorId(), drvN, &minCores, &needSeconds);
+    g_drvBusySeconds = cores >= minCores ? g_drvBusySeconds + 1 : 0;
+    if (g_drvBusySeconds >= needSeconds && g_coldQueue.load() > 0)
         MarkCold(Now(), "driver threads: the graphics driver compiles shaders on its background threads (a cold shader cache)",
                  g_active ? static_cast<long long>(*g_active) : -1);
 }
@@ -543,29 +754,6 @@ void WriteAbsJump(uint8_t* at, const void* target)
     memcpy(at + sizeof jmp, &target, sizeof target);
 }
 
-// The function's first 5 bytes become "jmp rel32 stub" in one atomic 8-byte write (the function is 16-byte aligned).
-bool PatchEntry(uint8_t* fn, uint8_t* stub, bool beforeGameCode)
-{
-    const int64_t rel = stub - (fn + 5);
-    if (rel != static_cast<int32_t>(rel)) return false;
-    uint8_t insn[5] = {0xE9};
-    const int32_t rel32 = static_cast<int32_t>(rel);
-    memcpy(insn + 1, &rel32, sizeof rel32);
-    if ((reinterpret_cast<uintptr_t>(fn) & 7) == 0) {
-        auto* q = reinterpret_cast<volatile LONG64*>(fn);
-        DWORD old;
-        if (!CodeSiteProtect(fn, 8, &old)) return false;
-        const LONG64 before = *q;
-        LONG64 after = before;
-        memcpy(&after, insn, sizeof insn);
-        const bool ok = InterlockedCompareExchange64(q, after, before) == before;
-        VirtualProtect(fn, 8, old, &old);
-        FlushInstructionCache(GetCurrentProcess(), fn, 8);
-        return ok;
-    }
-    return beforeGameCode && WriteCode(fn, insn);
-}
-
 // The process's first thread (the game thread): the one created first (from OwnThreads, not a Toolhelp snapshot).
 DWORD MainThreadId()
 {
@@ -649,6 +837,15 @@ bool InstallPsoPrecompileFast(bool beforeGameCode)
             Log("[pso] the precompile's queue counter not found (%zu matches): the cold-cache guard has only the driver-thread "
                 "check and the %llu s limit per precompile", rem.size(), static_cast<unsigned long long>(kFastMaxMs / 1000));
     }
+    // Locate shaderpipeline.MinPrecompileTasksInFlight: inside ReadyCheck (call GetNumActive; cmp eax,[var]; jge +7; mov al,1)
+    int32_t* minInFlight = nullptr;
+    {
+        const auto hits = FindAll(game.text, ParsePattern("E8 ?? ?? ?? ?? 3B 05 ?? ?? ?? ?? 7D 07 B0 01"));
+        if (hits.size() == 1) {
+            auto* const v = reinterpret_cast<int32_t*>(RipTarget(hits[0] + 5, 2, 6));
+            if (inData(v)) minInFlight = v;
+        }
+    }
     if (memcmp(fn, kEntry, sizeof kEntry) != 0) {
         Log("[pso] SetBatchMode does not start as expected (already patched?): fix not installed");
         return false;
@@ -680,6 +877,12 @@ bool InstallPsoPrecompileFast(bool beforeGameCode)
         return false;
     }
     uint8_t* const stub = region, *const tramp = region + 0x20;
+    const int64_t rel = stub - (fn + 5);
+    if (rel != static_cast<int32_t>(rel)) {
+        FreeOwnCode(region);
+        Log("[pso] stub out of rel32 range of SetBatchMode: fix not installed");
+        return false;
+    }
     WriteAbsJump(stub, reinterpret_cast<const void*>(&SetBatchModeHook));
     memcpy(tramp, fn, kEntryLen);
     const int64_t disp = reinterpret_cast<uint8_t*>(singleton) - (tramp + kSingletonCmp + 8);
@@ -691,19 +894,65 @@ bool InstallPsoPrecompileFast(bool beforeGameCode)
     const int32_t disp32 = static_cast<int32_t>(disp);
     memcpy(tramp + kSingletonCmp + 3, &disp32, 4);
     WriteAbsJump(tramp + kEntryLen, fn + kEntryLen);   // jmp [rip] leaves the comparison's flags for the je that follows
-    DWORD old;
-    VirtualProtect(region, kRegion, PAGE_EXECUTE_READ, &old);
-    FlushInstructionCache(GetCurrentProcess(), region, kRegion);
+    // Win64 UNWIND_INFO for tramp (`sub rsp, 28h` at [0x20..0x24], then cmp + jmp to fn+12) so async stack walks succeed.
+    constexpr DWORD kTrampOff = 0x20;
+    constexpr DWORD kTrampLen = static_cast<DWORD>(kEntryLen + 14);
+    constexpr DWORD kRfOff = 0x80;
+    constexpr DWORD kUnwindOff = 0x90;
+    static constexpr uint8_t kTrampUnwind[8] = {
+        0x01,  // Version 1, Flags 0
+        0x04,  // SizeOfProlog = 4 bytes (sub rsp, 28h)
+        0x01,  // CountOfCodes = 1
+        0x00,  // FrameRegister = 0, FrameOffset = 0
+        0x04,  // CodeOffset = 4
+        0x42,  // UWOP_ALLOC_SMALL (2) | OpInfo 4 ((0x28 - 8) / 8)
+        0x00, 0x00,
+    };
+    memcpy(region + kUnwindOff, kTrampUnwind, sizeof kTrampUnwind);
+    auto* const table = reinterpret_cast<PRUNTIME_FUNCTION>(region + kRfOff);
+    table->BeginAddress = kTrampOff;
+    table->EndAddress = kTrampOff + kTrampLen;
+    table->UnwindData = kUnwindOff;
+    if (!rollback::SealExecMemoryOrFree(region, kRegion, "pso")) {
+        return false;
+    }
+    if (!rollback::RegisterUnwindOrFree(region, table, 1, "pso")) {
+        return false;
+    }
+    // Publish originals & metadata BEFORE atomic entry patch.
     g_orig = reinterpret_cast<SetBatchModeFn>(tramp);
     g_singleton = singleton;
     g_flagOffset = flagOffset;
     g_batchSize = reinterpret_cast<uint32_t*>(batchSize);
     g_batchTime = batchTime;
+    g_minInFlight = minInFlight;
+    if (g_minInFlight) {
+        int32_t v = 10;
+        g_origMinInFlight = SafeReadI32(g_minInFlight, &v) ? v : 10;
+    }
     g_region = region;
     g_active = active;
     g_t0 = GetTickCount64();
-    if (!PatchEntry(fn, stub, beforeGameCode)) {
-        Log("[pso] could not patch SetBatchMode at exe+0x%llX: fix not installed", static_cast<unsigned long long>(fn - game.base));
+
+    uint8_t insn[5] = {0xE9};
+    const int32_t rel32 = static_cast<int32_t>(rel);
+    memcpy(insn + 1, &rel32, sizeof rel32);
+    const rollback::RollbackOutcome outcome = rollback::CommitSingleSiteAtomic(
+        fn, kEntry, insn, sizeof insn, beforeGameCode, region, rollback::UnwindReg{table, true}, "pso");
+    if (!outcome.applied) {
+        if (outcome.canClearOriginals) {
+            g_orig = nullptr;
+            g_singleton = nullptr;
+            g_flagOffset = 0;
+            g_batchSize = nullptr;
+            g_batchTime = nullptr;
+            g_minInFlight = nullptr;
+            g_origMinInFlight = 10;
+            g_region = nullptr;
+            g_active = nullptr;
+        }
+        Log("[pso] could not patch SetBatchMode at exe+0x%llX (lostCas=%d, restored=%d): fix not installed",
+            static_cast<unsigned long long>(fn - game.base), outcome.lostCas ? 1 : 0, outcome.allRestored ? 1 : 0);
         return false;
     }
     g_fn = fn;
@@ -721,6 +970,9 @@ bool InstallPsoPrecompileFast(bool beforeGameCode)
 void SetPsoPrecompileFast(bool enabled)
 {
     g_enabled = enabled;   // the timer (if running) applies the change at its next check
+    if (!enabled) {
+        (void)RestoreMinInFlightLocked();
+    }
 }
 
 // Rule R1 (user decision 2026-11-11, GitHub issue 51: a freeze ~40 s after launch on the OBSE64 route, the game thread
@@ -790,8 +1042,14 @@ void PsoPrecompileWatchDriver()
             g_drvEmptySearches = 0;
             if (!g_drvLoggedFound) {
                 g_drvLoggedFound = true;
+                const uint32_t vid = ActiveGpuVendorId();
+                double minCores = kDefaultDriverBusyCores;
+                int needSec = kDefaultDriverBusySeconds;
+                DriverBusyThreshold(vid, g_drvCount, &minCores, &needSec);
                 Log("[pso] +%.1f s: %d driver compile thread(s) found (\"D3D Background Thread\"; one search %.1f ms): the "
-                      "driver-thread guard is active", Now() / 1000.0, g_drvCount, g_drvSearchMs);
+                      "driver-thread guard is active (%s%.0f %% of a core for %d s)",
+                      Now() / 1000.0, g_drvCount, g_drvSearchMs, vid == kVendorNvidia ? "NVIDIA warm-cache threshold " : "",
+                      minCores * 100.0, needSec);
             }
         } else if (++g_drvEmptySearches >= kDriverSearches) {
             g_drvGaveUp = true;
@@ -812,6 +1070,13 @@ void PsoPrecompileWatchDriver()
 
 void PsoPrecompileTestDriverBusy(double cores) { DriverBusy(cores); }
 
+void PsoPrecompileTestGpuVendor(int32_t vendorId, int driverThreads)
+{
+    g_testGpuVendor.store(vendorId, std::memory_order_relaxed);
+    g_testDrvCount.store(driverThreads, std::memory_order_relaxed);
+    g_drvBusySeconds = 0;
+}
+
 int PsoPrecompileTestOwnThreads(uint32_t* mainThread)
 {
     static OwnThread threads[kMaxOwnThreads];
@@ -823,6 +1088,144 @@ void SetPsoPrecompileFastBudget(float ms, int coldQueue)
 {
     g_budgetMs = ms;            // the timer's next check (re-applies the faster pace when the budget differs)
     g_coldQueue = coldQueue;    // the timer's next look
+}
+
+void SetPsoPrecompileLoadingBatch(int batch)
+{
+    if (batch < 0) batch = 0;
+    if (batch > 1024) batch = 1024;
+    g_loadingBatch.store(batch, std::memory_order_relaxed);
+}
+
+void PsoPrecompileLoadingTick(bool loadingActive)
+{
+    if (!g_fn || g_faulted.load(std::memory_order_relaxed) || !g_batchSize || !g_batchTime) return;
+    int targetBatch = g_loadingBatch.load(std::memory_order_relaxed);
+    if (targetBatch < 0) targetBatch = 0;
+    if (targetBatch > 1024) targetBatch = 1024;
+    const bool enabled = g_enabled.load(std::memory_order_relaxed) && targetBatch > 50;
+
+    bool inLoading = loadingActive || ScreenHold();
+    if (!inLoading && g_freezeKnown) {
+        int32_t named = -1, mode = -1;
+        if (ReadMenuFreeze(&named, &mode) && mode != 0) inLoading = true;
+    }
+
+    const bool precompiling = enabled && Precompiling();
+    bool cold = g_cold.load(std::memory_order_relaxed);
+    bool wantBurst = precompiling && inLoading && !cold;
+
+    // Check cold-cache queue guard BEFORE raising batch or MinPrecompileTasksInFlight.
+    if (wantBurst) {
+        const int coldQueue = g_coldQueue.load(std::memory_order_relaxed);
+        const int64_t queued = g_active ? *g_active : 0;
+        if (queued > g_maxQueue.load(std::memory_order_relaxed)) g_maxQueue = queued;
+        const int effColdQueue = (coldQueue > 0 && coldQueue < targetBatch * 8) ? (targetBatch * 8) : coldQueue;
+        if (effColdQueue > 0 && queued >= effColdQueue) {
+            MarkCold(Now(), "queue: pipelines queue up during loading burst, the driver compiles them for real (a cold shader cache)",
+                     static_cast<long long>(queued));
+            cold = true;
+            wantBurst = false;
+        }
+    }
+
+    if (wantBurst) {
+        const bool first = !g_inBurst.exchange(true, std::memory_order_relaxed);
+        const int req = g_requested.load(std::memory_order_relaxed);
+        if (req == kBackground && g_applied.load(std::memory_order_relaxed) != kFast &&
+            g_enabled.load(std::memory_order_relaxed) && !g_cold.load(std::memory_order_relaxed) &&
+            !g_faulted.load(std::memory_order_relaxed) && Precompiling()) {
+            if (g_testBeforeApplyLockHook) g_testBeforeApplyLockHook();
+            g_loadingNow.store(true, std::memory_order_relaxed);
+            Apply(kFast, "loading screen PSO burst", /*requireWarm=*/true);
+        }
+        int32_t loggedMin = -1;
+        bool writeOk = true;
+        bool appliedBurst = false;
+        AcquireSRWLockExclusive(&g_applyLock);
+        int curBatch = g_loadingBatch.load(std::memory_order_relaxed);
+        if (curBatch < 0) curBatch = 0;
+        if (curBatch > 1024) curBatch = 1024;
+        const bool stillEligible = !g_faulted.load(std::memory_order_relaxed) &&
+                                   g_enabled.load(std::memory_order_relaxed) && curBatch > 50 &&
+                                   !g_cold.load(std::memory_order_relaxed) && Precompiling();
+        if (stillEligible) {
+            const int32_t wantMin = curBatch > 512 ? curBatch : 512;
+            writeOk = SetMinInFlightUnderLock(wantMin, /*allowLowerOwned=*/false, &loggedMin, nullptr);
+            if (writeOk) {
+                writeOk = SafeRaiseBurstValues(g_batchSize, static_cast<uint32_t>(curBatch), g_batchTime, 40.0f);
+                if (!writeOk) {
+                    // Partial failure after minInFlight raise: undo our raise immediately while still serialized under g_applyLock!
+                    (void)RestoreMinInFlightUnderLock();
+                }
+            }
+            if (writeOk) {
+                g_appliedBounded = false;
+                g_appliedBudget = 0.0f;
+                appliedBurst = true;
+            } else {
+                g_faulted.store(true, std::memory_order_relaxed);
+                g_inBurst.store(false, std::memory_order_relaxed);
+            }
+        } else {
+            (void)RestoreMinInFlightUnderLock();
+            g_inBurst.store(false, std::memory_order_relaxed);
+        }
+        ReleaseSRWLockExclusive(&g_applyLock);
+        if (!writeOk || !appliedBurst) {
+            return;
+        }
+        if (first) {
+            Event("[pso] +%.1f s: loading-screen PSO burst active (batch=%d, time=40.0 ms, minInFlight=%d)",
+                  Now() / 1000.0, curBatch, loggedMin);
+        }
+        return;
+    }
+
+    // Keep shaderpipeline.MinPrecompileTasksInFlight >= worker pool size while warm precompiling outside play
+    // (stock default 10 starves our 14-thread PSOPrecompilePool down to ~11% CPU utilization between every batch!),
+    // and ALWAYS re-evaluate eligibility inside g_applyLock so a concurrent MarkCold or disable can never be overwritten
+    // by a stale pre-lock decision.
+    if (g_minInFlight) {
+        if (g_testBeforeNonBurstLockHook) g_testBeforeNonBurstLockHook();
+        bool writeOk = true;
+        AcquireSRWLockExclusive(&g_applyLock);
+        int curBatch = g_loadingBatch.load(std::memory_order_relaxed);
+        if (curBatch < 0) curBatch = 0;
+        if (curBatch > 1024) curBatch = 1024;
+        const bool curFaulted = g_faulted.load(std::memory_order_relaxed);
+        const bool curEnabled = g_enabled.load(std::memory_order_relaxed) && curBatch > 50;
+        const bool curCold = g_cold.load(std::memory_order_relaxed);
+        const int curInPlay = g_inPlay.load(std::memory_order_relaxed);
+        const bool curOutsidePlay = (curInPlay <= 0) || (curInPlay == 2 && g_inGameMenus.load(std::memory_order_relaxed));
+        const bool curPrecompiling = curEnabled && Precompiling();
+        if (!curFaulted) {
+            if (curPrecompiling && !curCold && curOutsidePlay) {
+                const int32_t wantMenuMin = g_origMinInFlight > 128 ? g_origMinInFlight : 128;
+                writeOk = SetMinInFlightUnderLock(wantMenuMin, /*allowLowerOwned=*/true, nullptr, nullptr);
+                if (!writeOk) {
+                    (void)RestoreMinInFlightUnderLock();
+                    g_faulted.store(true, std::memory_order_relaxed);
+                    g_inBurst.store(false, std::memory_order_relaxed);
+                }
+            } else {
+                (void)RestoreMinInFlightUnderLock();
+            }
+        }
+        ReleaseSRWLockExclusive(&g_applyLock);
+        if (!writeOk) {
+            return;
+        }
+    }
+
+    if (g_inBurst.exchange(false, std::memory_order_relaxed)) {
+        LookGuarded();
+        const int req = g_requested.load(std::memory_order_relaxed);
+        if (req >= 0) {
+            const int want = Wanted(req, g_inPlay.load(std::memory_order_relaxed), Precompiling());
+            Apply(want, "loading-screen PSO burst ended");
+        }
+    }
 }
 
 void PsoPrecompileTestTiming(uint32_t fastMaxMs, uint32_t driverRetryMs)
@@ -917,6 +1320,8 @@ void PsoPrecompileTestOriginal(void* fakeSetBatchMode)
     g_cold = false;
     g_drvBusySeconds = 0;
     g_drvPeakPct = 0;
+    g_testGpuVendor.store(-1, std::memory_order_relaxed);
+    g_testDrvCount.store(-1, std::memory_order_relaxed);
     g_loadingNow = false;
     g_appliedBounded = false;
     g_maxQueue = 0;
@@ -928,10 +1333,394 @@ void PsoPrecompileTestOriginal(void* fakeSetBatchMode)
     g_appliedBudget = 0.0f;
     g_budgetMs = 4.0f;
     g_coldQueue = 1000;
+    g_loadingBatch = 400;
+    g_inBurst = false;
+    RestoreMinInFlightLocked();
     g_fastMaxMs = kFastMaxMs;
     g_drvRetryMs = 10000;
     ForgetDriverThreads();
     ResetDriverSearch();
+}
+
+// Self-test: verifies loading-screen PSO burst & MinPrecompileTasksInFlight locking, restoration on disable/cold/!Precompiling/fault,
+// and zero writes to MinPrecompileTasksInFlight after g_faulted trips.
+bool PsoPrecompileTestLoadingBurstUnit()
+{
+    uint8_t* const savedFn = g_fn;
+    const SetBatchModeFn savedOrig = g_orig;
+    void** const savedSingleton = g_singleton;
+    const uint32_t savedFlagOff = g_flagOffset;
+    uint32_t* const savedBatchSize = g_batchSize;
+    float* const savedBatchTime = g_batchTime;
+    int32_t* const savedMinInFlight = g_minInFlight;
+    const int32_t savedOrigMin = g_origMinInFlight;
+    const bool savedRaised = g_minInFlightRaised;
+    const int32_t savedLastWrittenMin = g_lastWrittenMinInFlight;
+    void (*const savedHook)() = g_testBeforeNonBurstLockHook;
+    void (*const savedApplyHook)() = g_testBeforeApplyLockHook;
+    void (*const savedHookApplyHook)() = g_testBeforeHookApplyLockHook;
+    const uint64_t savedCalls = g_calls.load(std::memory_order_relaxed);
+    const uint64_t savedReplaced = g_replaced.load(std::memory_order_relaxed);
+    volatile int64_t* const savedActive = g_active;
+    const bool savedEnabled = g_enabled.load(std::memory_order_relaxed);
+    const bool savedCold = g_cold.load(std::memory_order_relaxed);
+    const char* const savedColdWhy = g_coldWhy.load(std::memory_order_relaxed);
+    const uint64_t savedColdMs = g_coldMs.load(std::memory_order_relaxed);
+    const int64_t savedMaxQueue = g_maxQueue.load(std::memory_order_relaxed);
+    const bool savedFaulted = g_faulted.load(std::memory_order_relaxed);
+    const bool savedInBurst = g_inBurst.load(std::memory_order_relaxed);
+    const bool savedLoadingNow = g_loadingNow.load(std::memory_order_relaxed);
+    const bool savedOurs = g_ours.load(std::memory_order_relaxed);
+    const bool savedAppliedBounded = g_appliedBounded.load(std::memory_order_relaxed);
+    const float savedAppliedBudget = g_appliedBudget.load(std::memory_order_relaxed);
+    const uint64_t savedSwitchesFast = g_switchesFast.load(std::memory_order_relaxed);
+    const uint64_t savedHandBacks = g_handBacks.load(std::memory_order_relaxed);
+    const int savedEventLines = g_eventLines.load(std::memory_order_relaxed);
+    const int savedLoadingBatch = g_loadingBatch.load(std::memory_order_relaxed);
+    const int savedColdQueue = g_coldQueue.load(std::memory_order_relaxed);
+    const int savedInPlay = g_inPlay.load(std::memory_order_relaxed);
+    const int savedReq = g_requested.load(std::memory_order_relaxed);
+    const int savedApp = g_applied.load(std::memory_order_relaxed);
+    const bool savedFreezeKnown = g_freezeKnown;
+    const uint64_t savedFirstSeen = g_firstSeenMs.load(std::memory_order_relaxed);
+    const uint64_t savedDoneMs = g_doneMs.load(std::memory_order_relaxed);
+    const uint64_t savedFastMs = g_fastMs.load(std::memory_order_relaxed);
+    const uint64_t savedGameModeMs = g_gameModeMs.load(std::memory_order_relaxed);
+    const uint64_t savedFastAtStart = g_fastAtStart;
+    const bool savedRunning = g_running;
+    const ULONGLONG savedLastCheck = g_lastCheck;
+    const bool savedPlayed = g_played.load(std::memory_order_relaxed);
+    const ULONGLONG savedPlaySince = g_playSince;
+    const bool savedMenuSeen = g_menuSeen;
+
+    static uint8_t fakeCache[0x200]{};
+    static void* fakeCachePtr = fakeCache;
+    uint32_t fakeBatch = 50;
+    float fakeTime = 16.0f;
+    int32_t fakeMin = 10;
+    int64_t fakeActive = 0;
+    static int dummyFnByte = 0;
+
+    static int s_lastOrigMode = -1;
+    static int s_fastOrigCalls = 0;
+    static int s_bgOrigCalls = 0;
+    static uint32_t* s_origRefreshBatch = nullptr;
+    static float* s_origRefreshTime = nullptr;
+    s_lastOrigMode = -1;
+    s_fastOrigCalls = 0;
+    s_bgOrigCalls = 0;
+    s_origRefreshBatch = nullptr;
+    s_origRefreshTime = nullptr;
+    auto noopOrig = +[](int m) {
+        s_lastOrigMode = m;
+        if (m == kFast) ++s_fastOrigCalls;
+        if (m == kBackground) {
+            ++s_bgOrigCalls;
+            if (s_origRefreshBatch) *s_origRefreshBatch = 1;
+            if (s_origRefreshTime) *s_origRefreshTime = 0.5f;
+        }
+    };
+    g_fn = reinterpret_cast<uint8_t*>(&dummyFnByte);
+    g_orig = noopOrig;
+    g_singleton = &fakeCachePtr;
+    g_flagOffset = 0x140;
+    g_batchSize = &fakeBatch;
+    g_batchTime = &fakeTime;
+    g_minInFlight = &fakeMin;
+    g_origMinInFlight = 10;
+    g_minInFlightRaised = false;
+    g_lastWrittenMinInFlight = 0;
+    g_testBeforeNonBurstLockHook = nullptr;
+    g_testBeforeApplyLockHook = nullptr;
+    g_testBeforeHookApplyLockHook = nullptr;
+    g_active = &fakeActive;
+    g_freezeKnown = false;
+    g_enabled.store(true, std::memory_order_relaxed);
+    g_cold.store(false, std::memory_order_relaxed);
+    g_faulted.store(false, std::memory_order_relaxed);
+    g_inBurst.store(false, std::memory_order_relaxed);
+    g_loadingBatch.store(400, std::memory_order_relaxed);
+    g_coldQueue.store(1000, std::memory_order_relaxed);
+    g_inPlay.store(0, std::memory_order_relaxed);
+    g_requested.store(kBackground, std::memory_order_relaxed);
+    g_applied.store(kBackground, std::memory_order_relaxed);
+
+    // 1. Warm loading burst raises batchSize/batchTime/minInFlight
+    fakeCache[0x140] = 1;
+    PsoPrecompileLoadingTick(true);
+    const bool burstRaisedOk = (fakeBatch == 400 && fakeTime == 40.0f && fakeMin == 512 && g_inBurst.load());
+
+    // 2. Exiting loading while still precompiling outside play clears burst and lowers minInFlight 512 -> 128
+    PsoPrecompileLoadingTick(false);
+    const bool burstClearedOk = !g_inBurst.load();
+    g_inPlay.store(0, std::memory_order_relaxed);
+    fakeMin = 512;
+    g_minInFlightRaised = true;
+    g_lastWrittenMinInFlight = 512;
+    PsoPrecompileLoadingTick(false);
+    const bool menuPrecompileOk = (fakeMin == 128 && g_minInFlightRaised && g_lastWrittenMinInFlight == 128);
+
+    // 3. Precompiling finishes -> minInFlight restored to stock 10
+    fakeCache[0x140] = 0;
+    PsoPrecompileLoadingTick(false);
+    const bool doneRestoredOk = (fakeMin == 10 && !g_minInFlightRaised);
+
+    // 4. Re-enter burst, then disable live -> immediately restores minInFlight to 10
+    fakeCache[0x140] = 1;
+    PsoPrecompileLoadingTick(true);
+    const bool reRaisedOk = (fakeMin == 512 && g_minInFlightRaised);
+    SetPsoPrecompileFast(false);
+    const bool disableRestoredOk = (fakeMin == 10 && !g_minInFlightRaised);
+    PsoPrecompileLoadingTick(true);
+    const bool staysOffOk = (fakeMin == 10 && !g_inBurst.load());
+
+    // 5. Re-enable & enter burst, then trip cold-cache queue guard -> restores minInFlight to 10
+    SetPsoPrecompileFast(true);
+    PsoPrecompileLoadingTick(true);
+    fakeActive = 5000;  // >= effColdQueue (400 * 8 = 3200)
+    PsoPrecompileLoadingTick(true);
+    const bool coldRestoredOk = (g_cold.load() && fakeMin == 10 && !g_minInFlightRaised && !g_inBurst.load());
+
+    // 6. Fault on bad minInFlight pointer latches g_faulted and clears g_inBurst; subsequent ticks NEVER write minInFlight!
+    g_cold.store(false, std::memory_order_relaxed);
+    fakeActive = 0;
+    void* const noAccess = VirtualAlloc(nullptr, 0x1000, MEM_RESERVE | MEM_COMMIT, PAGE_NOACCESS);
+    bool faultLatchOk = false;
+    if (noAccess) {
+        g_minInFlight = static_cast<int32_t*>(noAccess);
+        PsoPrecompileLoadingTick(true);
+        faultLatchOk = g_faulted.load() && !g_inBurst.load();
+        VirtualFree(noAccess, 0, MEM_RELEASE);
+    }
+    g_minInFlight = &fakeMin;
+    fakeMin = 77;
+    PsoPrecompileLoadingTick(true);
+    const bool noWriteAfterFaultOk = (fakeMin == 77);
+
+    // 7. Partial burst failure: minInFlight raises 10 -> 512, then batchTime faults -> immediately undoes minInFlight back to 10 under lock!
+    g_faulted.store(false, std::memory_order_relaxed);
+    g_cold.store(false, std::memory_order_relaxed);
+    g_enabled.store(true, std::memory_order_relaxed);
+    g_minInFlightRaised = false;
+    g_lastWrittenMinInFlight = 0;
+    fakeMin = 10;
+    g_origMinInFlight = 10;
+    fakeCache[0x140] = 1;
+    void* const noAccessTime = VirtualAlloc(nullptr, 0x1000, MEM_RESERVE | MEM_COMMIT, PAGE_NOACCESS);
+    bool partialUndoOk = false;
+    if (noAccessTime) {
+        g_batchTime = static_cast<float*>(noAccessTime);
+        PsoPrecompileLoadingTick(true);
+        partialUndoOk = g_faulted.load() && !g_inBurst.load() && fakeMin == 10 && !g_minInFlightRaised;
+        g_batchTime = &fakeTime;
+        VirtualFree(noAccessTime, 0, MEM_RELEASE);
+    }
+
+    // 8. Stale non-burst race: MarkCold or SetPsoPrecompileFast(false) fires between sampling and lock -> MUST NOT re-raise 128!
+    g_faulted.store(false, std::memory_order_relaxed);
+    g_cold.store(false, std::memory_order_relaxed);
+    g_enabled.store(true, std::memory_order_relaxed);
+    g_inPlay.store(0, std::memory_order_relaxed);
+    fakeMin = 10;
+    g_origMinInFlight = 10;
+    g_minInFlightRaised = false;
+    g_lastWrittenMinInFlight = 0;
+    g_testBeforeNonBurstLockHook = +[]() { MarkCold(100, "test race", 9999); };
+    PsoPrecompileLoadingTick(false);
+    g_testBeforeNonBurstLockHook = nullptr;
+    const bool staleColdRaceOk = (g_cold.load() && fakeMin == 10 && !g_minInFlightRaised);
+
+    g_cold.store(false, std::memory_order_relaxed);
+    g_enabled.store(true, std::memory_order_relaxed);
+    fakeMin = 10;
+    g_testBeforeNonBurstLockHook = +[]() { SetPsoPrecompileFast(false); };
+    PsoPrecompileLoadingTick(false);
+    g_testBeforeNonBurstLockHook = nullptr;
+    const bool staleDisableRaceOk = (!g_enabled.load() && fakeMin == 10 && !g_minInFlightRaised);
+
+    // 9. Failed restore retains g_minInFlightRaised until a subsequent restore succeeds; external write is NEVER clobbered!
+    g_enabled.store(true, std::memory_order_relaxed);
+    g_cold.store(false, std::memory_order_relaxed);
+    g_faulted.store(false, std::memory_order_relaxed);
+    bool failedRestoreRetainsOk = false;
+    void* const rwPage = VirtualAlloc(nullptr, 0x1000, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE);
+    if (rwPage) {
+        auto* const minCell = static_cast<int32_t*>(rwPage);
+        *minCell = 10;
+        g_minInFlight = minCell;
+        g_origMinInFlight = 10;
+        g_minInFlightRaised = false;
+        g_lastWrittenMinInFlight = 0;
+        PsoPrecompileLoadingTick(true);  // raises to 512
+        DWORD oldProt = 0;
+        VirtualProtect(rwPage, 0x1000, PAGE_READONLY, &oldProt);
+        const bool firstRestore = RestoreMinInFlightLocked();  // write faults -> MUST return false & keep raised=true!
+        const bool stayedRaised = (!firstRestore && g_minInFlightRaised && *minCell == 512);
+        VirtualProtect(rwPage, 0x1000, PAGE_READWRITE, &oldProt);
+        const bool secondRestore = RestoreMinInFlightLocked();  // now succeeds -> restores 10 & clears raised!
+        failedRestoreRetainsOk = stayedRaised && secondRestore && !g_minInFlightRaised && *minCell == 10;
+        VirtualFree(rwPage, 0, MEM_RELEASE);
+    }
+    g_minInFlight = &fakeMin;
+    fakeMin = 10;
+    g_origMinInFlight = 10;
+    g_minInFlightRaised = false;
+    g_lastWrittenMinInFlight = 0;
+    PsoPrecompileLoadingTick(true);  // raises to 512
+    fakeMin = 64;                    // external user/engine override
+    const bool extOk = RestoreMinInFlightLocked() && !g_minInFlightRaised && fakeMin == 64;
+
+    // 10. Higher pre-existing value (>= wantMenuMin) is not written and MUST NOT mark g_minInFlightRaised = true!
+    fakeMin = 256;
+    g_origMinInFlight = 10;
+    g_minInFlightRaised = false;
+    g_lastWrittenMinInFlight = 0;
+    PsoPrecompileLoadingTick(false);
+    const bool alreadyHighNotOwnedOk = (fakeMin == 256 && !g_minInFlightRaised);
+
+    // 11. Pre-Apply mode race (disable): monitor disables between selecting kFast and entering Apply's lock -> MUST NOT call g_orig(kFast)!
+    g_enabled.store(true, std::memory_order_relaxed);
+    g_cold.store(false, std::memory_order_relaxed);
+    g_faulted.store(false, std::memory_order_relaxed);
+    g_inBurst.store(false, std::memory_order_relaxed);
+    g_ours.store(false, std::memory_order_relaxed);
+    g_requested.store(kBackground, std::memory_order_relaxed);
+    g_applied.store(kBackground, std::memory_order_relaxed);
+    fakeMin = 10;
+    fakeBatch = 50;
+    fakeTime = 16.0f;
+    g_origMinInFlight = 10;
+    g_minInFlightRaised = false;
+    g_lastWrittenMinInFlight = 0;
+    fakeCache[0x140] = 1;
+    s_fastOrigCalls = 0;
+    s_lastOrigMode = -1;
+    g_testBeforeApplyLockHook = +[]() { SetPsoPrecompileFast(false); };
+    PsoPrecompileLoadingTick(true);
+    g_testBeforeApplyLockHook = nullptr;
+    const bool preApplyDisableRaceOk =
+        (!g_enabled.load() && s_fastOrigCalls == 0 && g_applied.load() == kBackground && !g_ours.load() &&
+         fakeMin == 10 && !g_inBurst.load());
+
+    // 12. Pre-Apply mode race (MarkCold): cold-cache fires between selecting kFast and entering Apply's lock -> MUST NOT call g_orig(kFast)!
+    g_enabled.store(true, std::memory_order_relaxed);
+    g_cold.store(false, std::memory_order_relaxed);
+    g_faulted.store(false, std::memory_order_relaxed);
+    g_inBurst.store(false, std::memory_order_relaxed);
+    g_ours.store(false, std::memory_order_relaxed);
+    g_requested.store(kBackground, std::memory_order_relaxed);
+    g_applied.store(kBackground, std::memory_order_relaxed);
+    fakeMin = 10;
+    s_fastOrigCalls = 0;
+    s_lastOrigMode = -1;
+    g_testBeforeApplyLockHook = +[]() { MarkCold(200, "test pre-apply cold", 9999); };
+    PsoPrecompileLoadingTick(true);
+    g_testBeforeApplyLockHook = nullptr;
+    const bool preApplyColdRaceOk =
+        (g_cold.load() && s_fastOrigCalls == 0 && g_applied.load() == kBackground && !g_ours.load() &&
+         fakeMin == 10 && !g_inBurst.load());
+
+    // 13. Partial SafeRaiseBurstValues write fault: batchSize written, then read-only batchTime write faults -> rolls back BOTH batchSize and minInFlight!
+    g_enabled.store(true, std::memory_order_relaxed);
+    g_cold.store(false, std::memory_order_relaxed);
+    g_faulted.store(false, std::memory_order_relaxed);
+    g_inBurst.store(false, std::memory_order_relaxed);
+    g_minInFlightRaised = false;
+    g_lastWrittenMinInFlight = 0;
+    fakeMin = 10;
+    fakeBatch = 50;
+    bool roTimeUndoOk = false;
+    void* const roTimePage = VirtualAlloc(nullptr, 0x1000, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE);
+    if (roTimePage) {
+        auto* const roTime = static_cast<float*>(roTimePage);
+        *roTime = 16.0f;
+        DWORD oldProt = 0;
+        VirtualProtect(roTimePage, 0x1000, PAGE_READONLY, &oldProt);
+        g_batchTime = roTime;
+        PsoPrecompileLoadingTick(true);
+        roTimeUndoOk = g_faulted.load() && !g_inBurst.load() && fakeMin == 10 && !g_minInFlightRaised && fakeBatch == 50;
+        g_batchTime = &fakeTime;
+        VirtualFree(roTimePage, 0, MEM_RELEASE);
+    }
+
+    // 14. Game SetBatchModeHook interleaving: previously applied Background (!g_ours), warm menu selects Fast,
+    //     monitor disables BEFORE Apply acquires g_applyLock -> MUST still forward ONE Background call to g_orig
+    //     (zero Fast calls) so the engine rereads its stock batchSize/batchTime cvars!
+    g_enabled.store(true, std::memory_order_relaxed);
+    g_cold.store(false, std::memory_order_relaxed);
+    g_faulted.store(false, std::memory_order_relaxed);
+    g_inBurst.store(false, std::memory_order_relaxed);
+    g_ours.store(false, std::memory_order_relaxed);
+    g_inPlay.store(0, std::memory_order_relaxed);
+    g_requested.store(kBackground, std::memory_order_relaxed);
+    g_applied.store(kBackground, std::memory_order_relaxed);
+    fakeCache[0x140] = 1;
+    fakeBatch = 99;
+    fakeTime = 7.5f;
+    s_origRefreshBatch = &fakeBatch;
+    s_origRefreshTime = &fakeTime;
+    s_fastOrigCalls = 0;
+    s_bgOrigCalls = 0;
+    g_testBeforeHookApplyLockHook = +[]() { SetPsoPrecompileFast(false); };
+    SetBatchModeHook(kBackground);
+    g_testBeforeHookApplyLockHook = nullptr;
+    s_origRefreshBatch = nullptr;
+    s_origRefreshTime = nullptr;
+    const bool hookRefreshPreservedOk =
+        (!g_enabled.load() && s_bgOrigCalls == 1 && s_fastOrigCalls == 0 && fakeBatch == 1 && fakeTime == 0.5f &&
+         g_applied.load() == kBackground && !g_ours.load());
+
+    // Restore all globals cleanly
+    g_fn = savedFn;
+    g_orig = savedOrig;
+    g_singleton = savedSingleton;
+    g_flagOffset = savedFlagOff;
+    g_batchSize = savedBatchSize;
+    g_batchTime = savedBatchTime;
+    g_minInFlight = savedMinInFlight;
+    g_origMinInFlight = savedOrigMin;
+    g_minInFlightRaised = savedRaised;
+    g_lastWrittenMinInFlight = savedLastWrittenMin;
+    g_testBeforeNonBurstLockHook = savedHook;
+    g_testBeforeApplyLockHook = savedApplyHook;
+    g_testBeforeHookApplyLockHook = savedHookApplyHook;
+    g_calls.store(savedCalls, std::memory_order_relaxed);
+    g_replaced.store(savedReplaced, std::memory_order_relaxed);
+    g_active = savedActive;
+    g_enabled.store(savedEnabled, std::memory_order_relaxed);
+    g_cold.store(savedCold, std::memory_order_relaxed);
+    g_coldWhy.store(savedColdWhy, std::memory_order_relaxed);
+    g_coldMs.store(savedColdMs, std::memory_order_relaxed);
+    g_maxQueue.store(savedMaxQueue, std::memory_order_relaxed);
+    g_faulted.store(savedFaulted, std::memory_order_relaxed);
+    g_inBurst.store(savedInBurst, std::memory_order_relaxed);
+    g_loadingNow.store(savedLoadingNow, std::memory_order_relaxed);
+    g_ours.store(savedOurs, std::memory_order_relaxed);
+    g_appliedBounded.store(savedAppliedBounded, std::memory_order_relaxed);
+    g_appliedBudget.store(savedAppliedBudget, std::memory_order_relaxed);
+    g_switchesFast.store(savedSwitchesFast, std::memory_order_relaxed);
+    g_handBacks.store(savedHandBacks, std::memory_order_relaxed);
+    g_eventLines.store(savedEventLines, std::memory_order_relaxed);
+    g_loadingBatch.store(savedLoadingBatch, std::memory_order_relaxed);
+    g_coldQueue.store(savedColdQueue, std::memory_order_relaxed);
+    g_inPlay.store(savedInPlay, std::memory_order_relaxed);
+    g_requested.store(savedReq, std::memory_order_relaxed);
+    g_applied.store(savedApp, std::memory_order_relaxed);
+    g_freezeKnown = savedFreezeKnown;
+    g_firstSeenMs.store(savedFirstSeen, std::memory_order_relaxed);
+    g_doneMs.store(savedDoneMs, std::memory_order_relaxed);
+    g_fastMs.store(savedFastMs, std::memory_order_relaxed);
+    g_gameModeMs.store(savedGameModeMs, std::memory_order_relaxed);
+    g_fastAtStart = savedFastAtStart;
+    g_running = savedRunning;
+    g_lastCheck = savedLastCheck;
+    g_played.store(savedPlayed, std::memory_order_relaxed);
+    g_playSince = savedPlaySince;
+    g_menuSeen = savedMenuSeen;
+    return burstRaisedOk && burstClearedOk && menuPrecompileOk && doneRestoredOk && reRaisedOk && disableRestoredOk &&
+           staysOffOk && coldRestoredOk && faultLatchOk && noWriteAfterFaultOk && partialUndoOk &&
+           staleColdRaceOk && staleDisableRaceOk && failedRestoreRetainsOk && extOk && alreadyHighNotOwnedOk &&
+           preApplyDisableRaceOk && preApplyColdRaceOk && roTimeUndoOk && hookRefreshPreservedOk;
 }
 
 }  // namespace opf

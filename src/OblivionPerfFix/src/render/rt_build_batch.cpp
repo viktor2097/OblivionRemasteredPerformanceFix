@@ -55,6 +55,7 @@
 //   Render: push rbp; push rbx; push r12; ... mov r12,rdx; mov rbx,rcx; ... (+0x2FF2) mov rdx,r12; mov rcx,rbx; call
 //     the ray-tracing update; its only pointer in .rdata is its vtable slot
 #include "common.h"
+#include "rollback_safe.h"
 
 #include <atomic>
 #include <cstdio>
@@ -334,11 +335,12 @@ bool InstallRayTracingBuildBatch(bool beforeGameCode)
     memcpy(g_region + 22, kMovRsiRcx, sizeof kMovRsiRcx);
     memcpy(g_region + 25, jmpAbs, 6);
     memcpy(g_region + 31, &resume, 8);
-    DWORD old;
-    if (!VirtualProtect(g_region, 64, PAGE_EXECUTE_READ, &old)) return failFree("trampoline protection");
-    FlushInstructionCache(GetCurrentProcess(), g_region, 64);
     const int64_t rel = g_region - (call + 5);
     if (rel != static_cast<int32_t>(rel)) return failFree("out of reach");
+    if (!rollback::SealExecMemoryOrFree(g_region, 64, "rtbatch")) {
+        g_region = nullptr;
+        return Fail("trampoline protection");
+    }
 
     g_request = reinterpret_cast<RequestFn>(request);
     g_queue = reinterpret_cast<RequestFn>(g_region + 16);
@@ -349,13 +351,24 @@ bool InstallRayTracingBuildBatch(bool beforeGameCode)
     g_initRhiReturn = initRhi + kInitRhiCall + 5;
     g_immediate = immediate;
     // The flush first, so a queued request always has its batch; then the gate.
-    if (!WritePointer(slot, reinterpret_cast<void*>(&RenderHook))) return failFree("could not write Render's vtable slot");
     uint8_t c[5] = {0xE8};
     const int32_t r32 = static_cast<int32_t>(rel);
     memcpy(c + 1, &r32, 4);
-    if (!WriteCode(call, c)) {
-        WritePointer(slot, render);
-        return failFree("call patch failed");
+    const rollback::PatchSite sites[2] = {
+        rollback::PatchSite::MakePointer(slot, reinterpret_cast<void*>(&RenderHook)),
+        rollback::PatchSite::MakeCode(call, c, 5),
+    };
+    const rollback::RollbackOutcome outcome = rollback::ApplyPatchTransaction(
+        sites, g_region, {}, /*liveExposed=*/!beforeGameCode, "rtbatch");
+    if (!outcome.applied) {
+        if (outcome.canClearOriginals) {
+            g_request = nullptr;
+            g_queue = nullptr;
+            g_process = nullptr;
+            g_render = nullptr;
+            g_region = nullptr;
+        }
+        return Fail(outcome.failedSite == 0 ? "could not write Render's vtable slot" : "call patch failed");
     }
     g_callSite = call;
     g_slot = slot;

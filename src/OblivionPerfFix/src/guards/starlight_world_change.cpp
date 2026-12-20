@@ -59,6 +59,7 @@
 // Lab tools (not in the public source): the StreamZones timer times the same slot-1 entry and StarlightProbe hooks the creator by its
 // first bytes; whichever installs second does not install there (logged). They cannot share these entries.
 #include "common.h"
+#include "rollback_safe.h"
 
 #include <atomic>
 #include <cstdio>
@@ -839,6 +840,12 @@ uint8_t* MakeStub(uint8_t* entry, size_t len, const void* hook, const char** why
 {
     uint8_t* const mem = AllocNearGame(64);
     if (!mem) { *why = "no memory near the game's code"; return nullptr; }
+    const int64_t rel = (mem + 32) - (entry + 5);
+    if (rel != static_cast<int32_t>(rel)) {
+        FreeOwnCode(mem);
+        *why = "a stub could not be made";
+        return nullptr;
+    }
     const uint8_t jmpAbs[6] = {0xFF, 0x25, 0, 0, 0, 0};
     uint8_t* const resume = entry + len;
     memcpy(mem, entry, len);
@@ -846,28 +853,24 @@ uint8_t* MakeStub(uint8_t* entry, size_t len, const void* hook, const char** why
     memcpy(mem + len + 6, &resume, 8);
     memcpy(mem + 32, jmpAbs, 6);
     memcpy(mem + 32 + 6, &hook, 8);
-    DWORD old;
-    const int64_t rel = (mem + 32) - (entry + 5);
-    if (!VirtualProtect(mem, 64, PAGE_EXECUTE_READ, &old) || rel != static_cast<int32_t>(rel)) {
-        FreeOwnCode(mem);
+    if (!rollback::SealExecMemoryOrFree(mem, 64, "starlight")) {
         *why = "a stub could not be made";
         return nullptr;
     }
-    FlushInstructionCache(GetCurrentProcess(), mem, 64);
     return mem;
 }
 
-bool JumpTo(uint8_t* entry, size_t len, uint8_t* stub)
+rollback::PatchSite MakeJumpSite(uint8_t* entry, size_t len, uint8_t* stub)
 {
     uint8_t jmp[8] = {0xE9, 0, 0, 0, 0, 0x90, 0x90, 0x90};
     const int32_t r32 = static_cast<int32_t>((stub + 32) - (entry + 5));
     memcpy(jmp + 1, &r32, 4);
-    return WriteCode(entry, std::span<const uint8_t>(jmp, len));
+    return rollback::PatchSite::MakeCode(entry, jmp, len);
 }
 
 // The other characters' part: the creator's entry jump, the update slot and the pawn creation's entry jump, all or none
 // (review R2-1: the held starts rely on the creator clearing a reused light, so the creator is not optional). Each step is
-// rolled back if a later one fails; the player's part stays either way.
+// rolled back and verified if a later one fails; the player's part stays either way.
 bool InstallOthers(const GameModule& game, const StarlightFixInfo& d)
 {
     void** const updateSlot = const_cast<void**>(&d.vtable[2]);
@@ -887,22 +890,26 @@ bool InstallOthers(const GameModule& game, const StarlightFixInfo& d)
     g_creatorTramp = reinterpret_cast<CreatorFn>(cmem);
     g_pairTramp = reinterpret_cast<PairFn>(pmem);
     g_updateOrig = reinterpret_cast<UpdateFn>(d.update);
-    auto undo = [&](int step, const char* what) {
-        if (step >= 2) WritePointer(updateSlot, d.update);
-        if (step >= 1) WriteCode(d.create, std::span<const uint8_t>(cmem, kCreatorEntryLen));  // the creator's own first bytes back
-        g_creatorTramp = nullptr;
-        g_pairTramp = nullptr;
-        g_updateOrig = nullptr;
-        g_updateSlot = nullptr;
-        FreeOwnCode(pmem);
-        if (step == 0) FreeOwnCode(cmem);  // once jumped to, a stub is left in place (a call may be on its way through it)
-        Log("[starlight] could not patch %s: other characters not covered", what);
-        return false;
-    };
-    if (!JumpTo(d.create, kCreatorEntryLen, cmem)) return undo(0, "the Light effect's creator");
-    if (!WritePointer(updateSlot, reinterpret_cast<void*>(&UpdateHook))) return undo(1, "the Light effect's update slot");
     g_updateSlot = updateSlot;
-    if (!JumpTo(d.pair, kPairEntryLen, pmem)) return undo(2, "the pawn creation");
+    const rollback::PatchSite sites[3] = {
+        MakeJumpSite(d.create, kCreatorEntryLen, cmem),
+        rollback::PatchSite::MakePointer(updateSlot, reinterpret_cast<void*>(&UpdateHook)),
+        MakeJumpSite(d.pair, kPairEntryLen, pmem),
+    };
+    const rollback::RollbackOutcome outcome = rollback::ApplyPatchTransaction(
+        sites, pmem, {}, CurrentLoadStage() == LoadStage::Late, "starlight", rollback::RollbackOps{}, cmem);
+    if (!outcome.applied) {
+        if (outcome.canClearOriginals) {
+            g_creatorTramp = nullptr;
+            g_pairTramp = nullptr;
+            g_updateOrig = nullptr;
+            g_updateSlot = nullptr;
+        }
+        static const char* const kWhat[3] = {"the Light effect's creator", "the Light effect's update slot", "the pawn creation"};
+        Log("[starlight] could not patch %s: other characters not covered",
+            outcome.failedSite < 3 ? kWhat[outcome.failedSite] : "other characters");
+        return false;
+    }
     g_creator = d.create;
     g_creatorMem = cmem;
     g_pair = d.pair;
@@ -935,6 +942,8 @@ bool ApplyStarlightWorldChangeFix()
     if (!others) d.pair = nullptr;
     uint8_t* const mem = AllocNearGame(64);
     if (!mem) { Log("[starlight] no memory near the game's code: fix not installed"); return false; }
+    const int64_t rel = (mem + 32) - (d.handler + 5);
+    if (rel != static_cast<int32_t>(rel)) { FreeOwnCode(mem); Log("[starlight] stub out of reach: fix not installed"); return false; }
     // mem+0: trampoline (the handler's first 5 bytes, jmp [rip] back); +32: jmp [rip] to HandlerHook
     const uint8_t jmpAbs[6] = {0xFF, 0x25, 0, 0, 0, 0};
     uint8_t* const resume = d.handler + kHandlerEntry;
@@ -944,11 +953,10 @@ bool ApplyStarlightWorldChangeFix()
     memcpy(mem + kHandlerEntry + 6, &resume, 8);
     memcpy(mem + 32, jmpAbs, 6);
     memcpy(mem + 32 + 6, &hook, 8);
-    DWORD old;
-    if (!VirtualProtect(mem, 64, PAGE_EXECUTE_READ, &old)) { FreeOwnCode(mem); Log("[starlight] could not make the stub executable: fix not installed"); return false; }
-    FlushInstructionCache(GetCurrentProcess(), mem, 64);
-    const int64_t rel = (mem + 32) - (d.handler + 5);
-    if (rel != static_cast<int32_t>(rel)) { FreeOwnCode(mem); Log("[starlight] stub out of reach: fix not installed"); return false; }
+    if (!rollback::SealExecMemoryOrFree(mem, 64, "starlight")) {
+        Log("[starlight] could not make the stub executable: fix not installed");
+        return false;
+    }
     g_player = d.player;
     g_vtable = d.vtable;
     g_sendStart = reinterpret_cast<StartFn>(d.sendStart);
@@ -961,10 +969,14 @@ bool ApplyStarlightWorldChangeFix()
     uint8_t jmp[kHandlerEntry] = {0xE9};
     const int32_t r32 = static_cast<int32_t>(rel);
     memcpy(jmp + 1, &r32, 4);
-    if (!WriteCode(d.handler, std::span<const uint8_t>(jmp, kHandlerEntry))) {
-        g_tramp = nullptr;
-        g_mem = nullptr;
-        FreeOwnCode(mem);
+    const rollback::PatchSite site = rollback::PatchSite::MakeCode(d.handler, jmp, kHandlerEntry);
+    const rollback::RollbackOutcome outcome = rollback::ApplyPatchTransaction(
+        std::span<const rollback::PatchSite>(&site, 1), mem, {}, CurrentLoadStage() == LoadStage::Late, "starlight");
+    if (!outcome.applied) {
+        if (outcome.canClearOriginals) {
+            g_tramp = nullptr;
+            g_mem = nullptr;
+        }
         Log("[starlight] could not patch the pawn-arrival handler: fix not installed");
         return false;
     }

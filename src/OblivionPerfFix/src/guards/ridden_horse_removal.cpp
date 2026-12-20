@@ -49,6 +49,7 @@
 // then live (`RiddenHorseRemovalFix=0`: AActor::Destroy as stock). Not found (patterns, offsets that disagree) or
 // another mod's hook on the site: not installed, one log line.
 #include "common.h"
+#include "rollback_safe.h"
 
 #include <windows.h>
 
@@ -228,6 +229,27 @@ std::atomic<uint64_t> g_calls{0}, g_player{0}, g_requested{0}, g_swapped{0}, g_k
 std::atomic<uint8_t*> g_keptPc{nullptr}, g_keptRider{nullptr};
 uint64_t g_loggedPlayer = 0;
 bool g_testFailTravelWrite = false, g_testFailRestore = false;  // self-test only: the install's failure paths
+struct TestWriteCtx {
+    uint8_t* site0 = nullptr;
+    uint8_t* site1 = nullptr;
+    bool failTravel = false;
+    bool failRestore = false;
+    bool site0Written = false;
+};
+TestWriteCtx g_testWriteCtx{};
+
+bool TestWriteCode(void* at, std::span<const uint8_t> bytes)
+{
+    if (g_testWriteCtx.failTravel && at == g_testWriteCtx.site1) return false;
+    if (at == g_testWriteCtx.site0) {
+        if (!g_testWriteCtx.site0Written) {
+            g_testWriteCtx.site0Written = true;
+            return WriteCode(at, bytes);
+        }
+        if (g_testWriteCtx.failRestore) return false;
+    }
+    return WriteCode(at, bytes);
+}
 int g_logged = 0;
 
 bool Fail(const char* why)
@@ -751,18 +773,6 @@ bool InstallRiddenHorseRemovalFix(bool beforeGameCode, bool enabled)
     const int nSites = d.avSite ? 8 : 4;
     uint8_t* const stub = AllocNearGame(kMaxSites * kStubSize);
     if (!stub) return Fail("no memory near the game's code");
-    BuildStub(stub, reinterpret_cast<const void*>(&Wrap));
-    BuildJump(stub + kStubSize, reinterpret_cast<const void*>(&TravelWrap));
-    BuildCombatStub(stub + 2 * kStubSize, reinterpret_cast<const void*>(&CombatWorld));
-    BuildJump(stub + 4 * kStubSize, reinterpret_cast<const void*>(&AvSet));
-    BuildJump(stub + 5 * kStubSize, reinterpret_cast<const void*>(&AvChanged));
-    BuildJump(stub + 6 * kStubSize, reinterpret_cast<const void*>(&AvEnc));
-    DWORD old;
-    if (!VirtualProtect(stub, kMaxSites * kStubSize, PAGE_EXECUTE_READ, &old)) {
-        FreeOwnCode(stub);
-        return Fail("stub protection");
-    }
-    FlushInstructionCache(GetCurrentProcess(), stub, kMaxSites * kStubSize);
     uint8_t* const sites[kMaxSites] = {d.site, d.travelSite, d.combatSite, d.combatSite2, d.avSite, d.avSite2, d.avSite3, d.avEncSite};
     const uint8_t* const origs[kMaxSites] = {d.destroy, d.routeEndPlay, d.getWorld, d.getWorld, d.avSet, d.avSet, d.avChanged, d.avEnc};
     // both of the combat-set handler's GetWorld calls go to the one CombatWorld stub (+2 * kStubSize); slot 3 is unused; both
@@ -770,17 +780,25 @@ bool InstallRiddenHorseRemovalFix(bool beforeGameCode, bool enabled)
     // handler's tail jump (E9, the only jmp site) to AvEnc (slot 6); slot 7 is unused
     static const int kSlot[kMaxSites] = {0, 1, 2, 2, 4, 4, 5, 6};
     static const uint8_t kOp[kMaxSites] = {0xE8, 0xE8, 0xE8, 0xE8, 0xE8, 0xE8, 0xE8, 0xE9};
-    uint8_t patch[kMaxSites][5], back[kMaxSites][5];
+    uint8_t patch[kMaxSites][5];
     for (int k = 0; k < nSites; ++k) {
         const int64_t rel = (stub + kSlot[k] * kStubSize) - (sites[k] + 5), o = origs[k] - (sites[k] + 5);
         if (rel != static_cast<int32_t>(rel) || o != static_cast<int32_t>(o)) {
             FreeOwnCode(stub);
             return Fail("stub out of reach");
         }
-        const int32_t r32 = static_cast<int32_t>(rel), o32 = static_cast<int32_t>(o);
-        patch[k][0] = back[k][0] = kOp[k];
+        const int32_t r32 = static_cast<int32_t>(rel);
+        patch[k][0] = kOp[k];
         memcpy(patch[k] + 1, &r32, 4);
-        memcpy(back[k] + 1, &o32, 4);
+    }
+    BuildStub(stub, reinterpret_cast<const void*>(&Wrap));
+    BuildJump(stub + kStubSize, reinterpret_cast<const void*>(&TravelWrap));
+    BuildCombatStub(stub + 2 * kStubSize, reinterpret_cast<const void*>(&CombatWorld));
+    BuildJump(stub + 4 * kStubSize, reinterpret_cast<const void*>(&AvSet));
+    BuildJump(stub + 5 * kStubSize, reinterpret_cast<const void*>(&AvChanged));
+    BuildJump(stub + 6 * kStubSize, reinterpret_cast<const void*>(&AvEnc));
+    if (!rollback::SealExecMemoryOrFree(stub, kMaxSites * kStubSize, "riddenhorse")) {
+        return Fail("stub protection");
     }
     s.d = d;
     s.destroy = reinterpret_cast<DestroyFn>(d.destroy);
@@ -800,26 +818,34 @@ bool InstallRiddenHorseRemovalFix(bool beforeGameCode, bool enabled)
                                                  "the combat-set handler's second call", "Update_OneActorValue's call",
                                                  "Update_AllActorValues' call", "Update_AllActorValues' call after its loop",
                                                  "Update_EquippedEncumbrance's jump"};
+    rollback::PatchSite patchSites[kMaxSites]{};
     for (int k = 0; k < nSites; ++k) {
-        const bool fail = (k == 1 && g_testFailTravelWrite) || !WriteCode(sites[k], patch[k]);
-        if (!fail) continue;
-        bool restored = true;
-        for (int m = k - 1; m >= 0; --m)
-            if ((m == 0 && g_testFailRestore) || !WriteCode(sites[m], back[m])) restored = false;
-        if (restored) {
-            FreeOwnCode(stub);
+        patchSites[k] = rollback::PatchSite::MakeCode(sites[k], patch[k], 5);
+    }
+    rollback::RollbackOps ops{};
+    if (g_testFailTravelWrite || g_testFailRestore) {
+        g_testWriteCtx = TestWriteCtx{sites[0], sites[1], g_testFailTravelWrite, g_testFailRestore, false};
+        ops.writeCode = &TestWriteCode;
+    }
+    const rollback::RollbackOutcome ro = rollback::ApplyPatchTransaction(
+        std::span<const rollback::PatchSite>(patchSites, static_cast<size_t>(nSites)),
+        stub, {}, /*liveExposed=*/!beforeGameCode, "riddenhorse", ops);
+    g_testWriteCtx = TestWriteCtx{};
+    if (!ro.applied) {
+        const char* const what = ro.failedSite < static_cast<size_t>(nSites) ? kWhat[ro.failedSite] : "a call";
+        if (ro.canClearOriginals) {
             char why[96];
-            snprintf(why, sizeof why, "could not write %s", kWhat[k]);
+            snprintf(why, sizeof why, "could not write %s", what);
             return Fail(why);
         }
-        // a call could not be put back and still reaches our stub: the stubs stay, with the fix off (every hook then
-        // calls the game's function exactly as stock)
+        // a call could not be proven restored (or was live-exposed) and may still reach our stub: the stubs stay, with
+        // the fix off (every hook then calls the game's function exactly as stock)
         s.on.store(false);
         s.d.stub = stub;
         s.half = true;
         s.installed = true;
         Log("[riddenhorse] could not write %s and could not put the earlier calls back: the stubs stay with the fix off (the "
-            "game's functions as stock); RiddenHorseRemovalFix not installed", kWhat[k]);
+            "game's functions as stock); RiddenHorseRemovalFix not installed", what);
         return false;
     }
     s.d.stub = stub;

@@ -20,6 +20,7 @@
 // .rdata; the two thunks (add rcx,18h / jmp flush; and the ExecuteIfSafe wrapper calling it, returning true) by
 // pattern and target; each thunk's .rdata slot by value (exactly one each, adjacent). Anything else: not installed.
 #include "common.h"
+#include "rollback_safe.h"
 
 #include <atomic>
 #include <cstring>
@@ -140,13 +141,15 @@ bool InstallFadeVtFlushSkip()
 {
     if (g_installed) return true;
     if (!g_execSlot && !Find(nullptr)) return false;
-    if (!WritePointer(g_execSlot, reinterpret_cast<void*>(&ExecHook))) {
-        Log("[vtflush] writing the delegate's Execute slot failed: not installed");
-        return false;
-    }
-    if (!WritePointer(g_execIfSafeSlot, reinterpret_cast<void*>(&ExecIfSafeHook))) {
-        WritePointer(g_execSlot, reinterpret_cast<void*>(g_origExec));
-        Log("[vtflush] writing the delegate's ExecuteIfSafe slot failed: not installed");
+    const rollback::PatchSite sites[2] = {
+        rollback::PatchSite::MakePointer(g_execSlot, reinterpret_cast<void*>(&ExecHook)),
+        rollback::PatchSite::MakePointer(g_execIfSafeSlot, reinterpret_cast<void*>(&ExecIfSafeHook)),
+    };
+    const rollback::RollbackOutcome outcome = rollback::ApplyPatchTransaction(
+        sites, nullptr, {}, CurrentLoadStage() == LoadStage::Late, "vtflush");
+    if (!outcome.applied) {
+        Log("[vtflush] writing the delegate's %s slot failed: not installed",
+            outcome.failedSite == 0 ? "Execute" : "ExecuteIfSafe");
         return false;
     }
     g_installed = true;

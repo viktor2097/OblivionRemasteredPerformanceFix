@@ -16,6 +16,7 @@
 // autosave calls (rest, wait, travel, doors) are unchanged. Only the saving changes; the level-up and the script go on
 // as before (the scripted command's caller still gets its result, 1).
 #include "common.h"
+#include "rollback_safe.h"
 
 #include <atomic>
 #include <cstring>
@@ -149,34 +150,38 @@ bool ApplyAutosaveFollowsMenu()
     // Each stub: jmp [rip+0]; dq hook
     uint8_t* stub = AllocNearGame(32);
     if (!stub) return Fail("no memory near the game's code");
+    const int64_t relLevelUp = stub - (levelUpCall + 5), relScripted = stub + 16 - (scriptedCall + 5);
+    if (relLevelUp != static_cast<int32_t>(relLevelUp) || relScripted != static_cast<int32_t>(relScripted)) {
+        FreeOwnCode(stub);
+        return Fail("stub out of reach");
+    }
     const uint8_t jmp[] = {0xFF, 0x25, 0, 0, 0, 0};
     void* hooks[2] = {reinterpret_cast<void*>(&LevelUpHook), reinterpret_cast<void*>(&ScriptedHook)};
     for (int i = 0; i < 2; ++i) {
         memcpy(stub + 16 * i, jmp, sizeof jmp);
         memcpy(stub + 16 * i + sizeof jmp, &hooks[i], sizeof(void*));
     }
-    DWORD old;
-    if (!VirtualProtect(stub, 32, PAGE_EXECUTE_READ, &old)) {
-        FreeOwnCode(stub);
+    if (!rollback::SealExecMemoryOrFree(stub, 32, "autosave")) {
         return Fail("stub protection");
-    }
-    FlushInstructionCache(GetCurrentProcess(), stub, 32);
-    const int64_t relLevelUp = stub - (levelUpCall + 5), relScripted = stub + 16 - (scriptedCall + 5);
-    if (relLevelUp != static_cast<int32_t>(relLevelUp) || relScripted != static_cast<int32_t>(relScripted)) {
-        FreeOwnCode(stub);
-        return Fail("stub out of reach");
     }
     g_autosave = reinterpret_cast<AutosaveFn>(autosave);
     memcpy(g_switches, switches, sizeof switches);
-    uint8_t levelUpPatch[5]{0xE8}, scriptedPatch[5]{0xE8}, levelUpBack[5];
+    uint8_t levelUpPatch[5]{0xE8}, scriptedPatch[5]{0xE8};
     const int32_t l32 = static_cast<int32_t>(relLevelUp), s32 = static_cast<int32_t>(relScripted);
     memcpy(levelUpPatch + 1, &l32, 4);
     memcpy(scriptedPatch + 1, &s32, 4);
-    memcpy(levelUpBack, levelUpCall, 5);
-    if (!WriteCode(levelUpCall, levelUpPatch)) return Fail("could not write the level-up's call");
-    if (!WriteCode(scriptedCall, scriptedPatch)) {
-        WriteCode(levelUpCall, levelUpBack);
-        return Fail("could not write the scripted autosave's call");
+    const rollback::PatchSite sites[2] = {
+        rollback::PatchSite::MakeCode(levelUpCall, levelUpPatch, 5),
+        rollback::PatchSite::MakeCode(scriptedCall, scriptedPatch, 5),
+    };
+    const rollback::RollbackOutcome outcome = rollback::ApplyPatchTransaction(
+        sites, stub, {}, CurrentLoadStage() == LoadStage::Late, "autosave");
+    if (!outcome.applied) {
+        if (outcome.canClearOriginals) {
+            g_autosave = nullptr;
+            memset(g_switches, 0, sizeof g_switches);
+        }
+        return Fail(outcome.failedSite == 0 ? "could not write the level-up's call" : "could not write the scripted autosave's call");
     }
     g_levelUpCall = levelUpCall;
     g_scriptedCall = scriptedCall;

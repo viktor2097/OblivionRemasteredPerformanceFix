@@ -30,6 +30,7 @@
 // itself, so it is not asked) and logs it: with AMD's 3.1.4 DLL Adrenalin's driver can hand frame generation its own
 // ML provider (ids with bit 31 set are the driver's), which nothing else in the log shows.
 #include "common.h"
+#include "../core/rollback_safe.h"
 
 #include <windows.h>
 #include <intrin.h>
@@ -86,6 +87,7 @@ std::atomic<CreateFn> g_create{nullptr};
 std::atomic<DestroyFn> g_destroy{nullptr};
 std::atomic<ConfigureFn> g_configure{nullptr};
 std::atomic<QueryFn> g_query{nullptr};
+std::atomic<bool> g_destroyHooked{false};
 uint8_t* g_library = nullptr;
 SRWLOCK g_lock = SRWLOCK_INIT;   // the remembered context vs ffxDestroyContext and the live switch
 void* g_context = nullptr;       // the frame generation swap chain context (ffxContext), under g_lock
@@ -229,7 +231,7 @@ uint32_t CreateHook(void** context, ApiHeader* desc, const void* memCb)
     const bool swapChain = type == kTypeSwapWrap || type == kTypeSwapNew || type == kTypeSwapHwnd;
     const uint32_t r = g_create.load()(context, desc, memCb);
     const bool driver = r == 0 && context && *context && LogProvider(*context, type);
-    if (r != 0 || !swapChain || !context || !*context) return r;
+    if (r != 0 || !swapChain || !context || !*context || !g_destroyHooked.load(std::memory_order_acquire)) return r;
     s_contexts.fetch_add(1, std::memory_order_relaxed);
     g_queueAsync = -1;  // a new swap chain; its generation queue is learnt from its first accepted configure
     AcquireSRWLockExclusive(&g_lock);
@@ -602,19 +604,88 @@ uint32_t* ExportSlot(uint8_t* base, const char* name)
     return nullptr;
 }
 
-// A jmp [rip+0] stub above the module (export RVAs are 32-bit), then the export entry pointed at it.
-bool Redirect(uint8_t* base, uint8_t* stub, uint32_t* slot, const void* hook)
+void WriteStub(uint8_t* stub, const void* hook)
 {
     stub[0] = 0xFF;
     stub[1] = 0x25;
     memset(stub + 2, 0, 4);
     memcpy(stub + 6, &hook, sizeof hook);
+}
+
+// Point a module export table entry (32-bit RVA) at an already-sealed stub above the module.
+bool PatchExportSlot(uint8_t* base, const uint8_t* stub, uint32_t* slot, bool* anyWritten, bool* slotChanged,
+                     const rollback::RollbackOps& ops = {})
+{
+    const auto protFn = ops.protectMem ? ops.protectMem : &rollback::DefaultProtectMem;
     const auto rva = static_cast<uint32_t>(stub - base);
-    DWORD old;
-    if (!VirtualProtect(slot, sizeof *slot, PAGE_READWRITE, &old)) return false;
+    DWORD old = 0;
+    if (protFn(slot, sizeof *slot, PAGE_READWRITE, &old) == FALSE) return false;
+    if (anyWritten) *anyWritten = true;
+    if (slotChanged) *slotChanged = true;
     InterlockedExchange(reinterpret_cast<volatile LONG*>(slot), static_cast<LONG>(rva));
-    VirtualProtect(slot, sizeof *slot, old, &old);
+    if (protFn(slot, sizeof *slot, old, &old) == FALSE) {
+        Log("[fgpace] could not restore export slot protection at %p (error %lu)", static_cast<void*>(slot), GetLastError());
+        return false;
+    }
     return true;
+}
+
+bool HookLibrarySlots(uint8_t* base, uint8_t* stubs, uint32_t* create, uint32_t* destroy, uint32_t* configure,
+                      uint32_t* dispatch, uint32_t* query, const rollback::RollbackOps& ops = {})
+{
+    const auto freeFn = ops.freeCode ? ops.freeCode : &FreeOwnCode;
+    // Populate all stubs while the newly allocated page is still unpublished PAGE_READWRITE, then seal RX+icache
+    // BEFORE modifying any export table entry.
+    WriteStub(stubs, reinterpret_cast<const void*>(&CreateHook));
+    WriteStub(stubs + 16, reinterpret_cast<const void*>(&DestroyHook));
+    WriteStub(stubs + 32, reinterpret_cast<const void*>(&ConfigureHook));
+    if (dispatch) WriteStub(stubs + 48, reinterpret_cast<const void*>(&DispatchHook));
+    if (!rollback::SealExecMemoryOrFree(stubs, 64, "fgpace", ops)) {
+        return false;
+    }
+
+    g_create = reinterpret_cast<CreateFn>(base + *create);
+    g_destroy = reinterpret_cast<DestroyFn>(base + *destroy);
+    g_configure = reinterpret_cast<ConfigureFn>(base + *configure);  // our own calls go straight to the library
+    g_configureNext = g_configure.load();
+    // ffxDispatch's entry may already lead to FrameGenCameraInfo's counter (its own stub): the order check passes calls on to it
+    if (dispatch) g_dispatchApi = reinterpret_cast<DispatchFnApi>(base + *dispatch);
+    if (query) g_query = reinterpret_cast<QueryFn>(base + *query);
+
+    bool anyWritten = false;
+    bool destroyChanged = false;
+    // Establish destruction tracking FIRST so ffxCreateContext can never retain a swap-chain context without paired teardown.
+    const bool ok2 = PatchExportSlot(base, stubs + 16, destroy, &anyWritten, &destroyChanged, ops);
+    if (destroyChanged) g_destroyHooked.store(true, std::memory_order_release);
+    if (!ok2) {
+        if (!anyWritten) {
+            g_create = nullptr;
+            g_destroy = nullptr;
+            g_configure = nullptr;
+            g_configureNext = nullptr;
+            g_dispatchApi = nullptr;
+            g_query = nullptr;
+            (void)freeFn(stubs);
+            Log("[fgpace] could not make amd_fidelityfx_dx12.dll destroy export slot writable: FrameGenPacingTuning unavailable");
+            return false;
+        }
+        g_library = base;
+        Log("[fgpace] ffxDestroyContext export slot reprotection failed; retaining destroy stub and leaving create unhooked");
+        return false;
+    }
+
+    const bool ok1 = PatchExportSlot(base, stubs, create, &anyWritten, nullptr, ops);
+    const bool ok3 = PatchExportSlot(base, stubs + 32, configure, &anyWritten, nullptr, ops);
+    g_configureWatched = ok3;
+    if (!ok3) Log("[fgrace] ffxConfigure not redirected: FrameGenOffRaceFix does nothing (frame generation configures pass as the game sends them)");
+    const bool ok4 = dispatch && PatchExportSlot(base, stubs + 48, dispatch, &anyWritten, nullptr, ops);
+    g_library = base;
+    Log("[fgpace] amd_fidelityfx_dx12.dll ffxCreateContext (+0x%X) and ffxDestroyContext (+0x%X) watched%s; ffxConfigure / "
+        "ffxDispatch watched for the frame generation call order%s",
+        static_cast<unsigned>(reinterpret_cast<uint8_t*>(g_create.load()) - base),
+        static_cast<unsigned>(reinterpret_cast<uint8_t*>(g_destroy.load()) - base), ok1 && ok2 ? "" : " (a redirection failed)",
+        ok3 && ok4 ? "" : " (not: a redirection failed)");
+    return ok1 && ok2;
 }
 
 bool HookLibrary(uint8_t* base, uint32_t sizeOfImage)
@@ -629,33 +700,11 @@ bool HookLibrary(uint8_t* base, uint32_t sizeOfImage)
     uint32_t* const dispatch = ExportSlot(base, "ffxDispatch");
     uint8_t* const stubs = AllocNear(base, sizeOfImage, 64);
     if (!stubs || stubs <= base || static_cast<uint64_t>(stubs - base) > 0xFFFFFFC0ull) {
+        if (stubs) FreeOwnCode(stubs);
         Log("[fgpace] no memory above amd_fidelityfx_dx12.dll for the redirections: FrameGenPacingTuning unavailable");
         return false;
     }
-    g_create = reinterpret_cast<CreateFn>(base + *create);
-    g_destroy = reinterpret_cast<DestroyFn>(base + *destroy);
-    g_configure = reinterpret_cast<ConfigureFn>(base + *configure);  // our own calls go straight to the library
-    g_configureNext = g_configure.load();
-    // ffxDispatch's entry may already lead to FrameGenCameraInfo's counter (its own stub): the order check passes calls on to it
-    if (dispatch) g_dispatchApi = reinterpret_cast<DispatchFnApi>(base + *dispatch);
-    if (uint32_t* const query = ExportSlot(base, "ffxQuery")) g_query = reinterpret_cast<QueryFn>(base + *query);
-    DWORD old;
-    VirtualProtect(stubs, 64, PAGE_READWRITE, &old);
-    const bool ok1 = Redirect(base, stubs, create, reinterpret_cast<const void*>(&CreateHook));
-    const bool ok2 = Redirect(base, stubs + 16, destroy, reinterpret_cast<const void*>(&DestroyHook));
-    const bool ok3 = Redirect(base, stubs + 32, configure, reinterpret_cast<const void*>(&ConfigureHook));
-    g_configureWatched = ok3;
-    if (!ok3) Log("[fgrace] ffxConfigure not redirected: FrameGenOffRaceFix does nothing (frame generation configures pass as the game sends them)");
-    const bool ok4 = dispatch && Redirect(base, stubs + 48, dispatch, reinterpret_cast<const void*>(&DispatchHook));
-    VirtualProtect(stubs, 64, PAGE_EXECUTE_READ, &old);
-    FlushInstructionCache(GetCurrentProcess(), stubs, 64);
-    g_library = base;
-    Log("[fgpace] amd_fidelityfx_dx12.dll ffxCreateContext (+0x%X) and ffxDestroyContext (+0x%X) watched%s; ffxConfigure / "
-        "ffxDispatch watched for the frame generation call order%s",
-        static_cast<unsigned>(reinterpret_cast<uint8_t*>(g_create.load()) - base),
-        static_cast<unsigned>(reinterpret_cast<uint8_t*>(g_destroy.load()) - base), ok1 && ok2 ? "" : " (a redirection failed)",
-        ok3 && ok4 ? "" : " (not: a redirection failed)");
-    return ok1 && ok2;
+    return HookLibrarySlots(base, stubs, create, destroy, configure, dispatch, ExportSlot(base, "ffxQuery"));
 }
 
 struct UnicodeStr { USHORT Length, MaximumLength; PWSTR Buffer; };
@@ -949,6 +998,7 @@ bool FrameGenPacingTestRun(void* fakeCreate, void* fakeDestroy, void* fakeConfig
     g_supported = [] { return sup; };
     g_create = reinterpret_cast<CreateFn>(fakeCreate);
     g_destroy = reinterpret_cast<DestroyFn>(fakeDestroy);
+    g_destroyHooked.store(fakeDestroy != nullptr, std::memory_order_release);
     g_configure = reinterpret_cast<ConfigureFn>(fakeConfigure);
     g_mode = mode;
     alignas(8) uint8_t desc[0x40] = {};  // a whole swap chain desc; no factory (lab: nothing to time)
@@ -1012,5 +1062,149 @@ FrameGenOrderStats FrameGenOrderTestStats()
 }
 int FrameGenPacingTestApplied() { return g_applied; }
 void* FrameGenPacingTestContext() { return g_context; }
+
+const char* FrameGenPacingTestExportPair()
+{
+    const auto savedCreate = g_create.load();
+    const auto savedDestroy = g_destroy.load();
+    const auto savedConfigure = g_configure.load();
+    const auto savedConfigureNext = g_configureNext.load();
+    const auto savedDispatchApi = g_dispatchApi.load();
+    const auto savedQuery = g_query.load();
+    const bool savedDestroyHooked = g_destroyHooked.load();
+    const bool savedConfigureWatched = g_configureWatched.load();
+    uint8_t* const savedLibrary = g_library;
+    const auto savedSupported = g_supported;
+    const int savedMode = g_mode.load();
+    AcquireSRWLockExclusive(&g_lock);
+    void* const savedContext = g_context;
+    const int savedApplied = g_applied;
+    const bool savedDriverChain = g_driverChain;
+    const bool savedDriverLogged = g_driverLogged;
+    g_context = nullptr;
+    g_applied = 0;
+    g_driverChain = false;
+    g_driverLogged = false;
+    ReleaseSRWLockExclusive(&g_lock);
+
+    const char* fail = nullptr;
+
+    // Layout: fakeBase [0..4095], stubs [4096..8191] inside one 8 KB private allocation so stubs > fakeBase.
+    auto* const arena = static_cast<uint8_t*>(VirtualAlloc(nullptr, 8192, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE));
+    if (!arena) return "fgpace test: VirtualAlloc failed";
+    uint8_t* const fakeBase = arena;
+    uint8_t* const stubs = arena + 4096;
+
+    struct PairMock {
+        void* destroySlot = nullptr;
+        int mode = 0;  // 1=fail initial protect on destroySlot, 2=fail post-exchange restore protect on destroySlot
+        int destroyProtCalls = 0;
+        int freeCalls = 0;
+    };
+    static PairMock* s_pm = nullptr;
+    auto protFn = +[](void* a, size_t sz, DWORD p, DWORD* old) -> BOOL {
+        if (s_pm && a == s_pm->destroySlot) {
+            const int call = ++s_pm->destroyProtCalls;
+            if (s_pm->mode == 1 && call == 1) return FALSE;
+            if (s_pm->mode == 2 && call == 2) return FALSE;
+        }
+        return VirtualProtect(a, sz, p, old);
+    };
+    auto freeFn = +[](void*) -> BOOL {
+        if (s_pm) ++s_pm->freeCalls;
+        return TRUE;
+    };
+    rollback::RollbackOps ops{};
+    ops.protectMem = protFn;
+    ops.freeCode = freeFn;
+
+    // 1. Failed INITIAL VirtualProtect(PAGE_READWRITE) on destroy slot:
+    //    must abort BEFORE touching create/configure/dispatch, free unpublished stubs, leave g_destroyHooked=false.
+    {
+        uint32_t slots[4] = {0x100, 0x200, 0x300, 0x400};
+        g_destroyHooked.store(false, std::memory_order_release);
+        g_library = nullptr;
+        PairMock m{&slots[1], 1, 0, 0};
+        s_pm = &m;
+        DWORD oldStub = 0;
+        VirtualProtect(stubs, 4096, PAGE_READWRITE, &oldStub);
+        const bool ok = HookLibrarySlots(fakeBase, stubs, &slots[0], &slots[1], &slots[2], &slots[3], nullptr, ops);
+        s_pm = nullptr;
+        if (ok || slots[0] != 0x100 || slots[1] != 0x200 || slots[2] != 0x300 || slots[3] != 0x400 ||
+            g_destroyHooked.load() || m.freeCalls != 1 || g_create.load() != nullptr || g_destroy.load() != nullptr) {
+            fail = "fgpace test: failed initial destroy protect must leave all slots untouched and free stubs";
+        }
+    }
+
+    // 2. Failed POST-EXCHANGE VirtualProtect(old) restore on destroy slot:
+    //    destroy slot now points to stub (g_destroyHooked=true), create stays UNHOOKED, stubs & g_destroy RETAINED.
+    if (!fail) {
+        uint32_t slots[4] = {0x100, 0x200, 0x300, 0x400};
+        g_destroyHooked.store(false, std::memory_order_release);
+        g_library = nullptr;
+        PairMock m{&slots[1], 2, 0, 0};
+        s_pm = &m;
+        DWORD oldStub = 0;
+        VirtualProtect(stubs, 4096, PAGE_READWRITE, &oldStub);
+        const bool ok = HookLibrarySlots(fakeBase, stubs, &slots[0], &slots[1], &slots[2], &slots[3], nullptr, ops);
+        s_pm = nullptr;
+        const uint32_t wantDestroyRva = static_cast<uint32_t>((stubs + 16) - fakeBase);
+        if (ok || slots[1] != wantDestroyRva || slots[0] != 0x100 || !g_destroyHooked.load() ||
+            m.freeCalls != 0 || g_destroy.load() != reinterpret_cast<DestroyFn>(fakeBase + 0x200)) {
+            fail = "fgpace test: failed post-exchange destroy restore must retain stubs/original and leave create unhooked";
+        }
+    }
+
+    // 3. Defensive pass-through: CreateHook with g_destroyHooked=false forwards to g_create but NEVER caches g_context.
+    if (!fail) {
+        static int s_createCalls = 0;
+        static int s_cfgCalls = 0;
+        s_createCalls = 0;
+        s_cfgCalls = 0;
+        auto fakeCreate = +[](void** ctx, ApiHeader*, const void*) -> uint32_t {
+            ++s_createCalls;
+            if (ctx) *ctx = reinterpret_cast<void*>(uintptr_t{0xCAFEBABE});
+            return 0;
+        };
+        auto fakeCfg = +[](void**, const ApiHeader*) -> uint32_t {
+            ++s_cfgCalls;
+            return 0;
+        };
+        g_supported = [] { return true; };
+        g_create = fakeCreate;
+        g_configure = fakeCfg;
+        g_destroyHooked.store(false, std::memory_order_release);
+        g_mode.store(1, std::memory_order_relaxed);
+        alignas(8) uint8_t desc[0x40] = {};
+        reinterpret_cast<ApiHeader*>(desc)->type = kTypeSwapNew;
+        void* ctx = nullptr;
+        const uint32_t r = CreateHook(&ctx, reinterpret_cast<ApiHeader*>(desc), nullptr);
+        if (r != 0 || s_createCalls != 1 || s_cfgCalls != 0 || g_context != nullptr) {
+            fail = "fgpace test: CreateHook must remain pass-through and never cache context when destroy tracking is inactive";
+        }
+    }
+
+    VirtualFree(arena, 0, MEM_RELEASE);
+
+    // Restore all globals cleanly
+    g_create = savedCreate;
+    g_destroy = savedDestroy;
+    g_configure = savedConfigure;
+    g_configureNext = savedConfigureNext;
+    g_dispatchApi = savedDispatchApi;
+    g_query = savedQuery;
+    g_destroyHooked.store(savedDestroyHooked, std::memory_order_release);
+    g_configureWatched.store(savedConfigureWatched, std::memory_order_relaxed);
+    g_library = savedLibrary;
+    g_supported = savedSupported;
+    g_mode.store(savedMode, std::memory_order_relaxed);
+    AcquireSRWLockExclusive(&g_lock);
+    g_context = savedContext;
+    g_applied = savedApplied;
+    g_driverChain = savedDriverChain;
+    g_driverLogged = savedDriverLogged;
+    ReleaseSRWLockExclusive(&g_lock);
+    return fail;
+}
 
 }  // namespace opf

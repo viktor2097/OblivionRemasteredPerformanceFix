@@ -36,6 +36,9 @@
 //   GGPUFrameTime (r.D3D12.GPUTimeFromTimestamps' reader, ProcessTimestamps), read only
 // Garbage collection has no cheap anchor in this build (no log strings; the interval getter is virtual): gc_us = -1.
 #include "common.h"
+#include "rollback_safe.h"
+
+#include <intrin.h>
 
 #include <algorithm>
 #include <atomic>
@@ -72,6 +75,21 @@ constexpr size_t kPsoTasksInsn = 0x0B, kPsoTimeInsn = 0x1C;
 constexpr char kPsoGetter[] = "48 8B 05 ?? ?? ?? ?? 48 85 C0 74 09 0F B6 80 ?? ?? 00 00 90 C3 C3";
 constexpr size_t kPsoGetterFlag = 0x0F;
 
+// Diagnostic-only probes (installed ONLY when HitchLedger=1; zero bytes patched in stock play):
+// 1. BlockTillLevelStreamingCompleted call at exe+0x31C51C8 (+0x16 inside pattern)
+constexpr char kBlockTillLevel[] =
+    "49 8B 8F C0 02 00 00 F6 81 3C 01 00 00 40 74 20 48 8B D1 49 8B CC E8 ?? ?? ?? ?? 49 8B 87 C0 02 00 00 80 A0 3C 01 00 00 BF";
+constexpr size_t kBlockTillLevelCallOff = 0x16;
+// 2. UEngine::ConditionalCollectGarbage (exe+0x37D8A20, 11-byte prologue) and ForceGarbageCollection (exe+0x37E3240, 6-byte prologue)
+constexpr char kCondGcEntry[] = "4C 8B DC 56 48 81 EC E0 00 00 00 48 8B 81 50 0D 00 00 48 8B F1 48 39 05 ?? ?? ?? ?? 0F 84";
+constexpr size_t kCondGcPrologue = 11;
+constexpr char kForceGcEntry[] = "48 89 5C 24 08 57 48 83 EC 20 48 8B 01 0F B6 FA 33 D2 48 8B D9 FF 90 A0 03 00 00 80 BB 5C 0D 00 00 00";
+constexpr size_t kForceGcPrologue = 6;
+// 3. Old-engine grid-update gates (read-only globals: [TES+0x11B], InterfaceManager::IsMenuMode, [Player+0xB68])
+constexpr char kOldEngGate1[] = "48 8B 05 ?? ?? ?? ?? 80 B8 1B 01 00 00 00 0F 85 ?? ?? ?? ?? E8 ?? ?? ?? ?? 0F B6 C8 E8";
+constexpr char kOldEngGate2[] =
+    "E8 ?? ?? ?? ?? 84 C0 0F 85 ?? ?? ?? ?? 48 8B 15 ?? ?? ?? ?? 44 38 BA 68 0B 00 00 0F 85 ?? ?? ?? ?? 48 83 C2 64 41 B0 01 48 8B 0D ?? ?? ?? ?? E8";
+
 constexpr int kGroups = 8;          // TG_PrePhysics .. TG_NewlySpawned
 constexpr size_t kRing = 1024;      // records (a second of slow frames at any rate, plus summaries)
 constexpr uint64_t kSummaryUs = 10000000;
@@ -81,6 +99,9 @@ constexpr uint32_t kSat16 = 65535;
 using TgFn = void (*)(void* sequencer, int group, uint8_t block);
 using SyncFn = void (*)(void* self, uint8_t lag);
 using GridFn = uint64_t (*)(uint64_t, uint64_t, uint64_t, uint64_t);
+using BlockStreamFn = uint64_t (*)(uint64_t, uint64_t, uint64_t, uint64_t);
+using CondGcFn = void (*)(void* engine);
+using ForceGcFn = void (*)(void* engine, uint8_t fullPurge);
 
 // State classes (also the summary's columns): play = no freeze, no named freeze, no travel; menu = a named freeze
 // (inventory, dialogue, map, pause, the main menu); loading = travel pending or the transition's own freeze (mode 1,
@@ -136,12 +157,41 @@ struct Sites {
     uint32_t psoFlag = 0;
     const volatile uint32_t* gpu = nullptr;
     uint8_t* region = nullptr;  // trampolines and stubs near the game
+    // Diagnostic-only probe globals (read-only)
+    uint8_t* const* tesGlobal = nullptr;
+    uint8_t* const* playerGlobal = nullptr;
+    uint8_t* const* imGlobal = nullptr;
 };
 
 Sites st;
 TgFn g_tgOrig = nullptr;
 SyncFn g_syncOrig = nullptr;
 GridFn g_gridOrig = nullptr;
+BlockStreamFn g_blockStreamOrig = nullptr;
+CondGcFn g_condGcOrig = nullptr;
+ForceGcFn g_forceGcOrig = nullptr;
+const uint8_t* g_gameBase = nullptr;
+std::atomic<uint64_t> g_gridCumN{0};
+
+struct ProbeEvt {
+    uint32_t kind;  // 1=BlockStream, 2=CondGC, 3=ForceGC
+    uint64_t frame;
+    uint64_t endUs;
+    uint64_t durUs;
+    uint64_t a, b;
+};
+constexpr size_t kProbeRing = 128;
+ProbeEvt g_probeRing[kProbeRing]{};
+uint64_t g_probeHead = 0, g_probeTail = 0;
+SRWLOCK g_probeLock = SRWLOCK_INIT;
+
+void PushProbe(uint32_t kind, uint64_t frame, uint64_t endUs, uint64_t durUs, uint64_t a, uint64_t b)
+{
+    AcquireSRWLockExclusive(&g_probeLock);
+    g_probeRing[g_probeHead % kProbeRing] = ProbeEvt{kind, frame, endUs, durUs, a, b};
+    ++g_probeHead;
+    ReleaseSRWLockExclusive(&g_probeLock);
+}
 bool g_installed = false, g_pacing = false, g_gpuSearched = false;
 std::atomic<bool> g_on{false};
 std::atomic<uint32_t> g_thresholdUs{25000};
@@ -229,7 +279,85 @@ uint64_t GridHook(uint64_t a, uint64_t b, uint64_t c, uint64_t d)
     const uint64_t r = g_gridOrig(a, b, c, d);
     g_gridUs.fetch_add(Us() - t0, std::memory_order_relaxed);
     g_gridN.fetch_add(1, std::memory_order_relaxed);
+    g_gridCumN.fetch_add(1, std::memory_order_relaxed);
     return r;
+}
+
+uint64_t BlockStreamHook(uint64_t a, uint64_t b, uint64_t c, uint64_t d)
+{
+    if (!g_on.load(std::memory_order_relaxed)) return g_blockStreamOrig(a, b, c, d);
+    const uint64_t t0 = Us();
+    const uint64_t r = g_blockStreamOrig(a, b, c, d);
+    const uint64_t t1 = Us();
+    if (t1 - t0 >= 1000) PushProbe(1, g_frames, t1, t1 - t0, 0, 0);
+    return r;
+}
+
+void CondGcHook(void* engine)
+{
+    if (!g_on.load(std::memory_order_relaxed) || !OnGt()) return g_condGcOrig(engine);
+    const uint8_t fullBefore = engine ? *(static_cast<const uint8_t*>(engine) + 0xD5C) : 0;
+    const uint64_t t0 = Us();
+    g_condGcOrig(engine);
+    const uint64_t t1 = Us();
+    const uint8_t fullAfter = engine ? *(static_cast<const uint8_t*>(engine) + 0xD5C) : 0;
+    if (t1 - t0 >= 5000) PushProbe(2, g_frames, t1, t1 - t0, fullBefore, fullAfter);
+}
+
+void ForceGcHook(void* engine, uint8_t fullPurge)
+{
+    if (g_on.load(std::memory_order_relaxed)) {
+        const auto* const ret = static_cast<const uint8_t*>(_ReturnAddress());
+        const uint64_t rva = (g_gameBase && ret >= g_gameBase) ? static_cast<uint64_t>(ret - g_gameBase) : 0ull;
+        PushProbe(3, g_frames, Us(), 0, fullPurge, rva);
+    }
+    g_forceGcOrig(engine, fullPurge);
+}
+
+rollback::PatchSite MakeJmpSite(uint8_t* fn, size_t n, uint8_t* target)
+{
+    const int64_t rel = target - (fn + 5);
+    if (rel != static_cast<int32_t>(rel) || n < 5 || n > 16) return rollback::PatchSite{};
+    uint8_t jmp[16];
+    memset(jmp, 0x90, sizeof jmp);
+    jmp[0] = 0xE9;
+    const int32_t rel32 = static_cast<int32_t>(rel);
+    memcpy(jmp + 1, &rel32, 4);
+    return rollback::PatchSite::MakeCode(fn, jmp, n);
+}
+
+rollback::PatchSite MakeCallRel32Site(uint8_t* call, uint8_t* target)
+{
+    const int64_t rel = target - (call + 5);
+    const int32_t rel32 = static_cast<int32_t>(rel);
+    if (rel != rel32) return rollback::PatchSite{};
+    return rollback::PatchSite::MakeCode(call + 1, &rel32, 4);
+}
+
+bool ReadOldEngGates(int* tes11B, int* playerB68, int* im30, int* im10)
+{
+    *tes11B = *playerB68 = *im30 = *im10 = -1;
+    __try {
+        if (st.tesGlobal) {
+            const uint8_t* tes = *st.tesGlobal;
+            if (tes) *tes11B = tes[0x11B];
+        }
+        if (st.playerGlobal) {
+            const uint8_t* pl = *st.playerGlobal;
+            if (pl) *playerB68 = pl[0xB68];
+        }
+        if (st.imGlobal) {
+            const uint8_t* im = *st.imGlobal;
+            if (im) {
+                const uint64_t p30 = *reinterpret_cast<const uint64_t*>(im + 0x30);
+                *im30 = p30 != 0 ? 1 : 0;
+                *im10 = im[0x10];
+            }
+        }
+        return true;
+    } __except (EXCEPTION_EXECUTE_HANDLER) {
+        return false;
+    }
 }
 
 // ---- install helpers ----
@@ -245,16 +373,6 @@ uint8_t* Trampoline(uint8_t* fn, size_t n, void* hook, uint8_t* slot)
     memcpy(slot + 32, jmpAbs, 6);
     memcpy(slot + 32 + 6, &hook, 8);
     return slot;
-}
-
-bool PatchJmp(uint8_t* fn, size_t n, uint8_t* target)
-{
-    const int64_t rel = target - (fn + 5);
-    if (rel != static_cast<int32_t>(rel) || n < 5 || n > 8) return false;
-    uint8_t jmp[8] = {0xE9, 0, 0, 0, 0, 0x90, 0x90, 0x90};
-    const int32_t rel32 = static_cast<int32_t>(rel);
-    memcpy(jmp + 1, &rel32, 4);
-    return WriteCode(fn, std::span<const uint8_t>(jmp, n));
 }
 
 uint8_t* FindOne(const GameModule& game, const char* pattern, const char* what)
@@ -469,7 +587,8 @@ bool InstallHitchLedger(bool beforeGameCode, const wchar_t* dir, bool pacingInst
         return false;
     }
     const GameModule& game = Game();
-    st.region = AllocNearGame(256);
+    g_gameBase = game.base;
+    st.region = AllocNearGame(512);
     if (!st.region) {
         Log("[ledger] no memory near the game's code: not installed");
         return false;
@@ -493,28 +612,106 @@ bool InstallHitchLedger(bool beforeGameCode, const wchar_t* dir, bool pacingInst
             st.sync = target;
         } else Log("[ledger] the frame-end sync call's target is not FFrameEndSync::Sync as expected: sync column -1");
     }
+    // Diagnostic probes (only when HitchLedger is installed):
+    // +96: BlockTillLevelStreamingCompleted call stub
+    // +128..+191: ConditionalCollectGarbage entry trampoline (+128) + hook jump (+160)
+    // +192..+255: ForceGarbageCollection entry trampoline (+192) + hook jump (+224)
+    uint8_t* blockStreamCall = nullptr;
+    if (const auto bh = FindAll(game.text, ParsePattern(kBlockTillLevel)); bh.size() == 1) {
+        uint8_t* const call = bh[0] + kBlockTillLevelCallOff;
+        uint8_t* const tgt = RipTarget(call, 1, 5);
+        if (game.text.Contains(tgt)) {
+            const uint8_t jmpAbs[6] = {0xFF, 0x25, 0, 0, 0, 0};
+            void* const hook = reinterpret_cast<void*>(&BlockStreamHook);
+            memcpy(st.region + 96, jmpAbs, 6);
+            memcpy(st.region + 102, &hook, 8);
+            g_blockStreamOrig = reinterpret_cast<BlockStreamFn>(tgt);
+            blockStreamCall = call;
+        }
+    }
+    uint8_t* condGcFn = nullptr;
+    if (const auto ch = FindAll(game.text, ParsePattern(kCondGcEntry)); ch.size() == 1) {
+        g_condGcOrig = reinterpret_cast<CondGcFn>(Trampoline(ch[0], kCondGcPrologue, reinterpret_cast<void*>(&CondGcHook), st.region + 128));
+        condGcFn = ch[0];
+    }
+    uint8_t* forceGcFn = nullptr;
+    if (const auto fh = FindAll(game.text, ParsePattern(kForceGcEntry)); fh.size() == 1) {
+        g_forceGcOrig = reinterpret_cast<ForceGcFn>(Trampoline(fh[0], kForceGcPrologue, reinterpret_cast<void*>(&ForceGcHook), st.region + 192));
+        forceGcFn = fh[0];
+    }
+    // Read-only old-engine gate pointers
+    if (const auto g1 = FindAll(game.text, ParsePattern(kOldEngGate1)); g1.size() == 1) {
+        uint8_t* const tesG = RipTarget(g1[0], 3, 7);
+        if (game.data.Contains(tesG)) st.tesGlobal = reinterpret_cast<uint8_t* const*>(tesG);
+    }
+    if (const auto g2 = FindAll(game.text, ParsePattern(kOldEngGate2)); g2.size() == 1) {
+        uint8_t* const plG = RipTarget(g2[0] + 0x0D, 3, 7);
+        if (game.data.Contains(plG)) st.playerGlobal = reinterpret_cast<uint8_t* const*>(plG);
+        uint8_t* const isMenu = RipTarget(g2[0], 1, 5);
+        if (game.text.Contains(isMenu) && isMenu[8] == 0xE8) {
+            uint8_t* const getIm = RipTarget(isMenu + 8, 1, 5);
+            if (game.text.Contains(getIm) && getIm[9] == 0x48 && getIm[10] == 0x8B && getIm[11] == 0x05) {
+                uint8_t* const imG = RipTarget(getIm + 9, 3, 7);
+                if (game.data.Contains(imG)) st.imGlobal = reinterpret_cast<uint8_t* const*>(imG);
+            }
+        }
+    }
     FindPso(game);
     st.gpu = FindGpuFrameTime();
-    DWORD old;
-    VirtualProtect(st.region, 256, PAGE_EXECUTE_READ, &old);
-    FlushInstructionCache(GetCurrentProcess(), st.region, 256);
-    if (st.tg && !PatchJmp(st.tg, kTgPrologue, st.region + 32)) {
-        Log("[ledger] could not place the tick-group detour: tg columns -1");
-        st.tg = nullptr;
+    if (!rollback::SealExecMemoryOrFree(st.region, 512, "ledger")) {
+        st.region = nullptr;
+        Log("[ledger] could not make stubs executable: not installed");
+        return false;
+    }
+    if (st.tg) {
+        const rollback::PatchSite s = MakeJmpSite(st.tg, kTgPrologue, st.region + 32);
+        const rollback::RollbackOutcome ro = rollback::ApplyPatchTransaction(
+            std::span<const rollback::PatchSite>(&s, 1), nullptr, {}, /*liveExposed=*/!beforeGameCode, "ledger");
+        if (!ro.applied) {
+            if (ro.canClearOriginals) g_tgOrig = nullptr;
+            Log("[ledger] could not place the tick-group detour: tg columns -1");
+            st.tg = nullptr;
+        }
     }
     if (st.syncCall) {
-        const int64_t rel = (st.region + 64) - (st.syncCall + 5);
-        const int32_t rel32 = static_cast<int32_t>(rel);
-        if (rel != rel32 || !WriteCode(st.syncCall + 1, std::span<const uint8_t>(reinterpret_cast<const uint8_t*>(&rel32), 4))) {
+        const rollback::PatchSite s = MakeCallRel32Site(st.syncCall, st.region + 64);
+        const rollback::RollbackOutcome ro = rollback::ApplyPatchTransaction(
+            std::span<const rollback::PatchSite>(&s, 1), nullptr, {}, /*liveExposed=*/!beforeGameCode, "ledger");
+        if (!ro.applied) {
+            if (ro.canClearOriginals) g_syncOrig = nullptr;
             Log("[ledger] could not redirect the frame-end sync call: sync column -1");
             st.syncCall = st.sync = nullptr;
         }
     }
+    bool pBlk = false, pCgc = false, pFgc = false;
+    if (blockStreamCall) {
+        const rollback::PatchSite s = MakeCallRel32Site(blockStreamCall, st.region + 96);
+        const rollback::RollbackOutcome ro = rollback::ApplyPatchTransaction(
+            std::span<const rollback::PatchSite>(&s, 1), nullptr, {}, /*liveExposed=*/!beforeGameCode, "ledger");
+        pBlk = ro.applied;
+        if (!pBlk && ro.canClearOriginals) g_blockStreamOrig = nullptr;
+    }
+    if (condGcFn) {
+        const rollback::PatchSite s = MakeJmpSite(condGcFn, kCondGcPrologue, st.region + 160);
+        const rollback::RollbackOutcome ro = rollback::ApplyPatchTransaction(
+            std::span<const rollback::PatchSite>(&s, 1), nullptr, {}, /*liveExposed=*/!beforeGameCode, "ledger");
+        pCgc = ro.applied;
+        if (!pCgc && ro.canClearOriginals) g_condGcOrig = nullptr;
+    }
+    if (forceGcFn) {
+        const rollback::PatchSite s = MakeJmpSite(forceGcFn, kForceGcPrologue, st.region + 224);
+        const rollback::RollbackOutcome ro = rollback::ApplyPatchTransaction(
+            std::span<const rollback::PatchSite>(&s, 1), nullptr, {}, /*liveExposed=*/!beforeGameCode, "ledger");
+        pFgc = ro.applied;
+        if (!pFgc && ro.canClearOriginals) g_forceGcOrig = nullptr;
+    }
     g_installed = true;
-    Log("[ledger] HitchLedger installed: tick groups %s, frame-end sync %s, precompile counters %s, GPU time %s, frames %s "
-        "(the OblivionThread's grid change is added last)",
+    Log("[ledger] HitchLedger installed: tick groups %s, frame-end sync %s, precompile counters %s, GPU time %s, frames %s; "
+        "probes(blockStream=%d condGC=%d forceGC=%d oldEngGates=%d/3) (the OblivionThread's grid change is added last)",
         st.tg ? "timed" : "-", st.sync ? "timed" : "-", st.psoTasks ? (st.psoSingleton ? "read" : "read (no flag)") : "-",
-        st.gpu ? "read" : "-", g_pacing ? "from NpcCreationPacing's frame hooks" : "UNAVAILABLE (needs NpcCreationPacing=1 at start-up)");
+        st.gpu ? "read" : "-", g_pacing ? "from NpcCreationPacing's frame hooks" : "UNAVAILABLE (needs NpcCreationPacing=1 at start-up)",
+        pBlk ? 1 : 0, pCgc ? 1 : 0, pFgc ? 1 : 0,
+        (st.tesGlobal ? 1 : 0) + (st.playerGlobal ? 1 : 0) + (st.imGlobal ? 1 : 0));
     return true;
 }
 
@@ -527,11 +724,18 @@ bool InstallHitchLedgerGrid(bool beforeGameCode)
     if (!fn) return false;
     uint8_t* const slot = AllocNearGame(64);
     if (!slot) return false;
+    const GridFn prevOrig = g_gridOrig;
     g_gridOrig = reinterpret_cast<GridFn>(Trampoline(fn, kGridPrologue, reinterpret_cast<void*>(&GridHook), slot));
-    DWORD old;
-    VirtualProtect(slot, 64, PAGE_EXECUTE_READ, &old);
-    FlushInstructionCache(GetCurrentProcess(), slot, 64);
-    if (!PatchJmp(fn, kGridPrologue, slot + 32)) {
+    if (!rollback::SealExecMemoryOrFree(slot, 64, "ledger")) {
+        g_gridOrig = prevOrig;
+        Log("[ledger] could not make grid-transition stub executable: grid columns 0");
+        return false;
+    }
+    const rollback::PatchSite site = MakeJmpSite(fn, kGridPrologue, slot + 32);
+    const rollback::RollbackOutcome ro = rollback::ApplyPatchTransaction(
+        std::span<const rollback::PatchSite>(&site, 1), slot, {}, /*liveExposed=*/!beforeGameCode, "ledger");
+    if (!ro.applied) {
+        if (ro.canClearOriginals) g_gridOrig = prevOrig;
         Log("[ledger] could not place the grid-transition detour: grid columns 0");
         return false;
     }
@@ -575,6 +779,50 @@ void HitchLedgerDrain()
         if (HWND fg = foreground()) windowPid(fg, &pid);
     g_focused.store(!foreground || pid == GetCurrentProcessId(), std::memory_order_relaxed);
     TickSplitDrain();  // TickSplit: its windows and slow-frame rows (no-op unless installed)
+    // Drain diagnostic probe events & sample old-engine grid gates (only active while HitchLedger=1).
+    {
+        ProbeEvt batch[kProbeRing]{};
+        size_t n = 0;
+        AcquireSRWLockExclusive(&g_probeLock);
+        if (g_probeHead > g_probeTail + kProbeRing) g_probeTail = g_probeHead - kProbeRing;
+        while (g_probeTail < g_probeHead && n < kProbeRing) {
+            batch[n++] = g_probeRing[g_probeTail % kProbeRing];
+            ++g_probeTail;
+        }
+        ReleaseSRWLockExclusive(&g_probeLock);
+        for (size_t i = 0; i < n; ++i) {
+            const ProbeEvt& e = batch[i];
+            if (e.kind == 1) {
+                Log("[ledger-probe] BlockTillLevelStreamingCompleted frame=%llu end_ms=%.3f dur=%.3f ms",
+                    static_cast<unsigned long long>(e.frame), Ms(e.endUs), Ms(e.durUs));
+            } else if (e.kind == 2) {
+                Log("[ledger-probe] ConditionalCollectGarbage frame=%llu end_ms=%.3f dur=%.3f ms fullBefore=%llu fullAfter=%llu",
+                    static_cast<unsigned long long>(e.frame), Ms(e.endUs), Ms(e.durUs),
+                    static_cast<unsigned long long>(e.a), static_cast<unsigned long long>(e.b));
+            } else if (e.kind == 3) {
+                Log("[ledger-probe] ForceGarbageCollection frame=%llu end_ms=%.3f bFullPurge=%llu caller=exe+0x%llX",
+                    static_cast<unsigned long long>(e.frame), Ms(e.endUs),
+                    static_cast<unsigned long long>(e.a), static_cast<unsigned long long>(e.b));
+            }
+        }
+        if (g_on.load(std::memory_order_relaxed) && (st.tesGlobal || st.playerGlobal || st.imGlobal)) {
+            int tes11B = -1, plB68 = -1, im30 = -1, im10 = -1;
+            if (ReadOldEngGates(&tes11B, &plB68, &im30, &im10)) {
+                static uint64_t s_lastGridCum = 0;
+                static int s_lastTes = -2, s_lastPl = -2, s_lastIm30 = -2, s_lastIm10 = -2, s_lastActive = -1;
+                const uint64_t curGrid = g_gridCumN.load(std::memory_order_relaxed);
+                const uint64_t dGrid = curGrid - s_lastGridCum;
+                s_lastGridCum = curGrid;
+                const int activeNow = dGrid > 0 ? 1 : 0;
+                if (tes11B != s_lastTes || plB68 != s_lastPl || im30 != s_lastIm30 || im10 != s_lastIm10 || activeNow != s_lastActive) {
+                    s_lastTes = tes11B; s_lastPl = plB68; s_lastIm30 = im30; s_lastIm10 = im10; s_lastActive = activeNow;
+                    Log("[ledger-probe] oldeng-gate end_ms=%.3f frame=%llu grid_1s=%llu tes11B=%d playerB68=%d im30=%d im10=%d",
+                        Ms(Us()), static_cast<unsigned long long>(g_frames), static_cast<unsigned long long>(dGrid),
+                        tes11B, plB68, im30, im10);
+                }
+            }
+        }
+    }
     if (!g_on.load(std::memory_order_relaxed) && g_head.load() == g_tail.load(std::memory_order_relaxed)) {
         if (g_file) fflush(g_file);
         return;

@@ -23,6 +23,7 @@
 // (+28h), its list (+A8h, number +B0h); Acquire by the same list walked from its end. Its lock must be Windows' EnterCriticalSection (it can be
 // entered twice). The function is virtual: the table slots that hold it are pointed at the hook. Start-up install when > 0, then live.
 #include "common.h"
+#include "../core/rollback_safe.h"
 
 #include <windows.h>
 
@@ -151,13 +152,19 @@ bool InstallTransientHeapKeep(bool beforeGameCode)
     if (!beforeGameCode) { Log("[heapkeep] TransientHeapKeepMB: only installed while the game starts"); return false; }
     TransientHeapKeepSites s;
     if (const char* const why = TransientHeapKeepFind(Game(), &s)) { Log("[heapkeep] TransientHeapKeepMB: %s: not installed", why); return false; }
+    rollback::PatchSite sites[kMaxSlots]{};
+    for (int i = 0; i < s.slotCount; ++i) {
+        sites[i] = rollback::PatchSite::MakePointer(s.slots[i], reinterpret_cast<void*>(&Hook));
+    }
     g_orig = reinterpret_cast<GcFn>(s.collect);
-    for (int i = 0; i < s.slotCount; ++i)
-        if (!WritePointer(s.slots[i], reinterpret_cast<void*>(&Hook))) {
-            for (int k = 0; k < i; ++k) WritePointer(s.slots[k], s.collect);
-            Log("[heapkeep] TransientHeapKeepMB: could not write a table slot: not installed");
-            return false;
-        }
+    const rollback::RollbackOutcome ro = rollback::ApplyPatchTransaction(
+        std::span<const rollback::PatchSite>(sites, static_cast<size_t>(s.slotCount)), nullptr, {},
+        /*liveExposed=*/!beforeGameCode, "heapkeep");
+    if (!ro.applied) {
+        if (ro.canClearOriginals) g_orig = nullptr;
+        Log("[heapkeep] TransientHeapKeepMB: could not write a table slot: not installed");
+        return false;
+    }
     g_installed = true;
     Log("[heapkeep] TransientHeapKeepMB installed: the clean-up exe+0x%X in %d table slots, Acquire exe+0x%X",
         static_cast<unsigned>(s.collect - Game().base), s.slotCount, static_cast<unsigned>(s.acquire - Game().base));

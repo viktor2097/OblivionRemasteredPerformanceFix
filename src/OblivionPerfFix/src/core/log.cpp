@@ -28,6 +28,7 @@
 // first lines say which file failed and why. Each of those folders keeps at most three such logs: the new one and the
 // two newest others (the rest are deleted when a new one is created). A normal start touches none of them.
 #include "common.h"
+#include "rollback_safe.h"
 
 #include <cstdarg>
 #include <io.h>
@@ -404,9 +405,19 @@ void LogGoAsync(uint8_t* exeBase)
         // chain to what the slot holds (another mod may have hooked it first); only once the loader has filled it
         const bool bound = slot && GetModuleHandleExW(GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS | GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT,
                                                       static_cast<LPCWSTR>(*slot), &owner) && owner;
-        if (bound) g_realTerminate = reinterpret_cast<TerminateProcessFn>(*slot);
+        bool redirected = false;
+        if (bound) {
+            const TerminateProcessFn prevReal = g_realTerminate;
+            g_realTerminate = reinterpret_cast<TerminateProcessFn>(*slot);
+            const rollback::PatchSite site = rollback::PatchSite::MakePointer(slot, reinterpret_cast<void*>(&TerminateGuard));
+            const rollback::RollbackOutcome ro = rollback::ApplyPatchTransaction(
+                std::span<const rollback::PatchSite>(&site, 1), nullptr, {},
+                CurrentLoadStage() == LoadStage::Late, "log");
+            redirected = ro.applied;
+            if (!redirected && ro.canClearOriginals) g_realTerminate = prevReal;
+        }
         guard = !slot ? "; the exe's TerminateProcess import was not found (the game's own end may cut its last lines)"
-                : !bound || !WritePointer(slot, reinterpret_cast<void*>(&TerminateGuard))
+                : !redirected
                     ? "; the exe's TerminateProcess import could not be redirected (the game's own end may cut its last lines)"
                     : "";
     }

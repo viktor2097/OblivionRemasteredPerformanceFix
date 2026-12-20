@@ -27,6 +27,7 @@
 // marked int before it broadcasts, all inside one synchronous game-thread call: the marked value is never seen. The
 // changed path's compare is pattern-checked too (kAssignCmp), so a game update that changed it turns the fix off.
 #include "common.h"
+#include "rollback_safe.h"
 
 #include <atomic>
 #include <cmath>
@@ -193,28 +194,28 @@ bool ApplyPersuasionWheelResetFix()
     // stub: jmp [rip+0]; dq hook
     uint8_t* const stub = AllocNearGame(16);
     if (!stub) return Fail("no memory near the game's code");
-    const uint8_t jmp[] = {0xFF, 0x25, 0, 0, 0, 0};
-    void* const hook = reinterpret_cast<void*>(&WheelDataHook);
-    memcpy(stub, jmp, sizeof jmp);
-    memcpy(stub + sizeof jmp, &hook, sizeof hook);
-    DWORD old;
-    if (!VirtualProtect(stub, 16, PAGE_EXECUTE_READ, &old)) {
-        FreeOwnCode(stub);
-        return Fail("stub protection");
-    }
-    FlushInstructionCache(GetCurrentProcess(), stub, 16);
     const int64_t rel = stub - (call + 5);
     if (rel != static_cast<int32_t>(rel)) {
         FreeOwnCode(stub);
         return Fail("stub out of reach");
+    }
+    const uint8_t jmp[] = {0xFF, 0x25, 0, 0, 0, 0};
+    void* const hook = reinterpret_cast<void*>(&WheelDataHook);
+    memcpy(stub, jmp, sizeof jmp);
+    memcpy(stub + sizeof jmp, &hook, sizeof hook);
+    if (!rollback::SealExecMemoryOrFree(stub, 16, "perswheel")) {
+        return Fail("stub protection");
     }
     g_setter = reinterpret_cast<SetterFn>(setter);
     g_tolerance = tol;
     uint8_t patch[5]{0xE8};
     const int32_t r32 = static_cast<int32_t>(rel);
     memcpy(patch + 1, &r32, 4);
-    if (!WriteCode(call, patch)) {
-        FreeOwnCode(stub);
+    const rollback::PatchSite site = rollback::PatchSite::MakeCode(call, patch, 5);
+    const rollback::RollbackOutcome outcome = rollback::ApplyPatchTransaction(
+        std::span<const rollback::PatchSite>(&site, 1), stub, {}, CurrentLoadStage() == LoadStage::Late, "perswheel");
+    if (!outcome.applied) {
+        if (outcome.canClearOriginals) g_setter = nullptr;
         return Fail("could not write the handler's call");
     }
     g_site = call;

@@ -68,6 +68,7 @@
 // hidden, visible, cast shadow: a first/third-person switch during the effect leaves the stock write); any other blueprint
 // write of the flag drops the remembered value. Equivalence: where the flag was what the restore writes, nothing changes.
 #include "common.h"
+#include "../core/rollback_safe.h"
 
 #include <atomic>
 #include <cstring>
@@ -1626,36 +1627,27 @@ bool HookPreGc(bool beforeGameCode)
         Log("[switchlook] no free memory near the game's code for the pre-collection stub");
         return false;
     }
+    const int64_t rel = stub - (at + 5);
+    if (rel != static_cast<int32_t>(rel)) {
+        FreeOwnCode(stub);
+        Log("[switchlook] the pre-collection stub is out of a jmp's reach");
+        return false;
+    }
     void* const hook = reinterpret_cast<void*>(&PreGcHook);
     const uint8_t jmpAbs[6] = {0xFF, 0x25, 0, 0, 0, 0};
     memcpy(stub, kPreGcEpilogue, sizeof kPreGcEpilogue);
     memcpy(stub + 5, jmpAbs, sizeof jmpAbs);
     memcpy(stub + 11, &hook, sizeof hook);
-    DWORD old;
-    VirtualProtect(stub, 32, PAGE_EXECUTE_READ, &old);
-    FlushInstructionCache(GetCurrentProcess(), stub, 32);
-    const int64_t rel = stub - (at + 5);
-    if (rel != static_cast<int32_t>(rel)) {  // (the 32-byte stub stays allocated, unused)
-        Log("[switchlook] the pre-collection stub is out of a jmp's reach");
+    if (!rollback::SealExecMemoryOrFree(stub, 32, "switchlook")) {
         return false;
     }
     uint8_t jmp[5] = {0xE9, 0, 0, 0, 0};
     const int32_t rel32 = static_cast<int32_t>(rel);
     memcpy(jmp + 1, &rel32, sizeof rel32);
     const uintptr_t a = reinterpret_cast<uintptr_t>(at);
-    bool ok = false;
-    if ((a & 7) + sizeof jmp <= 8) {
-        auto* q = reinterpret_cast<volatile LONG64*>(a & ~uintptr_t{7});
-        if (!CodeSiteProtect(const_cast<LONG64*>(q), 8, &old)) return false;
-        const LONG64 was = *q;
-        LONG64 now = was;
-        memcpy(reinterpret_cast<uint8_t*>(&now) + (a & 7), jmp, sizeof jmp);
-        ok = InterlockedCompareExchange64(q, now, was) == was;
-        VirtualProtect(const_cast<LONG64*>(q), 8, old, &old);
-        FlushInstructionCache(GetCurrentProcess(), const_cast<LONG64*>(q), 8);
-    } else {
-        ok = beforeGameCode && WriteCode(at, std::span<const uint8_t>(jmp, sizeof jmp));
-    }
+    const rollback::RollbackOutcome outcome =
+        rollback::CommitSingleSiteAtomic(at, kPreGcEpilogue, jmp, sizeof jmp, beforeGameCode, stub, {}, "switchlook");
+    const bool ok = outcome.applied;
     if (!ok) Log("[switchlook] the pre-collection delegate's exit could not be patched (%s)",
                  (a & 7) + sizeof jmp <= 8 ? "changed while patching" : "not aligned for a live patch");
     if (ok) {
@@ -1671,9 +1663,16 @@ bool HookPreGc(bool beforeGameCode)
 
 // An entry detour: the first 5 bytes go to a trampoline that jumps back to fn + 5; fn starts with a jmp to a stub that
 // jumps to the hook (one aligned qword written atomically: safe while the game runs).
-bool Detour(uint8_t* fn, void* hook, uint8_t* region, bool beforeGameCode, const uint8_t* prologue = kPrologue)
+bool Detour(uint8_t* fn, void* hook, uint8_t* region, bool beforeGameCode, const uint8_t* prologue = kPrologue,
+            bool* canClearOrig = nullptr)
 {
-    if (memcmp(fn, prologue, 5) != 0) return false;
+    if (canClearOrig) *canClearOrig = false;
+    const int64_t rel = (region + 32) - (fn + 5);
+    if (memcmp(fn, prologue, 5) != 0 || rel != static_cast<int32_t>(rel)) {
+        FreeOwnCode(region);
+        if (canClearOrig) *canClearOrig = true;
+        return false;
+    }
     const uint8_t jmpAbs[6] = {0xFF, 0x25, 0, 0, 0, 0};
     uint8_t* const resume = fn + 5;
     memcpy(region, prologue, 5);
@@ -1681,27 +1680,17 @@ bool Detour(uint8_t* fn, void* hook, uint8_t* region, bool beforeGameCode, const
     memcpy(region + 11, &resume, sizeof resume);
     memcpy(region + 32, jmpAbs, sizeof jmpAbs);
     memcpy(region + 38, &hook, sizeof hook);
-    DWORD old;
-    VirtualProtect(region, 64, PAGE_EXECUTE_READ, &old);
-    FlushInstructionCache(GetCurrentProcess(), region, 64);
-    const int64_t rel = (region + 32) - (fn + 5);
-    if (rel != static_cast<int32_t>(rel)) return false;
+    if (!rollback::SealExecMemoryOrFree(region, 64, "switchlook")) {
+        if (canClearOrig) *canClearOrig = true;
+        return false;
+    }
     uint8_t jmp[5] = {0xE9, 0, 0, 0, 0};
     const int32_t rel32 = static_cast<int32_t>(rel);
     memcpy(jmp + 1, &rel32, sizeof rel32);
-    const uintptr_t at = reinterpret_cast<uintptr_t>(fn);
-    if ((at & 7) + sizeof jmp <= 8) {
-        auto* q = reinterpret_cast<volatile LONG64*>(at & ~uintptr_t{7});
-        if (!CodeSiteProtect(const_cast<LONG64*>(q), 8, &old)) return false;
-        const LONG64 was = *q;
-        LONG64 now = was;
-        memcpy(reinterpret_cast<uint8_t*>(&now) + (at & 7), jmp, sizeof jmp);
-        const bool ok = InterlockedCompareExchange64(q, now, was) == was;
-        VirtualProtect(const_cast<LONG64*>(q), 8, old, &old);
-        FlushInstructionCache(GetCurrentProcess(), const_cast<LONG64*>(q), 8);
-        return ok;
-    }
-    return beforeGameCode && WriteCode(fn, std::span<const uint8_t>(jmp, sizeof jmp));
+    const rollback::RollbackOutcome outcome =
+        rollback::CommitSingleSiteAtomic(fn, prologue, jmp, sizeof jmp, beforeGameCode, region, {}, "switchlook");
+    if (canClearOrig) *canClearOrig = outcome.canClearOriginals;
+    return outcome.applied;
 }
 
 }  // namespace
@@ -1787,8 +1776,11 @@ bool InstallSwitchLookRestore(bool beforeGameCode)
     g.fname = reinterpret_cast<FNameFn>(g.info.fnameCtor);
     g.objArray = g.info.objectArray;
     g.getSlot = g.info.getSlot;
-    if (!Detour(g.info.exec, reinterpret_cast<void*>(&ExecHook), region, beforeGameCode))
+    bool canClearMain = false;
+    if (!Detour(g.info.exec, reinterpret_cast<void*>(&ExecHook), region, beforeGameCode, kPrologue, &canClearMain)) {
+        if (canClearMain) g.original = nullptr;
         return Fail("SetMaterial's first instruction changed or the detour could not be placed");
+    }
     g.installed = true;
     Log("[switchlook] installed (SetMaterial's exec function detoured)");
     g.preGc = HookPreGc(beforeGameCode);
@@ -1802,7 +1794,9 @@ bool InstallSwitchLookRestore(bool beforeGameCode)
         }
         g.bitOrig[k] = reinterpret_cast<ExecFn>(r);
         g.bitSet[k] = reinterpret_cast<SetBoolFn>(g.info.bitSet[k]);
-        g.bitOn[k] = Detour(g.info.bitExec[k], reinterpret_cast<void*>(kBitHook[k]), r, beforeGameCode, kBoolPrologue);
+        bool canClearBit = false;
+        g.bitOn[k] = Detour(g.info.bitExec[k], reinterpret_cast<void*>(kBitHook[k]), r, beforeGameCode, kBoolPrologue, &canClearBit);
+        if (!g.bitOn[k] && canClearBit) g.bitOrig[k] = nullptr;
         Log(g.bitOn[k] ? "[switchlook] %s's exec function detoured (the flag the effect's restore writes back)"
                        : "[switchlook] %s's first instruction changed or the detour could not be placed: that flag is left as the game writes it",
             kBitExecName[k]);

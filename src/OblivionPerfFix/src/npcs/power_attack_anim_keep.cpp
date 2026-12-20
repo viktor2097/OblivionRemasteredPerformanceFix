@@ -44,6 +44,7 @@
 // that is exactly the 8-byte getter, and its destroy call goes to the function the release's destroy call goes to.
 // Any mismatch: not installed, one log line, nothing written.
 #include "common.h"
+#include "../core/rollback_safe.h"
 
 #include <atomic>
 
@@ -118,26 +119,34 @@ bool Discover(const GameModule& game, PowerAttackAnimKeepDiscovery* out, const c
     return true;
 }
 
-bool Install(const GameModule& game, const char** why)
+bool Install(const GameModule& game, const char** why, bool liveExposed = false)
 {
     PowerAttackAnimKeepDiscovery d{};
     if (!Discover(game, &d, why)) return false;
     uint8_t* const mem = AllocNearGame(64);
     if (!mem) { *why = "no memory near the game's code"; return false; }
+    const int64_t rel = mem - (d.site + 5);
+    if (rel != static_cast<int32_t>(rel)) {
+        FreeOwnCode(mem);
+        *why = "out of reach";
+        return false;
+    }
     // stub: mov rcx, rax (the entry); jmp [rip] -> CountHook
     const uint8_t stub[9] = {0x48, 0x89, 0xC1, 0xFF, 0x25, 0, 0, 0, 0};
     const void* const hook = reinterpret_cast<void*>(&CountHook);
     memcpy(mem, stub, sizeof stub);
     memcpy(mem + sizeof stub, &hook, 8);
-    DWORD old;
-    if (!VirtualProtect(mem, 64, PAGE_EXECUTE_READ, &old)) { *why = "could not make the stub executable"; return false; }
-    FlushInstructionCache(GetCurrentProcess(), mem, 64);
+    if (!rollback::SealExecMemoryOrFree(mem, 64, "poweranim")) {
+        *why = "could not make the stub executable";
+        return false;
+    }
     uint8_t b[8] = {0xE8, 0, 0, 0, 0, 0x8B, 0xC8, 0x90};  // call stub; mov ecx, eax; nop
-    const int64_t rel = mem - (d.site + 5);
-    if (rel != static_cast<int32_t>(rel)) { *why = "out of reach"; return false; }
     const int32_t r = static_cast<int32_t>(rel);
     memcpy(b + 1, &r, 4);
-    if (!WriteCode(d.site, std::span<const uint8_t>(b, 8))) { *why = "write failed"; return false; }
+    const rollback::PatchSite site = rollback::PatchSite::MakeCode(d.site, b, sizeof b);
+    const rollback::RollbackOutcome ro = rollback::ApplyPatchTransaction(
+        std::span<const rollback::PatchSite>(&site, 1), mem, {}, liveExposed, "poweranim");
+    if (!ro.applied) { *why = "write failed"; return false; }
     g_site = d.site;
     g_installed = true;
     return true;
@@ -176,7 +185,7 @@ bool InstallPowerAttackAnimKeep(bool beforeGameCode, int mode)
         return false;
     }
     const char* why = "";
-    if (!Install(Game(), &why)) {
+    if (!Install(Game(), &why, /*liveExposed=*/!beforeGameCode)) {
         Log("[poweranim] PowerAttackAnimKeep: %s, not installed (nothing changed)", why);
         return false;
     }

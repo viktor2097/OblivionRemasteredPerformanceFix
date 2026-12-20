@@ -29,6 +29,7 @@
 // that screenshot, which would then show the save's picture as the backdrop (only possible because of the leftover).
 // Removals and compaction order the invocation list as the game's own Remove does. Start-up only (hook), then live 0/1.
 #include "common.h"
+#include "rollback_safe.h"
 
 #include <atomic>
 #include <cstring>
@@ -91,18 +92,20 @@ uint8_t* JumpThunk(void* target)
     const uint8_t jmpAbs[6] = {0xFF, 0x25, 0, 0, 0, 0};
     memcpy(region, jmpAbs, sizeof jmpAbs);
     memcpy(region + sizeof jmpAbs, &target, sizeof target);
-    DWORD old;
-    VirtualProtect(region, 16, PAGE_EXECUTE_READ, &old);
-    FlushInstructionCache(GetCurrentProcess(), region, 16);
+    if (!rollback::SealExecMemoryOrFree(region, 16, "shotrebind")) return nullptr;
     return region;
 }
 
 bool RedirectSite(uint8_t* call, uint8_t* thunk)
 {
     const int64_t rel = thunk - (call + 5);
-    if (call[0] != 0xE8 || rel != static_cast<int32_t>(rel)) return false;
+    if (call[0] != 0xE8 || rel != static_cast<int32_t>(rel)) {
+        FreeOwnCode(thunk);
+        return false;
+    }
     const int32_t rel32 = static_cast<int32_t>(rel);
-    return WriteCode(call + 1, std::span<const uint8_t>(reinterpret_cast<const uint8_t*>(&rel32), 4));
+    const rollback::PatchSite site = rollback::PatchSite::MakeCode(call + 1, &rel32, 4);
+    return rollback::ApplyPatchTransaction(std::span<const rollback::PatchSite>(&site, 1), thunk, {}, /*liveExposed=*/false, "shotrebind").applied;
 }
 
 // The request's AddUObject (game thread, as the game calls it).

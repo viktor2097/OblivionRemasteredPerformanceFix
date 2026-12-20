@@ -80,6 +80,7 @@
 // compared, 0 mismatches). Nothing else in the call changes (the child actor is still destroyed and respawned as in the
 // game). A refresh inside an EquipBodyPart call (or the reverse) nests: each window completes the builds opened in it.
 #include "common.h"
+#include "rollback_safe.h"
 
 #include <atomic>
 #include <cstdarg>
@@ -1610,20 +1611,30 @@ bool Find()
 }
 
 // A rel32 call redirected to hook through a "jmp [rip+0]" stub near the game's code (start-up only).
-bool RedirectCall(uint8_t* call, void* hook)
+bool RedirectCall(uint8_t* call, void* hook, bool liveExposed)
 {
     uint8_t* const stub = AllocNearGame(16);
     if (!stub) return false;
+    const int64_t rel = stub - (call + 5);
+    if (rel != static_cast<int32_t>(rel)) {
+        FreeOwnCode(stub);
+        return false;
+    }
     const uint8_t jmpAbs[6] = {0xFF, 0x25, 0, 0, 0, 0};
     memcpy(stub, jmpAbs, sizeof jmpAbs);
     memcpy(stub + sizeof jmpAbs, &hook, sizeof hook);
-    DWORD old;
-    VirtualProtect(stub, 16, PAGE_EXECUTE_READ, &old);
-    FlushInstructionCache(GetCurrentProcess(), stub, 16);
-    const int64_t rel = stub - (call + 5);
-    if (rel != static_cast<int32_t>(rel)) return false;
+    if (!rollback::SealExecMemoryOrFree(stub, 16, "clothreg")) return false;
     const int32_t rel32 = static_cast<int32_t>(rel);
-    return WriteCode(call + 1, std::span<const uint8_t>(reinterpret_cast<const uint8_t*>(&rel32), 4));
+    const rollback::PatchSite site = rollback::PatchSite::MakeCode(call + 1, &rel32, 4);
+    return rollback::ApplyPatchTransaction(
+        std::span<const rollback::PatchSite>(&site, 1), stub, {}, liveExposed, "clothreg").applied;
+}
+
+bool WriteSlot(void** slot, void* hook, bool liveExposed)
+{
+    const rollback::PatchSite site = rollback::PatchSite::MakePointer(slot, hook);
+    return rollback::ApplyPatchTransaction(
+        std::span<const rollback::PatchSite>(&site, 1), nullptr, {}, liveExposed, "clothreg").applied;
 }
 
 // ClothRegisterLiteRefresh (review revclothref S2-3): the instruction that ends right before a call of the refresh must be
@@ -1714,28 +1725,82 @@ bool InstallClothRegisterSkip(bool beforeGameCode)
     g_calcBounds = reinterpret_cast<CalcBoundsFn>(*g.calcBoundsSlot);
     g_calcBoundsGame = *g.calcBoundsSlot;
     g_equip = reinterpret_cast<EquipFn>(g.equip);
-    bool ok = RedirectCall(g.onRegisterCall, reinterpret_cast<void*>(&OnRegisterRecreateHook));
-    ok = ok && RedirectCall(g.setAssetCall, reinterpret_cast<void*>(&SetAssetRecreateHook));
+    const bool liveExposed = !beforeGameCode;
+    bool ok = false;
+    {
+        uint8_t* const regStubs = AllocNearGame(32);
+        if (regStubs) {
+            const int64_t relOnReg = regStubs - (g.onRegisterCall + 5);
+            const int64_t relSetAsset = (regStubs + 16) - (g.setAssetCall + 5);
+            if (relOnReg == static_cast<int32_t>(relOnReg) && relSetAsset == static_cast<int32_t>(relSetAsset)) {
+                const uint8_t jmpAbs[6] = {0xFF, 0x25, 0, 0, 0, 0};
+                void* const onRegHook = reinterpret_cast<void*>(&OnRegisterRecreateHook);
+                void* const setAssetHook = reinterpret_cast<void*>(&SetAssetRecreateHook);
+                memcpy(regStubs, jmpAbs, sizeof jmpAbs);
+                memcpy(regStubs + sizeof jmpAbs, &onRegHook, sizeof onRegHook);
+                memcpy(regStubs + 16, jmpAbs, sizeof jmpAbs);
+                memcpy(regStubs + 16 + sizeof jmpAbs, &setAssetHook, sizeof setAssetHook);
+                if (rollback::SealExecMemoryOrFree(regStubs, 32, "clothreg")) {
+                    const int32_t rOnReg = static_cast<int32_t>(relOnReg);
+                    const int32_t rSetAsset = static_cast<int32_t>(relSetAsset);
+                    const rollback::PatchSite regSites[2] = {
+                        rollback::PatchSite::MakeCode(g.onRegisterCall + 1, &rOnReg, 4),
+                        rollback::PatchSite::MakeCode(g.setAssetCall + 1, &rSetAsset, 4),
+                    };
+                    ok = rollback::ApplyPatchTransaction(regSites, regStubs, {}, liveExposed, "clothreg").applied;
+                }
+            } else {
+                FreeOwnCode(regStubs);
+            }
+        }
+    }
     if (!ok) return Fail("could not redirect the calls");
-    ok &= WritePointer(g.execRecreateSlot, reinterpret_cast<void*>(&ExecRecreateHook));
-    ok &= WritePointer(g.execSuspendedSlot, reinterpret_cast<void*>(&ExecSuspendedHook));
-    ok &= WritePointer(g.execEnabledSlot, reinterpret_cast<void*>(&ExecEnabledHook));
-    ok &= WritePointer(g.requiresSyncSlot, reinterpret_cast<void*>(&RequiresSyncHook));
-    ok &= WritePointer(g.calcBoundsSlot, reinterpret_cast<void*>(&CalcBoundsHook));
-    if (g.equipCall) ok &= RedirectCall(g.equipCall, reinterpret_cast<void*>(&EquipHook));
+    ok &= WriteSlot(g.execRecreateSlot, reinterpret_cast<void*>(&ExecRecreateHook), liveExposed);
+    ok &= WriteSlot(g.execSuspendedSlot, reinterpret_cast<void*>(&ExecSuspendedHook), liveExposed);
+    ok &= WriteSlot(g.execEnabledSlot, reinterpret_cast<void*>(&ExecEnabledHook), liveExposed);
+    ok &= WriteSlot(g.requiresSyncSlot, reinterpret_cast<void*>(&RequiresSyncHook), liveExposed);
+    ok &= WriteSlot(g.calcBoundsSlot, reinterpret_cast<void*>(&CalcBoundsHook), liveExposed);
+    if (g.equipCall) ok &= RedirectCall(g.equipCall, reinterpret_cast<void*>(&EquipHook), liveExposed);
     if (g.addRulesCall) {
         g_addRules = reinterpret_cast<AddRulesFn>(RipTarget(g.addRulesCall, 1, 5));
         g_ccEnable = reinterpret_cast<CcEnableFn>(g.ccEnable);
         g_onUnregister = reinterpret_cast<RecreateFn>(*g.onUnregisterSlot);
-        if (!WritePointer(g.onUnregisterSlot, reinterpret_cast<void*>(&OnUnregisterHook))) g.addRulesCall = nullptr;
         g_ccUpdate = reinterpret_cast<CcUpdateFn>(RipTarget(g.ccUpdateCall, 1, 5));
-        if (!RedirectCall(g.ccUpdateCall, reinterpret_cast<void*>(&CcUpdateHook)) ||
-            !RedirectCall(g.addRulesCall, reinterpret_cast<void*>(&AddRulesHook))) {
-            Log("[clothreg] could not redirect the constraint rules' / Update call: ClothRegisterLite unavailable");
+        bool liteOk = false;
+        uint8_t* const liteStubs = AllocNearGame(32);
+        if (liteStubs) {
+            const int64_t relUpd = liteStubs - (g.ccUpdateCall + 5);
+            const int64_t relAdd = (liteStubs + 16) - (g.addRulesCall + 5);
+            if (relUpd == static_cast<int32_t>(relUpd) && relAdd == static_cast<int32_t>(relAdd)) {
+                const uint8_t jmpAbs[6] = {0xFF, 0x25, 0, 0, 0, 0};
+                void* const updHook = reinterpret_cast<void*>(&CcUpdateHook);
+                void* const addHook = reinterpret_cast<void*>(&AddRulesHook);
+                memcpy(liteStubs, jmpAbs, sizeof jmpAbs);
+                memcpy(liteStubs + sizeof jmpAbs, &updHook, sizeof updHook);
+                memcpy(liteStubs + 16, jmpAbs, sizeof jmpAbs);
+                memcpy(liteStubs + 16 + sizeof jmpAbs, &addHook, sizeof addHook);
+                if (rollback::SealExecMemoryOrFree(liteStubs, 32, "clothreg-lite")) {
+                    const int32_t rUpd = static_cast<int32_t>(relUpd);
+                    const int32_t rAdd = static_cast<int32_t>(relAdd);
+                    const rollback::PatchSite liteSites[3] = {
+                        rollback::PatchSite::MakePointer(g.onUnregisterSlot, reinterpret_cast<void*>(&OnUnregisterHook)),
+                        rollback::PatchSite::MakeCode(g.ccUpdateCall + 1, &rUpd, 4),
+                        rollback::PatchSite::MakeCode(g.addRulesCall + 1, &rAdd, 4),
+                    };
+                    liteOk = rollback::ApplyPatchTransaction(
+                        liteSites, liteStubs, {}, liveExposed, "clothreg-lite").applied;
+                }
+            } else {
+                FreeOwnCode(liteStubs);
+            }
+        }
+        if (!liteOk) {
+            Log("[clothreg] could not redirect the constraint rules' / Update / OnUnregister hooks: ClothRegisterLite unavailable");
+            // Keep g_onUnregister, g_ccUpdate, and g_addRules intact in case a hook remained reachable.
             g.addRulesCall = nullptr;
         }
     }
-    for (int i = 0; i < g.numEquipSlots; ++i) ok &= WritePointer(g.equipSlots[i], reinterpret_cast<void*>(&EquipHook));
+    for (int i = 0; i < g.numEquipSlots; ++i) ok &= WriteSlot(g.equipSlots[i], reinterpret_cast<void*>(&EquipHook), liveExposed);
     if (!ok) Log("[clothreg] warning: a hook write failed");
     g_installed = true;
     Log("[clothreg] installed");
@@ -1793,8 +1858,9 @@ bool InstallClothRegisterRefresh()
     if (!FindRefreshSites()) return false;  // logged
     g_refresh = reinterpret_cast<RefreshFn>(g.refresh);
     int done = 0;
+    const bool liveExposed = CurrentLoadStage() == LoadStage::Late;
     for (int i = 0; i < g.numRefreshCalls; ++i)
-        if (RedirectCall(g.refreshCalls[i], reinterpret_cast<void*>(&RefreshHook))) ++done;
+        if (RedirectCall(g.refreshCalls[i], reinterpret_cast<void*>(&RefreshHook), liveExposed)) ++done;
     if (done == 0) {  // review S3-2: ClothRegisterLite itself stays on
         Log("[clothreg] ClothRegisterLiteRefresh off: could not redirect the refresh's calls");
         return false;

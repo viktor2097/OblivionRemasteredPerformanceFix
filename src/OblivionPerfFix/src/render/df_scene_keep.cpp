@@ -49,6 +49,7 @@
 // layout, as FrameGenCameraInfo). Each key's part is found on its own; a part not found once is not installed, with a log
 // line. Log tag [dfscene].
 #include "common.h"
+#include "rollback_safe.h"
 
 #include <atomic>
 #include <cmath>
@@ -686,12 +687,12 @@ bool Discover(const GameModule& game, Found* f, const char** why)
     return true;
 }
 
-bool Retarget(uint8_t* site, uint8_t* stub)
+rollback::PatchSite MakeRetargetSite(uint8_t* site, uint8_t* stub)
 {
     const int64_t d = stub - (site + 5);
-    if (d != static_cast<int32_t>(d)) return false;
+    if (d != static_cast<int32_t>(d)) return rollback::PatchSite{};
     const int32_t rel = static_cast<int32_t>(d);
-    return WriteCode(site + 1, std::span<const uint8_t>(reinterpret_cast<const uint8_t*>(&rel), 4));
+    return rollback::PatchSite::MakeCode(site + 1, &rel, 4);
 }
 
 // a jump stub [jmp qword [rip+0]; target] at p
@@ -749,9 +750,10 @@ bool InstallDfSceneKeep(bool beforeGameCode, int bufKey, int mapKey, int spreadK
     JumpStub(mem + 32, reinterpret_cast<void*>(&DfAddSpreadAddHook));
     JumpStub(mem + 64, reinterpret_cast<void*>(&ResizeDataHook));
     JumpStub(mem + 96, reinterpret_cast<void*>(&ResizeBoundsHook));
-    DWORD old;
-    VirtualProtect(mem, 4096, PAGE_EXECUTE_READ, &old);
-    FlushInstructionCache(GetCurrentProcess(), mem, 4096);
+    if (!rollback::SealExecMemoryOrFree(mem, 4096, "dfscene")) {
+        Log("[dfscene] not installed: could not make stubs executable");
+        return false;
+    }
     g_rendererSlot = reinterpret_cast<uint8_t* const*>(slot);
     g_dfob = reinterpret_cast<DfobFn>(f.dfob);
     g_ppu = reinterpret_cast<PpuFn>(f.ppu);
@@ -775,30 +777,76 @@ bool InstallDfSceneKeep(bool beforeGameCode, int bufKey, int mapKey, int spreadK
     g_budget = budget;
     g_nearM = nearM;
     g_found = true;
+    bool anyKeepMem = false;
     // 1: the two resize calls (each passes the game's size on while the key is 0)
     if (wantBuf) {
-        if (Retarget(f.resSite[0], mem + 64) && Retarget(f.resSite[1], mem + 96)) g_resHooked = true;
-        else {
-            const int32_t back = static_cast<int32_t>(f.resize - (f.resSite[0] + 5));
-            WriteCode(f.resSite[0] + 1, std::span<const uint8_t>(reinterpret_cast<const uint8_t*>(&back), 4));
-            Log("[dfscene] DfObjectBufferKeep not installed: could not patch the resize calls");
+        const rollback::PatchSite resSites[2] = {
+            MakeRetargetSite(f.resSite[0], mem + 64),
+            MakeRetargetSite(f.resSite[1], mem + 96),
+        };
+        const bool lastTx = !wantSpread && !wantMap;
+        const rollback::RollbackOutcome ro = rollback::ApplyPatchTransaction(
+            resSites, lastTx ? mem : nullptr, {}, /*liveExposed=*/!beforeGameCode, "dfscene");
+        if (ro.applied) {
+            g_resHooked = true;
+            anyKeepMem = true;
+        } else {
+            if (!ro.canClearOriginals) anyKeepMem = true;
+            if (ro.codeFreed) g_rendererSlot = nullptr;
+            Log("[dfscene] DfObjectBufferKeep not installed: could not patch the resize calls (%s)",
+                ro.allRestored ? "verified rolled back" : "rollback INCOMPLETE");
         }
     }
     // 3 before the outer call: until the outer call goes through us, the add hook only passes calls on
     if (wantSpread) {
-        if (Retarget(f.addSite, mem + 32)) g_addHooked = true;
-        else Log("[dfscene] DfAddSpread not installed: could not patch the add loop's call");
-    }
-    if (wantMap || g_addHooked) {
-        if (Retarget(f.dfobSite, mem)) g_dfobHooked = true;
-        else {
-            if (g_addHooked) {
-                const int32_t back = static_cast<int32_t>(f.ppu - (f.addSite + 5));
-                WriteCode(f.addSite + 1, std::span<const uint8_t>(reinterpret_cast<const uint8_t*>(&back), 4));
-                g_addHooked = false;
+        const rollback::PatchSite spreadSites[2] = {
+            MakeRetargetSite(f.addSite, mem + 32),
+            MakeRetargetSite(f.dfobSite, mem),
+        };
+        const bool lastTx = !wantMap;
+        const rollback::RollbackOutcome ro = rollback::ApplyPatchTransaction(
+            spreadSites, (lastTx && !anyKeepMem) ? mem : nullptr, {}, /*liveExposed=*/!beforeGameCode, "dfscene");
+        if (ro.applied) {
+            g_addHooked = true;
+            g_dfobHooked = true;
+        } else {
+            if (!ro.canClearOriginals) anyKeepMem = true;
+            if (ro.codeFreed) g_rendererSlot = nullptr;
+            if (ro.failedSite == 0) {
+                Log("[dfscene] DfAddSpread not installed: could not patch the add loop's call (%s)",
+                    ro.allRestored ? "verified rolled back" : "rollback INCOMPLETE");
+                if (wantMap) {
+                    const rollback::PatchSite dfobSite = MakeRetargetSite(f.dfobSite, mem);
+                    const rollback::RollbackOutcome mapRo = rollback::ApplyPatchTransaction(
+                        std::span<const rollback::PatchSite>(&dfobSite, 1), !anyKeepMem ? mem : nullptr, {},
+                        /*liveExposed=*/!beforeGameCode, "dfscene");
+                    if (mapRo.applied) {
+                        g_dfobHooked = true;
+                    } else {
+                        if (mapRo.canClearOriginals) g_mapOff = 0;
+                        if (mapRo.codeFreed) g_rendererSlot = nullptr;
+                        Log("[dfscene] DfMappingReserve not installed: could not patch the distance-field update's call (%s)",
+                            mapRo.allRestored ? "verified rolled back" : "rollback INCOMPLETE");
+                    }
+                }
+            } else {
+                if (ro.canClearOriginals) g_mapOff = 0;
+                Log("[dfscene] DfMappingReserve / DfAddSpread not installed: could not patch the distance-field update's call (%s)",
+                    ro.allRestored ? "verified rolled back" : "rollback INCOMPLETE");
             }
-            g_mapOff = 0;
-            Log("[dfscene] DfMappingReserve / DfAddSpread not installed: could not patch the distance-field update's call");
+        }
+    } else if (wantMap) {
+        const rollback::PatchSite dfobSite = MakeRetargetSite(f.dfobSite, mem);
+        const rollback::RollbackOutcome ro = rollback::ApplyPatchTransaction(
+            std::span<const rollback::PatchSite>(&dfobSite, 1), !anyKeepMem ? mem : nullptr, {},
+            /*liveExposed=*/!beforeGameCode, "dfscene");
+        if (ro.applied) {
+            g_dfobHooked = true;
+        } else {
+            if (ro.canClearOriginals) g_mapOff = 0;
+            if (ro.codeFreed) g_rendererSlot = nullptr;
+            Log("[dfscene] DfMappingReserve not installed: could not patch the distance-field update's call (%s)",
+                ro.allRestored ? "verified rolled back" : "rollback INCOMPLETE");
         }
     }
     Log("[dfscene] UpdateDistanceFieldObjectBuffers call exe+0x%X (exe+0x%X; renderer Scene +0x%X, Views +0x%X; scene +0x%X), "

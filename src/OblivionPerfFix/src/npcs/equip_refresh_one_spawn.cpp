@@ -53,6 +53,7 @@
 // A same-class piece is now kept only while that mesh is there and not dying; otherwise the refresh runs as without the key
 // (the piece is rebuilt; counted in the stats line). The offset not found = EquipRefreshKeepActor not installed, with a log line.
 #include "common.h"
+#include "rollback_safe.h"
 
 #include <atomic>
 #include <cstring>
@@ -346,41 +347,50 @@ bool InstallKeep(const EquipOneSpawnSites& s, bool lab)
     if (v[0] != 0xFF || v[1] != 0x90 || disp != s.vslot) return off("the refresh's CreateChildActor call not as expected");
     uint8_t* const region = AllocNearGame(64);
     if (!region) return off("no memory near the game's code");
+    uint8_t* const swStub = region + 32;
+    uint8_t* const vcStub = region + 48;
+    const int64_t relSw = swStub - (s.switchPov + 5), relVc = vcStub - (s.vcall + 5);
+    if (relSw != static_cast<int32_t>(relSw) || relVc != static_cast<int32_t>(relVc)) {
+        FreeOwnCode(region);
+        return off("stub out of reach");
+    }
     const uint8_t jmpAbs[6] = {0xFF, 0x25, 0, 0, 0, 0};
     // region+0: SwitchPOV's first 10 bytes + jmp back; region+32: jmp SwitchHook; region+48: jmp VcallHook
     memcpy(region, s.switchPov, sizeof kSwitchPrologue);
     memcpy(region + 10, jmpAbs, 6);
     uint8_t* const back = s.switchPov + sizeof kSwitchPrologue;
     memcpy(region + 16, &back, 8);
-    uint8_t* const swStub = region + 32;
     memcpy(swStub, jmpAbs, 6);
     void* const swHook = reinterpret_cast<void*>(&SwitchHook);
     memcpy(swStub + 6, &swHook, 8);
-    uint8_t* const vcStub = region + 48;
     memcpy(vcStub, jmpAbs, 6);
     void* const vcHook = reinterpret_cast<void*>(&VcallHook);
     memcpy(vcStub + 6, &vcHook, 8);
-    DWORD old;
-    if (!VirtualProtect(region, 64, PAGE_EXECUTE_READ, &old)) return off("stub protection");
-    FlushInstructionCache(GetCurrentProcess(), region, 64);
-    const int64_t relSw = swStub - (s.switchPov + 5), relVc = vcStub - (s.vcall + 5);
-    if (relSw != static_cast<int32_t>(relSw) || relVc != static_cast<int32_t>(relVc)) return off("stub out of reach");
+    if (!rollback::SealExecMemoryOrFree(region, 64, "onespawn-keep")) return off("stub protection");
     g_vslot = s.vslot;
     g_meshOff = s.meshOff;
     g_curOff = s.switchCur;
     g_skipOff = s.switchSkip;
     g_switchOrig = reinterpret_cast<SwitchFn>(region);
+    g_vcallSite = s.vcall;
     uint8_t vc[6] = {0xE8, 0, 0, 0, 0, 0x90};  // call stub; nop (the 6-byte call [rax+S] it replaces)
     const int32_t vc32 = static_cast<int32_t>(relVc);
     memcpy(vc + 1, &vc32, 4);
-    if (!WriteCode(s.vcall, vc)) return off("CreateChildActor call patch");
-    g_vcallSite = s.vcall;
     uint8_t jb[5] = {0xE9};
     const int32_t sw32 = static_cast<int32_t>(relSw);
     memcpy(jb + 1, &sw32, 4);
-    if (!WriteCode(s.switchPov, jb)) {
-        g_vcallSite = nullptr;  // the patched call then always calls CreateChildActor (no skip is armed without the scope)
-        return off("SwitchPOV patch");
+    const rollback::PatchSite sites[2] = {
+        rollback::PatchSite::MakeCode(s.vcall, vc, sizeof vc),
+        rollback::PatchSite::MakeCode(s.switchPov, jb, sizeof jb),
+    };
+    const rollback::RollbackOutcome ro = rollback::ApplyPatchTransaction(
+        sites, region, {}, /*liveExposed=*/false, "onespawn-keep");
+    if (!ro.applied) {
+        if (ro.canClearOriginals) {
+            g_vcallSite = nullptr;
+            g_switchOrig = nullptr;
+        }
+        return off(ro.failedSite == 0 ? "CreateChildActor call patch" : "SwitchPOV patch");
     }
     g_switch = s.switchPov;
     Log("[onespawn] keep installed: SwitchPOV exe+0x%X (entry; real view changes only: view +0x%X, skip flag +0x%X), the refresh's "
@@ -405,22 +415,29 @@ bool InstallEquipRefreshOneSpawn(bool beforeGameCode, int mode, int keep, bool l
     if (!EquipRefreshOneSpawnLocate(game, &s, &why)) return Fail(why);
     uint8_t* const stub = AllocNearGame(16);
     if (!stub) return Fail("no memory near the game's code");
+    const int64_t rel = stub - (s.call + 5);
+    if (rel != static_cast<int32_t>(rel)) {
+        FreeOwnCode(stub);
+        return Fail("stub out of reach");
+    }
     const uint8_t jmpAbs[6] = {0xFF, 0x25, 0, 0, 0, 0};
     memcpy(stub, jmpAbs, sizeof jmpAbs);
     void* const hook = reinterpret_cast<void*>(&Hook);
     memcpy(stub + sizeof jmpAbs, &hook, sizeof hook);
-    DWORD old;
-    if (!VirtualProtect(stub, 16, PAGE_EXECUTE_READ, &old)) return Fail("stub protection");
-    FlushInstructionCache(GetCurrentProcess(), stub, 16);
-    const int64_t rel = stub - (s.call + 5);
-    if (rel != static_cast<int32_t>(rel)) return Fail("stub out of reach");
+    if (!rollback::SealExecMemoryOrFree(stub, 16, "onespawn")) return Fail("stub protection");
     g_setClass = reinterpret_cast<SetClassFn>(s.setClass);
     g_classOff = s.classOff;
     g_childOff = s.childOff;
     g_tplOff = s.templateOff;
     g_on.store(mode != 0);
     const int32_t rel32 = static_cast<int32_t>(rel);
-    if (!WriteCode(s.call + 1, std::span<const uint8_t>(reinterpret_cast<const uint8_t*>(&rel32), 4))) return Fail("call patch");
+    const rollback::PatchSite site = rollback::PatchSite::MakeCode(s.call + 1, &rel32, 4);
+    const rollback::RollbackOutcome ro = rollback::ApplyPatchTransaction(
+        std::span<const rollback::PatchSite>(&site, 1), stub, {}, /*liveExposed=*/!beforeGameCode, "onespawn");
+    if (!ro.applied) {
+        if (ro.canClearOriginals) g_setClass = nullptr;
+        return Fail("call patch");
+    }
     g_call = s.call;
     if (keep != 0 || labPov) InstallKeep(s, labPov && keep == 0);  // after the call patch (review S3-1)
     g_keepOn.store(keep != 0 && g_switch);

@@ -22,6 +22,7 @@
 // Blueprint-callable setter). The opening's way (Set_Map_Page_Handler, exe+0x4733C70: title first, page after it) jumps into the setter. No text of ours, nothing written to the view model. Every other page change passes through untouched. Works with
 // UI mods: a changed page gets the same event any title change gives it. Live switch: off = the game's call.
 #include "common.h"
+#include "rollback_safe.h"
 
 #include <atomic>
 #include <intrin.h>
@@ -125,6 +126,55 @@ bool Fail(const char* why)
     return false;
 }
 
+bool CommitMapTitlePatch(const MapTitleSites& s, bool liveExposed, const rollback::RollbackOps& ops = {},
+                         rollback::RollbackOutcome* outRo = nullptr, const char** errOut = nullptr)
+{
+    uint8_t* const mem = AllocNearGame(64);
+    if (!mem) {
+        if (errOut) *errOut = "no memory near the game's code";
+        return false;
+    }
+    const uint8_t jmp[] = {0xFF, 0x25, 0, 0, 0, 0};
+    const uint8_t* const back = s.setPage + kSteal;
+    void* const hook = reinterpret_cast<void*>(&PageHook);
+    memset(mem, 0xCC, 64);
+    memcpy(mem, s.setPage, kSteal);  // position independent; the flags of its cmp survive the jump
+    memcpy(mem + kSteal, jmp, sizeof jmp), memcpy(mem + kSteal + sizeof jmp, &back, 8);
+    memcpy(mem + 32, jmp, sizeof jmp), memcpy(mem + 32 + sizeof jmp, &hook, 8);
+    const int64_t rel = (mem + 32) - (s.setPage + 5);
+    const int32_t r32 = static_cast<int32_t>(rel);
+    if (rel != r32) {
+        const auto freeFn = ops.freeCode ? ops.freeCode : &FreeOwnCode;
+        (void)freeFn(mem);
+        if (errOut) *errOut = "trampoline";
+        return false;
+    }
+    if (!rollback::SealExecMemoryOrFree(mem, 64, "maptitle", ops)) {
+        if (errOut) *errOut = "trampoline";
+        return false;
+    }
+    g_orig = reinterpret_cast<SetPageFn>(mem);
+    g_id1 = s.id1, g_id2 = s.id2, g_pageOff = s.pageOff;
+    g_menuRet[0] = s.menuRet[0], g_menuRet[1] = s.menuRet[1];
+    uint8_t code[kSteal] = {0xE9, 0, 0, 0, 0, 0x90, 0x90};
+    memcpy(code + 1, &r32, 4);
+    const rollback::PatchSite site = rollback::PatchSite::MakeCode(s.setPage, code, kSteal);
+    const rollback::RollbackOutcome ro = rollback::ApplyPatchTransaction(
+        std::span<const rollback::PatchSite>(&site, 1), mem, {}, liveExposed, "maptitle", ops);
+    if (outRo) *outRo = ro;
+    if (!ro.applied) {
+        if (ro.canClearOriginals) {
+            g_orig = nullptr;
+            g_id1 = nullptr, g_id2 = nullptr, g_pageOff = 0;
+            g_menuRet[0] = nullptr, g_menuRet[1] = nullptr;
+        }
+        if (errOut) *errOut = "could not write SetCurrentPage's entry";
+        return false;
+    }
+    g_fn = s.setPage, g_mem = mem;
+    return true;
+}
+
 }  // namespace
 
 const char* MapTitleDiscover(const GameModule& game, MapTitleSites* out)
@@ -181,34 +231,10 @@ bool ApplyMapTitleFix()
         Log("[maptitle] %s not found by its pattern (changed by an update or by another mod)", why);
         return Fail("code not found");
     }
-    uint8_t* const mem = AllocNearGame(64);
-    if (!mem) return Fail("no memory near the game's code");
-    const uint8_t jmp[] = {0xFF, 0x25, 0, 0, 0, 0};
-    const uint8_t* const back = s.setPage + kSteal;
-    void* const hook = reinterpret_cast<void*>(&PageHook);
-    memset(mem, 0xCC, 64);
-    memcpy(mem, s.setPage, kSteal);  // position independent; the flags of its cmp survive the jump
-    memcpy(mem + kSteal, jmp, sizeof jmp), memcpy(mem + kSteal + sizeof jmp, &back, 8);
-    memcpy(mem + 32, jmp, sizeof jmp), memcpy(mem + 32 + sizeof jmp, &hook, 8);
-    DWORD old;
-    const int64_t rel = (mem + 32) - (s.setPage + 5);
-    if (rel != static_cast<int32_t>(rel) || !VirtualProtect(mem, 64, PAGE_EXECUTE_READ, &old)) {
-        FreeOwnCode(mem);
-        return Fail("trampoline");
+    const char* err = nullptr;
+    if (!CommitMapTitlePatch(s, CurrentLoadStage() == LoadStage::Late, {}, nullptr, &err)) {
+        return Fail(err ? err : "could not write SetCurrentPage's entry");
     }
-    FlushInstructionCache(GetCurrentProcess(), mem, 64);
-    g_orig = reinterpret_cast<SetPageFn>(mem);
-    g_id1 = s.id1, g_id2 = s.id2, g_pageOff = s.pageOff;
-    g_menuRet[0] = s.menuRet[0], g_menuRet[1] = s.menuRet[1];
-    uint8_t code[kSteal] = {0xE9, 0, 0, 0, 0, 0x90, 0x90};
-    const int32_t r32 = static_cast<int32_t>(rel);
-    memcpy(code + 1, &r32, 4);
-    if (!WriteCode(s.setPage, code)) {
-        FreeOwnCode(mem);
-        g_orig = nullptr;
-        return Fail("could not write SetCurrentPage's entry");
-    }
-    g_fn = s.setPage, g_mem = mem;
     Log("[maptitle] VMapMenuViewModel::SetCurrentPage exe+0x%llX (page at +0x%X) hooked: the title is sent again when a map page follows the quest log",
         static_cast<unsigned long long>(s.setPage - game.base), s.pageOff);
     return true;

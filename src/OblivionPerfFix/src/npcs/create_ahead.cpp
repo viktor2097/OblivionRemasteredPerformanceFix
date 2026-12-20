@@ -115,6 +115,7 @@
 // UWorld::SpawnActor's two broadcast calls (one target; the delegates' offsets in UWorld), the pawn index's read of a pawn's
 // place (root +0x1A0 as FinishSpawning's, the root's ComponentToWorld translation). Any mismatch: not installed, one log line.
 #include "common.h"
+#include "../core/rollback_safe.h"
 
 #include <algorithm>
 #include <atomic>
@@ -1706,6 +1707,31 @@ bool InstallCreateAhead(bool beforeGameCode)
         Log("[createahead] CreateAhead: no memory near the game, not installed");
         return false;
     }
+    // Check all rel32 ranges and prepare all 5 dependent call sites (4 broadcasts first, then SpawnActor) before sealing.
+    uint8_t* const bsites[4] = {f.preSpawnCall, f.spawnedCall, f.destroyedCall, f.removedCall};
+    rollback::PatchSite patchSites[5]{};
+    for (int i = 0; i < 4; ++i) {
+        const int64_t brel = (stub + 32) - (bsites[i] + 5);
+        if (brel != static_cast<int32_t>(brel) || bsites[i][0] != 0xE8) {
+            FreeOwnCode(stub);
+            Log("[createahead] CreateAhead: could not redirect UWorld::SpawnActor's / DestroyActor's broadcasts, not installed");
+            return false;
+        }
+        uint8_t bcode[5] = {0xE8};
+        const int32_t b32 = static_cast<int32_t>(brel);
+        memcpy(bcode + 1, &b32, 4);
+        patchSites[i] = rollback::PatchSite::MakeCode(bsites[i], bcode, sizeof bcode);
+    }
+    const int64_t rel = stub - (f.spawnCall + 5);
+    if (rel != static_cast<int32_t>(rel)) {
+        FreeOwnCode(stub);
+        Log("[createahead] CreateAhead: could not redirect the spawner's SpawnActor call, not installed");
+        return false;
+    }
+    uint8_t code[5] = {0xE8};
+    const int32_t r32 = static_cast<int32_t>(rel);
+    memcpy(code + 1, &r32, 4);
+    patchSites[4] = rollback::PatchSite::MakeCode(f.spawnCall, code, sizeof code);
     const uint8_t jmpAbs[6] = {0xFF, 0x25, 0, 0, 0, 0};
     void* const hook = reinterpret_cast<void*>(&SpawnCallHook);
     void* const bhook = reinterpret_cast<void*>(&BroadcastHook);
@@ -1713,12 +1739,10 @@ bool InstallCreateAhead(bool beforeGameCode)
     memcpy(stub + 6, &hook, 8);
     memcpy(stub + 32, jmpAbs, 6);
     memcpy(stub + 38, &bhook, 8);
-    DWORD old;
-    if (!VirtualProtect(stub, 64, PAGE_EXECUTE_READ, &old)) {
+    if (!rollback::SealExecMemoryOrFree(stub, 64, "createahead")) {
         Log("[createahead] CreateAhead: could not make its call stub executable, not installed");
         return false;
     }
-    FlushInstructionCache(GetCurrentProcess(), stub, 64);
     g.broadcast = reinterpret_cast<BroadcastFn>(f.broadcastFn);
     g.preSpawnDelegate = f.preSpawnDelegate;
     g.spawnedDelegate = f.spawnedDelegate;
@@ -1728,18 +1752,6 @@ bool InstallCreateAhead(bool beforeGameCode)
     g.worldTimeOff = f.worldTimeOff;
     g.rootOff = f.rootOff;
     g.locOff = f.locOff;
-    // the four broadcast calls first (their hook passes everything on until a build or a destroy of ours runs), then the
-    // spawner's call
-    for (uint8_t* const site : {f.preSpawnCall, f.spawnedCall, f.destroyedCall, f.removedCall}) {
-        const int64_t brel = (stub + 32) - (site + 5);
-        uint8_t bcode[5] = {0xE8};
-        const int32_t b32 = static_cast<int32_t>(brel);
-        memcpy(bcode + 1, &b32, 4);
-        if (brel != static_cast<int32_t>(brel) || site[0] != 0xE8 || !WriteCode(site, std::span<const uint8_t>(bcode, 5))) {
-            Log("[createahead] CreateAhead: could not redirect UWorld::SpawnActor's / DestroyActor's broadcasts, not installed");
-            return false;
-        }
-    }
     g.gameBase = game.base;
     g.textBegin = game.text.begin;
     g.textEnd = game.text.end;
@@ -1747,12 +1759,19 @@ bool InstallCreateAhead(bool beforeGameCode)
     g.destroySlot = f.destroySlot / 8;
     g.objArray = objArray;
     g.purgePending = reinterpret_cast<PurgeFn>(purge);
-    const int64_t rel = stub - (f.spawnCall + 5);
-    uint8_t code[5] = {0xE8};
-    const int32_t r32 = static_cast<int32_t>(rel);
-    memcpy(code + 1, &r32, 4);
-    if (rel != static_cast<int32_t>(rel) || !WriteCode(f.spawnCall, std::span<const uint8_t>(code, 5))) {
-        Log("[createahead] CreateAhead: could not redirect the spawner's SpawnActor call, not installed");
+    // the four broadcast calls first (their hook passes everything on until a build or a destroy of ours runs), then the
+    // spawner's call
+    const rollback::RollbackOutcome ro = rollback::ApplyPatchTransaction(
+        patchSites, stub, {}, /*liveExposed=*/!beforeGameCode, "createahead");
+    if (!ro.applied) {
+        if (ro.canClearOriginals) {
+            g.broadcast = nullptr;
+            g.spawn = nullptr;
+            g.objArray = nullptr;
+            g.purgePending = nullptr;
+        }
+        Log("[createahead] CreateAhead: could not redirect %s, not installed",
+            ro.failedSite < 4 ? "UWorld::SpawnActor's / DestroyActor's broadcasts" : "the spawner's SpawnActor call");
         return false;
     }
     g.installed.store(true);

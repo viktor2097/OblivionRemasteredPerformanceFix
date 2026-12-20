@@ -30,6 +30,7 @@
 // arrays read for an update, the two filter helpers, the op stride) and the timestamp stores at its end. Any mismatch:
 // the fix stays off with a log line.
 #include "common.h"
+#include "../core/rollback_safe.h"
 
 #include <atomic>
 #include <cstddef>
@@ -238,7 +239,8 @@ void CisaHook(uint8_t* evolution, uint8_t block)
         }
     }
     g_steps.fetch_add(1, std::memory_order_relaxed);
-    g_cisaOriginal(evolution, block);
+    if (!PhysicsPreDrainStep(evolution, block, g_cisaOriginal))
+        g_cisaOriginal(evolution, block);
 }
 
 // In place of FlushAsyncAccelerationQueue (the physics step's thread).
@@ -386,27 +388,19 @@ bool PrepareDetour(uint8_t* fn, const uint8_t* prologue, size_t n, void* hook, u
     return true;
 }
 
-bool PatchDetour(uint8_t* fn, size_t n, uint8_t* slot, bool beforeGameCode)
+rollback::RollbackOutcome PatchDetour(uint8_t* fn, const uint8_t* prologue, size_t n, uint8_t* slot,
+                                      bool beforeGameCode, void* codeBase)
 {
     const int64_t rel = (slot + 32) - (fn + 5);
-    if (rel != static_cast<int32_t>(rel)) return false;
+    if (rel != static_cast<int32_t>(rel) || n < 5 || n > 8) {
+        rollback::RollbackOutcome out{};
+        rollback::SafeDeregisterAndFree(codeBase, /*allRestored=*/true, /*liveExposed=*/false, {}, &out, {}, "chaos");
+        return out;
+    }
     uint8_t jmp[8] = {0xE9, 0, 0, 0, 0, 0x90, 0x90, 0x90};
     const int32_t rel32 = static_cast<int32_t>(rel);
     memcpy(jmp + 1, &rel32, sizeof rel32);
-    const uintptr_t at = reinterpret_cast<uintptr_t>(fn);
-    DWORD old;
-    if ((at & 7) + n <= 8) {
-        auto* q = reinterpret_cast<volatile LONG64*>(at & ~uintptr_t{7});
-        if (!CodeSiteProtect(const_cast<LONG64*>(q), 8, &old)) return false;
-        const LONG64 before = *q;
-        LONG64 after = before;
-        memcpy(reinterpret_cast<uint8_t*>(&after) + (at & 7), jmp, n);
-        const bool ok = InterlockedCompareExchange64(q, after, before) == before;
-        VirtualProtect(const_cast<LONG64*>(q), 8, old, &old);
-        FlushInstructionCache(GetCurrentProcess(), const_cast<LONG64*>(q), 8);
-        return ok;
-    }
-    return beforeGameCode && WriteCode(fn, std::span<const uint8_t>(jmp, n));
+    return rollback::CommitSingleSiteAtomic(fn, prologue, jmp, n, beforeGameCode, codeBase, {}, "chaos");
 }
 }  // namespace
 
@@ -424,24 +418,35 @@ bool InstallPhysicsFlush(bool beforeGameCode)
     if (!g_thread) g_thread = CreateThread(nullptr, 0, HelperThread, nullptr, 0, nullptr);
     if (!g_thread) return Fail("no helper thread");
     if (g_region) return Fail("already tried");
-    g_region = AllocNearGame(0x10000);
-    if (!g_region) return Fail("no free memory near the game's code");
+    uint8_t* const region = AllocNearGame(0x10000);
+    if (!region) return Fail("no free memory near the game's code");
     // region: [0] FlushAsyncAccelerationQueue's trampoline and stub, [64] the step's (written before it is executable)
-    uint8_t* const flushSlot = g_region;
-    uint8_t* const stepSlot = g_region + 64;
-    if (!PrepareDetour(g.flush, kEntryPrologue, sizeof kEntryPrologue, reinterpret_cast<void*>(&FlushHook), flushSlot))
+    uint8_t* const flushSlot = region;
+    uint8_t* const stepSlot = region + 64;
+    if (!PrepareDetour(g.flush, kEntryPrologue, sizeof kEntryPrologue, reinterpret_cast<void*>(&FlushHook), flushSlot)) {
+        FreeOwnCode(region);
         return Fail("the function's first instructions changed");
+    }
     const bool step = g_cisa && PrepareDetour(g_cisa, kCisaPrologue, sizeof kCisaPrologue, reinterpret_cast<void*>(&CisaHook),
                                               stepSlot);
-    DWORD old;
-    VirtualProtect(g_region, 0x10000, PAGE_EXECUTE_READ, &old);
-    FlushInstructionCache(GetCurrentProcess(), g_region, 128);
+    if (!rollback::SealExecMemoryOrFree(region, 0x10000, "chaos", {}, nullptr, region, 128))
+        return Fail("could not make detours executable");
+    g_region = region;
     g_original = reinterpret_cast<FlushFn>(flushSlot);
     g_cisaOriginal = reinterpret_cast<CisaFn>(stepSlot);
-    if (!PatchDetour(g.flush, sizeof kEntryPrologue, flushSlot, beforeGameCode)) return Fail("could not place the detour");
+    const rollback::RollbackOutcome flushOut =
+        PatchDetour(g.flush, kEntryPrologue, sizeof kEntryPrologue, flushSlot, beforeGameCode, region);
+    if (!flushOut.applied) {
+        if (flushOut.canClearOriginals) {
+            g_region = nullptr;
+            g_original = nullptr;
+            g_cisaOriginal = nullptr;
+        }
+        return Fail("could not place the detour");
+    }
     g_installed = true;
     Log("[chaos] parallel flush installed (FlushAsyncAccelerationQueue detoured)");
-    if (step && PatchDetour(g_cisa, sizeof kCisaPrologue, stepSlot, beforeGameCode)) {
+    if (step && PatchDetour(g_cisa, kCisaPrologue, sizeof kCisaPrologue, stepSlot, beforeGameCode, nullptr).applied) {
         g_stepHooked = true;
         Log("[chaos] physics step hooked (ComputeIntermediateSpatialAcceleration exe+0x%X): PhysicsTreeTimeSlicing's copy slice adapts per step",
             static_cast<unsigned>(g_cisa - Game().base));

@@ -29,6 +29,7 @@
 // Report layouts (input +2 shift, output header, CRC-32 with a one-byte seed 0xA1/0xA2/0xA3, calibration order) are
 // public protocol knowledge, checked against the library's own Bluetooth branches and the wired pad's reports (S-104).
 #include "common.h"
+#include "rollback_safe.h"
 
 #include <algorithm>
 
@@ -714,18 +715,15 @@ bool InstallPadBluetoothFix(bool beforeGameCode)
     if (!PadBtDiscover(Game(), &s)) return Fail("code not found");
     uint8_t* const stubs = AllocNearGame(64);
     if (!stubs) return Fail("no memory near the game's code");
-    PutJump(stubs, reinterpret_cast<const void*>(&ReadHook));
-    PutJump(stubs + 16, reinterpret_cast<const void*>(&WriteHook));
-    DWORD old;
-    if (!VirtualProtect(stubs, 64, PAGE_EXECUTE_READ, &old)) {
-        FreeOwnCode(stubs);
-        return Fail("stub protection");
-    }
-    FlushInstructionCache(GetCurrentProcess(), stubs, 64);
     const int64_t relRead = stubs - (s.readCall + 5), relWrite = (stubs + 16) - (s.writeCall + 5);
     if (relRead != static_cast<int32_t>(relRead) || relWrite != static_cast<int32_t>(relWrite)) {
         FreeOwnCode(stubs);
         return Fail("stub out of reach");
+    }
+    PutJump(stubs, reinterpret_cast<const void*>(&ReadHook));
+    PutJump(stubs + 16, reinterpret_cast<const void*>(&WriteHook));
+    if (!rollback::SealExecMemoryOrFree(stubs, 64, "padbt")) {
+        return Fail("stub protection");
     }
     // the real functions, before anything is redirected
     g_real.getAttributes = reinterpret_cast<GetAttributesFn>(*s.slots[0]);
@@ -740,37 +738,28 @@ bool InstallPadBluetoothFix(bool beforeGameCode)
     g_real.writeFile = &::WriteFile;
     g_minVersion = s.minVersion;
     g_btFlag = s.btFlag;
-    // code first (both call sites), then the import slots; a failure undoes what was written
+    // code first (both call sites), then the import slots; a failure undoes and verifies what was attempted
     uint8_t readPatch[5]{0xE8}, writePatch[6]{0xE8, 0, 0, 0, 0, 0x90};
     const int32_t r1 = static_cast<int32_t>(relRead), r2 = static_cast<int32_t>(relWrite);
     memcpy(readPatch + 1, &r1, 4);
     memcpy(writePatch + 1, &r2, 4);
-    uint8_t readOld[5], writeOld[6];
-    memcpy(readOld, s.readCall, 5);
-    memcpy(writeOld, s.writeCall, 6);
-    if (!WriteCode(s.readCall, readPatch)) {
-        FreeOwnCode(stubs);
-        return Fail("could not write the pad reader's read call");
-    }
-    if (!WriteCode(s.writeCall, writePatch)) {
-        WriteCode(s.readCall, readOld);
-        FreeOwnCode(stubs);
-        return Fail("could not write the output write's call");
-    }
     void* const hooks[7] = {reinterpret_cast<void*>(&GetAttributesHook), reinterpret_cast<void*>(&GetPreparsedHook),
                             reinterpret_cast<void*>(&FreePreparsedHook), reinterpret_cast<void*>(&GetCapsHook),
                             reinterpret_cast<void*>(&GetValueCapsHook),  reinterpret_cast<void*>(&GetFeatureHook),
                             reinterpret_cast<void*>(&SetFeatureHook)};
-    void* saved[7];
+    rollback::PatchSite sites[9]{};
+    sites[0] = rollback::PatchSite::MakeCode(s.readCall, readPatch, 5);
+    sites[1] = rollback::PatchSite::MakeCode(s.writeCall, writePatch, 6);
     for (int i = 0; i < 7; ++i) {
-        saved[i] = *s.slots[i];
-        if (!WritePointer(s.slots[i], hooks[i])) {
-            for (int k = 0; k < i; ++k) WritePointer(s.slots[k], saved[k]);
-            WriteCode(s.writeCall, writeOld);
-            WriteCode(s.readCall, readOld);
-            FreeOwnCode(stubs);
-            return Fail("could not redirect the HID imports");
-        }
+        sites[2 + i] = rollback::PatchSite::MakePointer(s.slots[i], hooks[i]);
+    }
+    const rollback::RollbackOutcome outcome = rollback::ApplyPatchTransaction(
+        sites, stubs, {}, /*liveExposed=*/!beforeGameCode, "padbt");
+    if (!outcome.applied) {
+        if (outcome.canClearOriginals) g_real = {};
+        if (outcome.failedSite == 0) return Fail("could not write the pad reader's read call");
+        if (outcome.failedSite == 1) return Fail("could not write the output write's call");
+        return Fail("could not redirect the HID imports");
     }
     g_readSite = s.readCall;
     g_writeSite = s.writeCall;

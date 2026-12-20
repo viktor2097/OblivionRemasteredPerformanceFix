@@ -50,6 +50,7 @@
 // the overlap list offset read from BeginComponentOverlap); the entry's first 6 bytes go to a trampoline, the entry jumps
 // to the hook, the call goes to the deferral. Any mismatch: not installed, one log line.
 #include "common.h"
+#include "rollback_safe.h"
 
 #include <atomic>
 #include <cstring>
@@ -230,12 +231,28 @@ bool Discover(const GameModule& game, FlowOverlapsDiscovery* d, const char** why
     return true;
 }
 
-bool Install(const GameModule& game, const char** why)
+bool CommitFlowOverlaps(const FlowOverlapsDiscovery& d, const char** why,
+                        const rollback::RollbackOps& ops = {}, rollback::RollbackOutcome* outcomeOut = nullptr)
 {
-    FlowOverlapsDiscovery d{};
-    if (!Discover(game, &d, why)) return false;
+    if (outcomeOut) *outcomeOut = {};
     uint8_t* const mem = AllocNearGame(128);
-    if (!mem) { *why = "no memory near the game's code"; return false; }
+    if (!mem) {
+        if (why) *why = "no memory near the game's code";
+        return false;
+    }
+    const auto freeFn = ops.freeCode ? ops.freeCode : &FreeOwnCode;
+    const auto rel = [](const uint8_t* from, const uint8_t* to, int32_t* out) {
+        const int64_t v = to - (from + 5);
+        if (v != static_cast<int32_t>(v)) return false;
+        *out = static_cast<int32_t>(v);
+        return true;
+    };
+    int32_t r1 = 0, r2 = 0;
+    if (!rel(d.site, mem + 64, &r1) || !rel(d.adopt, mem + 32, &r2)) {
+        (void)freeFn(mem);
+        if (why) *why = "out of reach";
+        return false;
+    }
     // mem+0: trampoline (the adoption's first 6 bytes, jmp [rip] back); +32: jump to AdoptHook; +64: jump to
     // SettingsChangedUpdate (the patched call's target)
     const uint8_t jmpAbs[6] = {0xFF, 0x25, 0, 0, 0, 0};
@@ -249,35 +266,48 @@ bool Install(const GameModule& game, const char** why)
     memcpy(mem + 32 + 6, &h1, 8);
     memcpy(mem + 64, jmpAbs, 6);
     memcpy(mem + 64 + 6, &h2, 8);
-    DWORD old;
-    if (!VirtualProtect(mem, 128, PAGE_EXECUTE_READ, &old)) { *why = "could not make the stubs executable"; return false; }
-    FlushInstructionCache(GetCurrentProcess(), mem, 128);
-    const auto rel = [](const uint8_t* from, const uint8_t* to, int32_t* out) {
-        const int64_t v = to - (from + 5);
-        if (v != static_cast<int32_t>(v)) return false;
-        *out = static_cast<int32_t>(v);
-        return true;
-    };
-    int32_t r1, r2;
-    if (!rel(d.site, mem + 64, &r1) || !rel(d.adopt, mem + 32, &r2)) { *why = "out of reach"; return false; }
+    if (!rollback::SealExecMemoryOrFree(mem, 128, "flowoverlaps", ops)) {
+        if (why) *why = "could not make the stubs executable";
+        return false;
+    }
+    // Publish trampolines and original targets before exposing either site.
     g_adopt = reinterpret_cast<AdoptFn>(mem);
     g_tramp = mem;
     g_update = reinterpret_cast<FlowOverlapsUpdateFn>(d.update);
     g_overlapList = d.overlapList;
-    // the call site first (it does nothing different while no adoption batches), then the adoption's entry jump
+    // Site 0: the call site (does nothing different while no adoption batches); Site 1: the adoption's 6-byte entry jump.
     uint8_t call[5] = {0xE8};
     memcpy(call + 1, &r1, 4);
-    if (!WriteCode(d.site, std::span<const uint8_t>(call, 5))) { *why = "could not patch the call"; return false; }
     uint8_t jmp[6] = {0xE9, 0, 0, 0, 0, 0x90};
     memcpy(jmp + 1, &r2, 4);
-    if (!WriteCode(d.adopt, std::span<const uint8_t>(jmp, kAdoptEntry))) {
-        *why = "could not patch the adoption (the call stays redirected, which changes nothing while no adoption batches)";
+    const rollback::PatchSite sites[2] = {
+        rollback::PatchSite::MakeCode(d.site, call, sizeof call),
+        rollback::PatchSite::MakeCode(d.adopt, jmp, kAdoptEntry),
+    };
+    const rollback::RollbackOutcome ro = rollback::ApplyPatchTransaction(
+        sites, mem, {}, /*liveExposed=*/false, "flowoverlaps", ops);
+    if (outcomeOut) *outcomeOut = ro;
+    if (!ro.applied) {
+        if (ro.canClearOriginals) {
+            g_adopt = nullptr;
+            g_tramp = nullptr;
+            g_update = nullptr;
+            g_overlapList = 0;
+        }
+        if (why) *why = ro.failedSite == 0 ? "could not patch the call" : "could not patch the adoption";
         return false;
     }
     g_adoptAt = d.adopt;
     g_siteAt = d.site;
     g_installed = true;
     return true;
+}
+
+bool Install(const GameModule& game, const char** why)
+{
+    FlowOverlapsDiscovery d{};
+    if (!Discover(game, &d, why)) return false;
+    return CommitFlowOverlaps(d, why);
 }
 
 }  // namespace
@@ -315,6 +345,234 @@ void FlowOverlapsTestCounts(uint64_t* deferred, uint64_t* inPlace, uint64_t* flu
 uint32_t FlowOverlapsListOffset() { return g_overlapList; }
 
 const uint8_t* FlowOverlapsTestTrampoline() { return g_tramp; }
+
+const char* FlowOverlapsOnceTestRollback()
+{
+    const AdoptFn savedAdopt = g_adopt;
+    const uint8_t* const savedTramp = g_tramp;
+    const FlowOverlapsUpdateFn savedUpdate = g_update;
+    const uint32_t savedOverlapList = g_overlapList;
+    const bool savedInstalled = g_installed;
+    uint8_t* const savedAdoptAt = g_adoptAt;
+    uint8_t* const savedSiteAt = g_siteAt;
+
+    auto restoreGlobals = [&]() {
+        g_adopt = savedAdopt;
+        g_tramp = savedTramp;
+        g_update = savedUpdate;
+        g_overlapList = savedOverlapList;
+        g_installed = savedInstalled;
+        g_adoptAt = savedAdoptAt;
+        g_siteAt = savedSiteAt;
+    };
+
+    uint8_t* const fakePage = AllocNearGame(4096);
+    if (!fakePage) {
+        restoreGlobals();
+        return "flowoverlaps rollback: alloc failed";
+    }
+
+    struct FlowMock {
+        uint8_t* site = nullptr;
+        uint8_t* adopt = nullptr;
+        bool failProtect = false;
+        bool failFlush = false;
+        int failForwardSite = -1;
+        bool tearPartial = false;
+        int failRestoreSite = -1;
+        int writeCalls = 0;
+        int siteWrites[2] = {};
+        int freeCalls = 0;
+        int tornCalls = 0;
+        const void* lastTornAddr = nullptr;
+        size_t lastTornLen = 0;
+    };
+    static FlowMock* s_m = nullptr;
+
+    auto protFn = +[](void* a, size_t sz, DWORD p, DWORD* old) -> BOOL {
+        if (s_m && s_m->failProtect) return FALSE;
+        return VirtualProtect(a, sz, p, old);
+    };
+    auto flushFn = +[](HANDLE h, const void* a, size_t sz) -> BOOL {
+        if (s_m && s_m->failFlush) return FALSE;
+        return FlushInstructionCache(h, a, sz);
+    };
+    auto freeFn = +[](void* b) -> BOOL {
+        if (s_m) ++s_m->freeCalls;
+        return FreeOwnCode(b);
+    };
+    auto tornFn = +[](const char*, const void* addr, size_t len, void*) {
+        if (s_m) {
+            ++s_m->tornCalls;
+            s_m->lastTornAddr = addr;
+            s_m->lastTornLen = len;
+        }
+    };
+    auto writeFn = +[](void* at, std::span<const uint8_t> bytes) -> bool {
+        if (!s_m) return false;
+        ++s_m->writeCalls;
+        int idx = -1;
+        if (at == s_m->site && bytes.size() == 5) idx = 0;
+        else if (at == s_m->adopt && bytes.size() == kAdoptEntry) idx = 1;
+        if (idx < 0) return false;
+        const int count = ++s_m->siteWrites[idx];
+        if (count == 1 && idx == s_m->failForwardSite) {
+            if (s_m->tearPartial && bytes.size() >= 3) {
+                memcpy(at, bytes.data(), idx == 0 ? 2u : 3u);
+            }
+            return false;
+        }
+        if (count >= 2 && idx == s_m->failRestoreSite) {
+            return false;
+        }
+        memcpy(at, bytes.data(), bytes.size());
+        return true;
+    };
+
+    uint8_t* const fakeSite = fakePage + 0x100;
+    uint8_t* const fakeAdopt = fakePage + 0x200;
+    uint8_t* const fakeUpdate = fakePage + 0x300;
+    static constexpr uint8_t kOrigSite[5] = {0x90, 0x11, 0x22, 0x33, 0x44};
+    static constexpr uint8_t kOrigAdopt[kAdoptEntry] = {0x48, 0x8B, 0xC4, 0x55, 0x41, 0x56};
+
+    FlowOverlapsDiscovery d{};
+    d.site = fakeSite;
+    d.adopt = fakeAdopt;
+    d.update = fakeUpdate;
+    d.overlapList = 0x3B8u;
+
+    auto resetState = [&]() {
+        memcpy(fakeSite, kOrigSite, sizeof kOrigSite);
+        memcpy(fakeAdopt, kOrigAdopt, sizeof kOrigAdopt);
+        g_adopt = nullptr;
+        g_tramp = nullptr;
+        g_update = nullptr;
+        g_overlapList = 0;
+        g_installed = false;
+        g_adoptAt = nullptr;
+        g_siteAt = nullptr;
+    };
+
+    const char* fail = nullptr;
+
+    // (a) RX VirtualProtect failure and FlushInstructionCache failure abort before any EXE write and free allocation.
+    for (int mode = 0; mode < 2 && !fail; ++mode) {
+        resetState();
+        FlowMock m{};
+        m.site = fakeSite;
+        m.adopt = fakeAdopt;
+        m.failProtect = (mode == 0);
+        m.failFlush = (mode == 1);
+        s_m = &m;
+        rollback::RollbackOps ops{};
+        ops.protectMem = protFn;
+        ops.flushCache = flushFn;
+        ops.freeCode = freeFn;
+        ops.writeCode = writeFn;
+        ops.onTornInstruction = tornFn;
+        const char* why = nullptr;
+        rollback::RollbackOutcome ro{};
+        const bool ok = CommitFlowOverlaps(d, &why, ops, &ro);
+        s_m = nullptr;
+        if (ok || m.writeCalls != 0 || m.freeCalls != 1 || m.tornCalls != 0 ||
+            g_adopt != nullptr || g_tramp != nullptr || g_update != nullptr || g_overlapList != 0 || g_installed ||
+            memcmp(fakeSite, kOrigSite, sizeof kOrigSite) != 0 ||
+            memcmp(fakeAdopt, kOrigAdopt, sizeof kOrigAdopt) != 0) {
+            fail = "flowoverlaps rollback (a): RX/flush failure must abort before EXE write and free allocation";
+        }
+    }
+
+    // (b) Partial copy + failed repair on site 0 (call) triggers onTornInstruction and retains allocation & originals.
+    if (!fail) {
+        resetState();
+        FlowMock m{};
+        m.site = fakeSite;
+        m.adopt = fakeAdopt;
+        m.failForwardSite = 0;
+        m.tearPartial = true;
+        m.failRestoreSite = 0;
+        s_m = &m;
+        rollback::RollbackOps ops{};
+        ops.freeCode = freeFn;
+        ops.writeCode = writeFn;
+        ops.onTornInstruction = tornFn;
+        const char* why = nullptr;
+        rollback::RollbackOutcome ro{};
+        const bool ok = CommitFlowOverlaps(d, &why, ops, &ro);
+        s_m = nullptr;
+        const uint8_t* const retainedMem = g_tramp;
+        if (ok || ro.allRestored || ro.canClearOriginals || ro.codeFreed || !ro.tornInstruction || ro.tornSites != 1 ||
+            ro.failedSite != 0 || m.tornCalls != 1 || m.lastTornAddr != fakeSite || m.lastTornLen != 5 ||
+            m.freeCalls != 0 || retainedMem == nullptr ||
+            g_adopt != reinterpret_cast<AdoptFn>(const_cast<uint8_t*>(retainedMem)) ||
+            g_update != reinterpret_cast<FlowOverlapsUpdateFn>(fakeUpdate) || g_overlapList != d.overlapList ||
+            g_installed) {
+            fail = "flowoverlaps rollback (b): unrepairable torn site 0 must invoke onTornInstruction and retain allocation & originals";
+        }
+        if (retainedMem) FreeOwnCode(const_cast<uint8_t*>(retainedMem));
+    }
+
+    // (c) Partial copy + failed repair on site 1 (entry, 6 bytes) triggers onTornInstruction and retains allocation & originals.
+    if (!fail) {
+        resetState();
+        FlowMock m{};
+        m.site = fakeSite;
+        m.adopt = fakeAdopt;
+        m.failForwardSite = 1;
+        m.tearPartial = true;
+        m.failRestoreSite = 1;
+        s_m = &m;
+        rollback::RollbackOps ops{};
+        ops.freeCode = freeFn;
+        ops.writeCode = writeFn;
+        ops.onTornInstruction = tornFn;
+        const char* why = nullptr;
+        rollback::RollbackOutcome ro{};
+        const bool ok = CommitFlowOverlaps(d, &why, ops, &ro);
+        s_m = nullptr;
+        const uint8_t* const retainedMem = g_tramp;
+        if (ok || ro.allRestored || ro.canClearOriginals || ro.codeFreed || !ro.tornInstruction || ro.tornSites != 1 ||
+            ro.failedSite != 1 || m.tornCalls != 1 || m.lastTornAddr != fakeAdopt || m.lastTornLen != kAdoptEntry ||
+            m.freeCalls != 0 || memcmp(fakeSite, kOrigSite, sizeof kOrigSite) != 0 || retainedMem == nullptr ||
+            g_adopt != reinterpret_cast<AdoptFn>(const_cast<uint8_t*>(retainedMem)) ||
+            g_update != reinterpret_cast<FlowOverlapsUpdateFn>(fakeUpdate) || g_overlapList != d.overlapList ||
+            g_installed) {
+            fail = "flowoverlaps rollback (c): unrepairable torn site 1 must invoke onTornInstruction and retain allocation & originals";
+        }
+        if (retainedMem) FreeOwnCode(const_cast<uint8_t*>(retainedMem));
+    }
+
+    // (d) Site 1 failure with clean reverse repair restores BOTH site 1 and site 0, frees allocation, and clears originals.
+    if (!fail) {
+        resetState();
+        FlowMock m{};
+        m.site = fakeSite;
+        m.adopt = fakeAdopt;
+        m.failForwardSite = 1;
+        m.tearPartial = true;
+        m.failRestoreSite = -1;
+        s_m = &m;
+        rollback::RollbackOps ops{};
+        ops.freeCode = freeFn;
+        ops.writeCode = writeFn;
+        ops.onTornInstruction = tornFn;
+        const char* why = nullptr;
+        rollback::RollbackOutcome ro{};
+        const bool ok = CommitFlowOverlaps(d, &why, ops, &ro);
+        s_m = nullptr;
+        if (ok || !ro.allRestored || !ro.codeFreed || !ro.canClearOriginals || ro.tornInstruction ||
+            ro.failedSite != 1 || m.tornCalls != 0 || m.freeCalls != 1 ||
+            memcmp(fakeSite, kOrigSite, sizeof kOrigSite) != 0 ||
+            memcmp(fakeAdopt, kOrigAdopt, sizeof kOrigAdopt) != 0 ||
+            g_adopt != nullptr || g_tramp != nullptr || g_update != nullptr || g_overlapList != 0 || g_installed) {
+            fail = "flowoverlaps rollback (d): clean reverse repair must restore both sites, free allocation, and clear originals";
+        }
+    }
+
+    FreeOwnCode(fakePage);
+    restoreGlobals();
+    return fail;
+}
 
 void SetFlowOverlapsOnce(int mode) { g_mode.store(mode == 1 ? 1 : 0, std::memory_order_relaxed); }
 

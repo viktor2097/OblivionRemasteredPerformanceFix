@@ -46,11 +46,15 @@
 // Both are installed only at start-up (key != 0); after that 1 = keep, 2 = installed but off (the game's way, still timed),
 // live; 0 after the install also means the game's way.
 #include "common.h"
+#include "rollback_safe.h"
 
 #include <atomic>
 #include <cstring>
 
 namespace opf {
+void GpuPoolSpareHintUpload(uint32_t bytes);
+bool GpuPoolSpareUploadThrottled();
+uint32_t RtSceneInstanceUploadStepSize(uint32_t need, uint32_t stride);
 namespace {
 
 // The size rounding (16 MiB) and the check, build 19115871 exe+0x2208B9D:
@@ -95,6 +99,7 @@ std::atomic<uint64_t> s_peakNeed{0};    // the largest NEED (never a created siz
 std::atomic<uint64_t> s_grown{0};       // growths made larger than the need
 std::atomic<uint64_t> s_grownReplaced{0};  // a grown buffer re-created smaller right after (review S3-4: watch in play)
 std::atomic<uint32_t> s_lastGrown{0};   // size of the last grown creation (0: the last creation was not grown)
+std::atomic<uint64_t> s_uploadStepped{0};  // InstanceUploadBuffer creations stepped to a coarse bucket-aware rung
 uint64_t s_keptLogged = 0, s_shrinkLogged = 0, s_grownLogged = ~0ull, s_replacedLogged = ~0ull;
 constexpr int kNoTest = -100;
 std::atomic<int> g_testLoading{kNoTest};  // self-test only: the loading state the hook sees
@@ -136,12 +141,29 @@ void** CreateHook(void* rhi, void** out, uint8_t* cmdList, const BufferDesc* des
             }
         }
         Max(s_peakNeed, need);  // review S3-2 (a second Create caller cannot lose a peak)
+    } else if constexpr (N == kInstanceUpload) {
+        // Bucket-aware stepped growth for FRayTracingScene::InstanceUploadBuffer: reduces 224 KiB churn to coarse rungs
+        // aligned to UE's 8192 * 28 B quantum (exact multiple of stride 28, 512, and 4096) without crossing a BigBlockAllocator
+        // power-of-two pool bucket (8/16/32/64 MiB) or triggering UE's need < size / 2 shrink. Paused under relief / load drain.
+        if (desc && g_mode.load(std::memory_order_relaxed) == 1 && !LoadPeakDrainNow() && !GpuPoolSpareUploadThrottled()) {
+            const uint32_t to = RtSceneInstanceUploadStepSize(need, desc->stride);
+            if (to > need) {
+                memcpy(&grown, desc, sizeof grown);
+                grown.size = to;
+                use = &grown;
+                s_uploadStepped.fetch_add(1, std::memory_order_relaxed);
+            }
+        }
     }
     const uint64_t t0 = NowUs();
     void** const r = create(rhi, out, cmdList, use, access, createInfo);
     const uint64_t us = NowUs() - t0;
     const uint32_t size = use ? use->size : 0;
-    if (use != desc) Log("[rtscene] SceneBuffer grown to this session's peak: %.1f MiB (needed %.1f MiB)", size / 1048576.0, need / 1048576.0);
+    if constexpr (N == kScene) {
+        if (use != desc) Log("[rtscene] SceneBuffer grown to this session's peak: %.1f MiB (needed %.1f MiB)", size / 1048576.0, need / 1048576.0);
+    } else if constexpr (N == kInstanceUpload) {
+        if (g_mode.load(std::memory_order_relaxed) == 1 && size >= (1u << 20)) GpuPoolSpareHintUpload(size);
+    }
     const uint32_t was = s_lastSize[N].exchange(size);
     if constexpr (N == kScene) {
         const uint32_t lastGrown = s_lastGrown.exchange(use != desc ? size : 0);
@@ -211,6 +233,32 @@ uint32_t RtSceneGrowSize(uint32_t need, uint32_t last, uint32_t peak, int loadin
     if (loading != 1 || need <= last || peak <= need) return need;
     const uint64_t cap = 2ull * need;
     return static_cast<uint32_t>(peak < cap ? peak : cap);
+}
+
+// Coarse, power-of-two-bucket-respecting stepped capacity for FRayTracingScene::InstanceUploadBuffer.
+// Guarantees: out >= need, out % stride == 0 (preserving 8192*stride quantum when present), out <= 2 * need (no shrink bounce),
+// and PoolBucket(out) == PoolBucket(need) in BigBlockAllocator (8/16/32/64 MiB) so LockBuffer never jumps a pool tier early.
+uint32_t RtSceneInstanceUploadStepSize(uint32_t need, uint32_t stride)
+{
+    constexpr uint32_t kMinStepNeed = 1u << 20;  // below 1 MiB (menu / tiny interior): keep exact need
+    constexpr uint32_t kMaxBucket = 64u << 20;   // BigBlockAllocator MaxAllocationSize (above 64 MiB is standalone committed)
+    if (!need || !stride || need < kMinStepNeed || need > kMaxBucket || (need % stride) != 0) return need;
+    uint32_t bucket = 8u << 20;
+    while (bucket < need && bucket < kMaxBucket) bucket <<= 1;
+    const uint64_t q64 = 8192ull * stride;
+    const uint32_t unit = (q64 <= need && (need % static_cast<uint32_t>(q64)) == 0) ? static_cast<uint32_t>(q64) : stride;
+    static constexpr uint32_t kRungsKiB[] = {1536, 2048, 3072, 4096, 6144, 8192, 10240, 12288, 16384,
+                                             20480, 24576, 28672, 32768, 40960, 49152, 57344, 65536};
+    const uint64_t twice = static_cast<uint64_t>(need) * 2u;
+    const uint64_t maxAllowed = twice < bucket ? twice : bucket;
+    for (uint32_t kib : kRungsKiB) {
+        const uint32_t raw = kib << 10;
+        const uint32_t rung = (raw / unit) * unit;
+        if (rung < need) continue;
+        if (rung <= maxAllowed) return rung;
+        break;
+    }
+    return need;
 }
 
 void SetRtSceneGrowPeak(bool on)
@@ -294,6 +342,22 @@ bool FindRtSceneKeep()
     return true;
 }
 
+static rollback::RollbackOutcome PatchRtSceneSites(uint8_t* checkAt, const uint8_t checkPatch[8],
+                                                   uint8_t* const callSites[kSites], const uint8_t timerPatch[kSites][6],
+                                                   uint8_t* stub, uint8_t* data, uint8_t* slots,
+                                                   bool liveExposed, const rollback::RollbackOps& ops)
+{
+    rollback::PatchSite sites[1 + kSites]{};
+    size_t n = 0;
+    sites[n++] = rollback::PatchSite::MakeCode(checkAt, checkPatch, 8);
+    for (int k = 0; k < kSites; ++k) {
+        if (!callSites[k]) continue;
+        sites[n++] = rollback::PatchSite::MakeCode(callSites[k], timerPatch[k], 6);
+    }
+    return rollback::ApplyPatchTransaction(
+        std::span<const rollback::PatchSite>(sites, n), stub, {}, liveExposed, "rtscene", ops, data, slots);
+}
+
 bool InstallRtSceneKeep(bool beforeGameCode)
 {
     if (g_installed) return true;
@@ -302,48 +366,55 @@ bool InstallRtSceneKeep(bool beforeGameCode)
     uint8_t* const data = AllocNearGame(64);
     uint8_t* const stub = AllocNearGame(64);
     uint8_t* const slots = AllocNearGame(64);
-    if (!data || !stub || !slots) return Fail("no free memory near the game's code");
+    auto freeAll = [&]() {
+        if (slots) FreeOwnCode(slots);
+        if (stub) FreeOwnCode(stub);
+        if (data) FreeOwnCode(data);
+    };
+    if (!data || !stub || !slots) { freeAll(); return Fail("no free memory near the game's code"); }
     memset(data, 0, 64);
-    if (!BuildStub(stub, data, g.check + kCheckShr, g.check + kCheckCmp)) return Fail("the stub's data is out of reach");
+    if (!BuildStub(stub, data, g.check + kCheckShr, g.check + kCheckCmp)) { freeAll(); return Fail("the stub's data is out of reach"); }
     DWORD old;
-    if (!VirtualProtect(stub, 64, PAGE_EXECUTE_READ, &old)) return Fail("could not make the stub executable");
-    FlushInstructionCache(GetCurrentProcess(), stub, 64);
+    if (!rollback::SealExecMemory(stub, 64)) { freeAll(); return Fail("could not make the stub executable"); }
     void* const hooks[kSites] = {reinterpret_cast<void*>(&CreateHook<kScene>), reinterpret_cast<void*>(&CreateHook<kInstanceUpload>),
                                  reinterpret_cast<void*>(&CreateHook<kTransformUpload>)};
     memcpy(slots, hooks, sizeof hooks);
-    if (!VirtualProtect(slots, 64, PAGE_READONLY, &old)) return Fail("could not make the timer slots read-only");
+    if (!VirtualProtect(slots, 64, PAGE_READONLY, &old)) { freeAll(); return Fail("could not make the timer slots read-only"); }
     // the check: ja/shr/cmp (8 bytes) -> call stub; nop dword (3 bytes)
     uint8_t* const at = g.check + kCheckJa;
     const int64_t rel = stub - (at + 5);
-    if (rel != static_cast<int32_t>(rel)) return Fail("the stub is out of reach");
+    if (rel != static_cast<int32_t>(rel)) { freeAll(); return Fail("the stub is out of reach"); }
     uint8_t patch[8] = {0xE8, 0, 0, 0, 0, 0x0F, 0x1F, 0x00};
     const int32_t rel32 = static_cast<int32_t>(rel);
     memcpy(patch + 1, &rel32, 4);
     // the timers (each six bytes: call [rax+slot] -> call [rip+slot pointer]), all prepared and in reach before anything
     // is written
-    uint8_t timer[kSites][6] = {}, orig[kSites][6] = {};
+    uint8_t timer[kSites][6] = {};
     for (int k = 0; k < kSites; ++k) {
         uint8_t* const c = g.call[k];
         if (!c) continue;
         const int64_t r = (slots + 8 * k) - (c + 6);
-        if (r != static_cast<int32_t>(r)) return Fail("a timer slot is out of reach");
+        if (r != static_cast<int32_t>(r)) { freeAll(); return Fail("a timer slot is out of reach"); }
         const int32_t r32 = static_cast<int32_t>(r);
         timer[k][0] = 0xFF;
         timer[k][1] = 0x15;
         memcpy(timer[k] + 2, &r32, 4);
-        memcpy(orig[k], c, 6);
     }
-    // the check first: if it cannot be written, nothing is patched; if a timer cannot be, the ones written and the
-    // check are put back
-    uint8_t origCheck[8];
-    memcpy(origCheck, at, sizeof origCheck);
-    if (!WriteCode(at, patch)) return Fail("could not patch the size check");
-    for (int k = 0; k < kSites; ++k) {
-        if (!g.call[k] || WriteCode(g.call[k], timer[k])) continue;
-        for (int j = 0; j < k; ++j)
-            if (g.call[j]) WriteCode(g.call[j], orig[j]);
-        WriteCode(at, origCheck);
-        return Fail("could not patch a create call (the patches are undone)");
+    const rollback::RollbackOutcome outcome = PatchRtSceneSites(
+        at, patch, g.call, timer, stub, data, slots, /*liveExposed=*/!beforeGameCode, rollback::RollbackOps{});
+    if (!outcome.applied) {
+        if (!outcome.codeFreed) {
+            // Retain pointers to kept stub/data/slots so any unverified surviving redirect executes safely (mode 0 = stock).
+            g_data = data;
+            g_stub = stub;
+            g_slots = slots;
+        }
+        if (outcome.failedSite == 0) {
+            return Fail(outcome.allRestored ? "could not patch the size check (verified undone)"
+                                            : "could not patch the size check (rollback INCOMPLETE; retaining stub/data/slots)");
+        }
+        return Fail(outcome.allRestored ? "could not patch a create call (all attempted patches verified undone)"
+                                        : "could not patch a create call (rollback INCOMPLETE; retaining stub/data/slots)");
     }
     g_data = data;
     g_stub = stub;
@@ -384,11 +455,13 @@ void LogRtSceneKeepStats()
         Log("[rtscene] RtSceneBufferGrowToPeak: %llu growths made larger than the need (session peak %.0f MiB), %llu of them re-created smaller right after",
             static_cast<unsigned long long>(s_grown.load()), s_peakNeed.load() / 1048576.0, static_cast<unsigned long long>(s_grownReplaced.load()));
     }
+    const uint64_t uploadStepped = s_uploadStepped.exchange(0);
     Log("[rtscene] since last report: TLAS buffer kept instead of shrinking in %llu frames, re-created smaller %llu times; creations "
-        "SceneBuffer %llu (%.1f ms, longest %.1f, %llu >= 5 ms; now %.0f MiB), InstanceUpload %llu (%.1f ms, longest %.1f), TransformUpload "
-        "%llu (%.1f ms, longest %.1f)",
+        "SceneBuffer %llu (%.1f ms, longest %.1f, %llu >= 5 ms; now %.0f MiB), InstanceUpload %llu (%llu stepped, %.1f ms, longest %.1f; "
+        "now %.1f MiB), TransformUpload %llu (%.1f ms, longest %.1f)",
         kept - s_keptLogged, shrinks - s_shrinkLogged, creates[0], us[0] / 1000.0, mx[0] / 1000.0, slow[0],
-        s_lastSize[0].load() / 1048576.0, creates[1], us[1] / 1000.0, mx[1] / 1000.0, creates[2], us[2] / 1000.0, mx[2] / 1000.0);
+        s_lastSize[0].load() / 1048576.0, creates[1], static_cast<unsigned long long>(uploadStepped), us[1] / 1000.0, mx[1] / 1000.0,
+        s_lastSize[1].load() / 1048576.0, creates[2], us[2] / 1000.0, mx[2] / 1000.0);
     s_keptLogged = kept;
     s_shrinkLogged = shrinks;
 }
@@ -411,9 +484,10 @@ int RtSceneKeepTestDecide(uint64_t need, uint64_t size)
         const int32_t rel = static_cast<int32_t>(g_stub - (thunk + 11));
         memcpy(t + 7, &rel, 4);
         memcpy(thunk, t, sizeof t);
-        DWORD old;
-        VirtualProtect(thunk, 64, PAGE_EXECUTE_READ, &old);
-        FlushInstructionCache(GetCurrentProcess(), thunk, 64);
+        if (!rollback::SealExecMemoryOrFree(thunk, 64, "rtscene-test")) {
+            thunk = nullptr;
+            return -1;
+        }
     }
     return reinterpret_cast<int (*)(uint64_t, uint64_t)>(thunk)(need, size);
 }
@@ -463,6 +537,28 @@ void RtSceneTestGrowReset()
     s_peakNeed = 0;
     s_lastSize[kScene] = 0;
     s_lastGrown = 0;
+}
+
+int64_t RtSceneTestUploadCreate(uint32_t size, uint32_t stride, uint32_t usage, uint32_t* seen)
+{
+    if (!g_installed || !g.slot) return -1;
+    static void* vtable[0x800 / 8 + 1] = {};
+    vtable[g.slot / 8] = reinterpret_cast<void*>(&FakeCreate);
+    void* rhi[1] = {vtable};
+    g_testSeen[0] = g_testSeen[1] = g_testSeen[2] = 0;
+    const BufferDesc d{size, stride, usage};
+    void* out = nullptr;
+    CreateHook<kInstanceUpload>(rhi, &out, nullptr, &d, 0, nullptr);
+    if (seen) memcpy(seen, g_testSeen, sizeof g_testSeen);
+    return g_testSeen[0];
+}
+
+rollback::RollbackOutcome RtSceneKeepTestRollback(uint8_t* checkAt, const uint8_t checkPatch[8],
+                                                  uint8_t* const callSites[3], const uint8_t timerPatch[3][6],
+                                                  uint8_t* stub, uint8_t* data, uint8_t* slots,
+                                                  bool liveExposed, const rollback::RollbackOps& ops)
+{
+    return PatchRtSceneSites(checkAt, checkPatch, callSites, timerPatch, stub, data, slots, liveExposed, ops);
 }
 
 }  // namespace opf

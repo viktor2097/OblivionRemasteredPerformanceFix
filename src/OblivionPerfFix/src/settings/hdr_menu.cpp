@@ -98,6 +98,7 @@
 // ObjectReplaceCrashGuard); Altar's command setter exe+0x48F7F10 (as FrameRateLimitAtStart finds it);
 // UGameplayStatics::SpawnObject exe+0x31C1860 (its exec function exe+0x31DCAE0 by name).
 #include "common.h"
+#include "rollback_safe.h"
 
 #include <intrin.h>
 
@@ -1253,43 +1254,39 @@ bool ApplyRrLock(bool beforeGameCode)
         Log("[rrrow] no free memory near the game's code: the row is not greyed with the other DLSS rows");
         return false;
     }
+    const int64_t rel = region - (call + 5);
+    if (rel != static_cast<int32_t>(rel)) {
+        FreeOwnCode(region);
+        Log("[rrrow] call stub out of reach: the row is not greyed with the other DLSS rows");
+        return false;
+    }
     const uint8_t jmp[6] = {0xFF, 0x25, 0, 0, 0, 0};
     void* const hook = reinterpret_cast<void*>(&LockLookupWrapper);
     memcpy(region, jmp, sizeof jmp);
     memcpy(region + sizeof jmp, &hook, sizeof hook);
-    DWORD old;
-    VirtualProtect(region, 0x1000, PAGE_EXECUTE_READ, &old);
-    FlushInstructionCache(GetCurrentProcess(), region, 14);
-    const int64_t rel = region - (call + 5);
-    // the rel32 straddles two qwords here, so it is written only before the game's code runs (the version.dll route);
-    // a 4-byte write while the game runs is never done
-    bool ok = false;
-    if (rel == static_cast<int32_t>(rel)) {
-        uint8_t insn[5] = {0xE8};
-        const int32_t rel32 = static_cast<int32_t>(rel);
-        memcpy(insn + 1, &rel32, 4);
-        const uintptr_t lo = reinterpret_cast<uintptr_t>(call) + 1, qword = lo & ~uintptr_t{7};
-        if (lo + 3 < qword + 8) {
-            auto* q = reinterpret_cast<volatile LONG64*>(qword);
-            if (CodeSiteProtect(reinterpret_cast<void*>(qword), 8, &old)) {
-                const LONG64 before = *q;
-                LONG64 after = before;
-                memcpy(reinterpret_cast<uint8_t*>(&after) + (lo - qword), insn + 1, 4);
-                ok = InterlockedCompareExchange64(q, after, before) == before;
-                VirtualProtect(reinterpret_cast<void*>(qword), 8, old, &old);
-                FlushInstructionCache(GetCurrentProcess(), reinterpret_cast<void*>(qword), 8);
-            }
-        } else if (beforeGameCode) {
-            ok = WriteCode(call, insn);
-        }
-    }
-    if (!ok) {
-        FreeOwnCode(region);
-        Log("[rrrow] the lock's call at exe+0x%llX could not be switched%s: the row is not greyed with the other DLSS rows",
-            static_cast<unsigned long long>(call - game.base), beforeGameCode ? "" : " while the game runs");
+    if (!rollback::SealExecMemoryOrFree(region, 0x1000, "rrrow", {}, nullptr, region, 14)) {
+        Log("[rrrow] could not make call stub executable: the row is not greyed with the other DLSS rows");
         return false;
     }
-    g_lock.original = reinterpret_cast<LookupFn>(target);
+    // the rel32 straddles two qwords here, so CommitSingleSiteAtomic writes only before the game's code runs;
+    // a 4-byte non-atomic write while the game runs is never done
+    uint8_t origCall[5] = {0xE8};
+    const int32_t origRel32 = static_cast<int32_t>(target - (call + 5));
+    memcpy(origCall + 1, &origRel32, sizeof origRel32);
+    uint8_t insn[5] = {0xE8};
+    const int32_t rel32 = static_cast<int32_t>(rel);
+    memcpy(insn + 1, &rel32, sizeof rel32);
+    const LookupFn prevOriginal = g_lock.original;
+    g_lock.original = reinterpret_cast<LookupFn>(target);  // publish durable callback BEFORE any EXE write
+    const rollback::RollbackOutcome outcome = rollback::CommitSingleSiteAtomic(
+        call, origCall, insn, sizeof insn, beforeGameCode, region, {}, "rrrow");
+    if (!outcome.applied) {
+        if (outcome.canClearOriginals) g_lock.original = prevOriginal;
+        Log("[rrrow] the lock's call at exe+0x%llX could not be switched%s (%s): the row is not greyed with the other DLSS rows",
+            static_cast<unsigned long long>(call - game.base), beforeGameCode ? "" : " while the game runs",
+            outcome.lostCas ? "concurrent modification" : outcome.allRestored ? "rolled back" : "retained");
+        return false;
+    }
     g_lock.call = call;
     g_lock.stub = region;
     Log("[rrrow] the settings widgets' upscaler lock (exe+0x%llX) looks rows up through the wrapper at exe+0x%llX: the row "

@@ -11,6 +11,9 @@ void Run(const GameModule& game)
     auto rva = [&](const void* p) { return static_cast<unsigned>(static_cast<const uint8_t*>(p) - game.base); };
     Check(rva(i.gateBody) == 0x4878670, "StreamBehindLoadingScreen: fade gate at exe+0x4878670");
     Check(i.arm && rva(i.arm) == 0x4882730, "StreamBehindLoadingScreen: gate-arming function at exe+0x4882730");
+    Check(i.checkTimerCall && rva(i.checkTimerCall) == 0x4882B04 && i.checkTimerTarget &&
+          rva(i.checkTimerTarget) == 0x37ED7B0, "EarlierDoorCheck: gate timer and its setter");
+    Check(EarlierDoorCheckSelfTest(), "EarlierDoorCheck: eligible door, stock delays and protected transitions");
     Check(i.platformGet != nullptr, "StreamBehindLoadingScreen: the save system's getter found in the settings save's writer (save loads recognised by their save read)");
     Check(rva(i.travelPending) == 0x3864220 && rva(i.asyncLoading) == 0x8DAA2E8 && i.getWorldSlot == 0x188,
           "StreamBehindLoadingScreen: travel query exe+0x3864220, async-loading pointer exe+0x8DAA2E8, GetWorld +0x188");

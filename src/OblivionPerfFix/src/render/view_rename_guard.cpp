@@ -70,6 +70,7 @@
 //    counter = view+0x88 (CounterResource), call [device vtable+0x98] (CreateUnorderedAccessView). A view whose slot 2
 //    is this function and whose +0x88 is set is a counter UAV.
 #include "common.h"
+#include "rollback_safe.h"
 
 #include <atomic>
 #include <cstring>
@@ -314,27 +315,8 @@ bool InstallViewRenameGuard(int mode)
     }
     if (!FindViewRenameGuard()) return false;
     const GameModule& game = Game();
-    if (!g.region) g.region = AllocNearGame(0x1000);
-    if (!g.region) return Fail("no free memory near the game's code");
-    // region: [0x00] CreateView trampoline, [0x20] stub -> CreateViewHook, [0x40] OnAllocationMoved trampoline,
-    // [0x60] stub -> MovedHook
-    const uint8_t jmpAbs[6] = {0xFF, 0x25, 0, 0, 0, 0};
-    auto emitJump = [&](uint8_t* at, const void* to) {
-        memcpy(at, jmpAbs, sizeof jmpAbs);
-        memcpy(at + sizeof jmpAbs, &to, sizeof to);
-    };
-    memcpy(g.region, kCreateViewPrologue, sizeof kCreateViewPrologue);
-    emitJump(g.region + sizeof kCreateViewPrologue, g.createView + sizeof kCreateViewPrologue);
-    emitJump(g.region + 0x20, reinterpret_cast<const void*>(&CreateViewHook));
-    memcpy(g.region + 0x40, kMovedPrologue, sizeof kMovedPrologue);
-    emitJump(g.region + 0x40 + sizeof kMovedPrologue, g.moved + sizeof kMovedPrologue);
-    emitJump(g.region + 0x60, reinterpret_cast<const void*>(&MovedHook));
-    DWORD old;
-    if (!VirtualProtect(g.region, 0x1000, PAGE_EXECUTE_READ, &old)) return Fail("cannot make the stubs executable");
-    FlushInstructionCache(GetCurrentProcess(), g.region, 0x80);
-    if (!g_origCreateView) g_origCreateView = reinterpret_cast<CreateViewFn>(g.region);
-    if (!g_origMoved) g_origMoved = reinterpret_cast<MovedFn>(g.region + 0x40);
-
+    uint8_t* const region = AllocNearGame(0x1000);
+    if (!region) return Fail("no free memory near the game's code");
     auto jumpTo = [](uint8_t* from, uint8_t* to, uint8_t (&out)[5]) {
         const int64_t rel = to - (from + 5);
         if (rel != static_cast<int32_t>(rel)) return false;
@@ -344,15 +326,47 @@ bool InstallViewRenameGuard(int mode)
         return true;
     };
     uint8_t jmpCreate[5], jmpMoved[5];
-    if (!jumpTo(g.createView, g.region + 0x20, jmpCreate) || !jumpTo(g.moved, g.region + 0x60, jmpMoved))
+    if (!jumpTo(g.createView, region + 0x20, jmpCreate) || !jumpTo(g.moved, region + 0x60, jmpMoved)) {
+        FreeOwnCode(region);
         return Fail("the hook is out of reach");
+    }
+    // region: [0x00] CreateView trampoline, [0x20] stub -> CreateViewHook, [0x40] OnAllocationMoved trampoline,
+    // [0x60] stub -> MovedHook
+    const uint8_t jmpAbs[6] = {0xFF, 0x25, 0, 0, 0, 0};
+    auto emitJump = [&](uint8_t* at, const void* to) {
+        memcpy(at, jmpAbs, sizeof jmpAbs);
+        memcpy(at + sizeof jmpAbs, &to, sizeof to);
+    };
+    memcpy(region, kCreateViewPrologue, sizeof kCreateViewPrologue);
+    emitJump(region + sizeof kCreateViewPrologue, g.createView + sizeof kCreateViewPrologue);
+    emitJump(region + 0x20, reinterpret_cast<const void*>(&CreateViewHook));
+    memcpy(region + 0x40, kMovedPrologue, sizeof kMovedPrologue);
+    emitJump(region + 0x40 + sizeof kMovedPrologue, g.moved + sizeof kMovedPrologue);
+    emitJump(region + 0x60, reinterpret_cast<const void*>(&MovedHook));
+    if (!rollback::SealExecMemoryOrFree(region, 0x1000, "view", {}, nullptr, region, 0x80))
+        return Fail("cannot make the stubs executable");
+    const CreateViewFn prevCreateView = g_origCreateView;
+    const MovedFn prevMoved = g_origMoved;
+    if (!g_origCreateView) g_origCreateView = reinterpret_cast<CreateViewFn>(region);
+    if (!g_origMoved) g_origMoved = reinterpret_cast<MovedFn>(region + 0x40);
+
     g_mode.store(mode);
     // OnAllocationMoved first: the guard's "recently moved" record must exist before views are guarded.
-    if (!WriteCode(g.moved, jmpMoved)) return Fail("could not place the OnAllocationMoved detour");
-    if (!WriteCode(g.createView, jmpCreate)) {
-        WriteCode(g.moved, std::span<const uint8_t>(kMovedPrologue, 5));
-        return Fail("could not place the CreateView detour");
+    const rollback::PatchSite sites[2] = {
+        rollback::PatchSite::MakeCode(g.moved, jmpMoved, 5),
+        rollback::PatchSite::MakeCode(g.createView, jmpCreate, 5),
+    };
+    const rollback::RollbackOutcome outcome = rollback::ApplyPatchTransaction(
+        sites, region, {}, CurrentLoadStage() == LoadStage::Late, "view");
+    if (!outcome.applied) {
+        if (outcome.canClearOriginals) {
+            g_origCreateView = prevCreateView;
+            g_origMoved = prevMoved;
+        }
+        return Fail(outcome.failedSite == 0 ? "could not place the OnAllocationMoved detour"
+                                            : "could not place the CreateView detour");
     }
+    g.region = region;
     g.installed = true;
     Log("[view] view rename guard installed (%s): FD3D12View::CreateView exe+0x%X, OnAllocationMoved exe+0x%X, "
         "UAV UpdateDescriptor exe+0x%X",

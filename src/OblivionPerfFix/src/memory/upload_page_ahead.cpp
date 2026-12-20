@@ -53,6 +53,7 @@
 // [Fixes] UploadPagePreGrow = 0 (default until the release): off; 1: on (needs UploadMemoryKeep). Start-up install, then live.
 // Hidden: UploadPagePreGrowTarget (40, 24..64), UploadPagePreGrowQuietMs (300, 0..2000), UploadPageStats (0/1).
 #include "common.h"
+#include "rollback_safe.h"
 
 #include <windows.h>
 
@@ -533,11 +534,11 @@ uint32_t Work()
     void* const page = Request()(g_private);
     const uint64_t t1 = Now();
     bool ok = page != nullptr && F<int32_t>(g_private, kPoolNum) == 0 && F<void*>(g_private, kPoolData) == nullptr;
-    if (ok && PoolAheadEnding()) {  // the device's teardown began while we were in the request: the page is left (the process ends)
-        PoolAheadLeaveGame();
-        return 1000;
-    }
+    const bool ending = PoolAheadEnding();
     if (ok) {
+        // PoolAheadEnterGame() holds g_inFlightCount > 0 so DtorHook waits unconditionally before ~FD3D12PoolAllocator
+        // returns (and before ~FD3D12FastAllocator destroys pool/cs). Return the page even when ending began mid-request
+        // so the fast allocator's teardown frees it with zero leak.
         auto* const cs = reinterpret_cast<CRITICAL_SECTION*>(static_cast<uint8_t*>(pool) + g.csOff);
         EnterCriticalSection(cs);
         const uint64_t t2 = Now();
@@ -546,6 +547,7 @@ uint32_t Work()
         Max(s_lockMaxUs, Us(t2 - t1));
     }
     PoolAheadLeaveGame();
+    if (ok && ending) return 1000;
     g_lastMade = t1;
     if (!ok) {  // never seen: the private list was touched or no page came back: off until the game restarts (the page, if any, leaks)
         g_broken.store(true, std::memory_order_relaxed);
@@ -666,21 +668,38 @@ bool InstallUploadPageAhead(bool beforeGameCode, bool preGrow)
     }
     uint8_t* const stub = AllocNearGame(16);
     if (!stub) { Log("[upage] UploadPagePreGrow: no memory near the game's code: not installed"); return false; }
+    const int64_t rel = stub - (g.call + 5);
+    if (rel != static_cast<int32_t>(rel)) {
+        FreeOwnCode(stub);
+        Log("[upage] UploadPagePreGrow: the stub is out of reach: not installed");
+        return false;
+    }
     const uint8_t jmpAbs[6] = {0xFF, 0x25, 0, 0, 0, 0};
     const void* hook = reinterpret_cast<const void*>(&UploadPageRequestHook);
     memcpy(stub, jmpAbs, 6);
     memcpy(stub + 6, &hook, 8);
-    DWORD old;
-    if (!VirtualProtect(stub, 16, PAGE_EXECUTE_READ, &old)) { Log("[upage] UploadPagePreGrow: stub not executable: not installed"); return false; }
-    FlushInstructionCache(GetCurrentProcess(), stub, 16);
-    const int64_t rel = stub - (g.call + 5);
-    if (rel != static_cast<int32_t>(rel)) { Log("[upage] UploadPagePreGrow: the stub is out of reach: not installed"); return false; }
+    if (!rollback::SealExecMemoryOrFree(stub, 16, "upage")) {
+        Log("[upage] UploadPagePreGrow: stub not executable: not installed");
+        return false;
+    }
+    const RequestFn prevReq = g_request;
+    const ReturnFn prevRet = g_return;
     g_request = reinterpret_cast<RequestFn>(g.request);
     g_return = reinterpret_cast<ReturnFn>(g.ret);
     uint8_t patch[5] = {0xE8, 0, 0, 0, 0};
     const int32_t rel32 = static_cast<int32_t>(rel);
     memcpy(patch + 1, &rel32, 4);
-    if (!WriteCode(g.call, patch)) { Log("[upage] UploadPagePreGrow: could not patch the call: not installed"); return false; }
+    const rollback::PatchSite site = rollback::PatchSite::MakeCode(g.call, patch, sizeof patch);
+    const rollback::RollbackOutcome outcome = rollback::ApplyPatchTransaction(
+        std::span<const rollback::PatchSite>(&site, 1), stub, {}, /*liveExposed=*/!beforeGameCode, "upage");
+    if (!outcome.applied) {
+        if (outcome.canClearOriginals) {
+            g_request = prevReq;
+            g_return = prevRet;
+        }
+        Log("[upage] UploadPagePreGrow: could not patch the call: not installed");
+        return false;
+    }
     g_stub = stub;
     g_installed = true;
     if (preGrow) {

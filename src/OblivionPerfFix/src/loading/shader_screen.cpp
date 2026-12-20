@@ -28,9 +28,11 @@
 // What changes. After a driver or card change, start-up waits on the game's shader screen until its precompile is done
 // (minutes with a cold driver cache), as on the game's first launch, instead of compiling during play. Nothing else.
 #include "common.h"
+#include "rollback_safe.h"
 
 #include <dxgi1_4.h>
 
+#include <atomic>
 #include <cstdio>
 #include <cstring>
 #include <string>
@@ -63,6 +65,7 @@ bool (*g_testGpu)(char*, size_t) = nullptr;
 int g_decision = -1;  // -1 not asked yet, 0 game's answer, 1 first-launch path taken
 int g_shownUnrecorded = 0;  // the "shown N" count written at this start-up (-1: the record could not be written)
 char g_pending[96] = "";  // the new card and driver, recorded once the precompile has finished (PsoPrecompileFast sees it)
+std::atomic<uint32_t> g_gpuVendorId{0};  // DXGI VendorId from the real adapter query (0 while unknown or under test fake)
 
 // "vendor device subsys rev driver" of the hardware adapter with the most dedicated video memory.
 bool CurrentGpu(char* out, size_t size)
@@ -83,6 +86,7 @@ bool CurrentGpu(char* out, size_t size)
         if (SUCCEEDED(a->GetDesc1(&desc)) && !(desc.Flags & DXGI_ADAPTER_FLAG_SOFTWARE) && desc.DedicatedVideoMemory > best &&
             SUCCEEDED(a->CheckInterfaceSupport(__uuidof(IDXGIDevice), &umd))) {
             best = desc.DedicatedVideoMemory;
+            g_gpuVendorId.store(desc.VendorId, std::memory_order_relaxed);
             snprintf(out, size, "%04X %04X %08X %02X %u.%u.%u.%u", desc.VendorId, desc.DeviceId, desc.SubSysId, desc.Revision,
                      static_cast<unsigned>(HIWORD(umd.HighPart)), static_cast<unsigned>(LOWORD(umd.HighPart)),
                      static_cast<unsigned>(HIWORD(umd.LowPart)), static_cast<unsigned>(LOWORD(umd.LowPart)));
@@ -239,26 +243,29 @@ bool ApplyShaderScreenAfterDriverChange(bool beforeGameCode, const wchar_t* dir)
         Log("[shaderscreen] no free memory near the game's code for the call stub: ShaderScreenAfterDriverChange not installed");
         return false;
     }
-    const uint8_t jmp[6] = {0xFF, 0x25, 0, 0, 0, 0};
-    void* const hook = reinterpret_cast<void*>(&ExistsWrapper);
-    memcpy(region, jmp, sizeof jmp);
-    memcpy(region + sizeof jmp, &hook, sizeof hook);
-    DWORD old;
-    VirtualProtect(region, 0x1000, PAGE_EXECUTE_READ, &old);
-    FlushInstructionCache(GetCurrentProcess(), region, 14);
     const int64_t rel = region - (call + 5);
     if (rel != static_cast<int32_t>(rel)) {
         FreeOwnCode(region);
         Log("[shaderscreen] call stub out of reach: ShaderScreenAfterDriverChange not installed");
         return false;
     }
+    const uint8_t jmp[6] = {0xFF, 0x25, 0, 0, 0, 0};
+    void* const hook = reinterpret_cast<void*>(&ExistsWrapper);
+    memcpy(region, jmp, sizeof jmp);
+    memcpy(region + sizeof jmp, &hook, sizeof hook);
+    if (!rollback::SealExecMemoryOrFree(region, 0x1000, "shaderscreen", {}, nullptr, region, 14)) {
+        Log("[shaderscreen] could not make call stub executable: ShaderScreenAfterDriverChange not installed");
+        return false;
+    }
     g_original = reinterpret_cast<ExistsFn>(target);
     g_target = target;
     g_recordPath = std::wstring(dir) + L"\\OblivionPerfFix-gpu.txt";
     const int32_t rel32 = static_cast<int32_t>(rel);
-    if (!WriteCode(call + 1, std::span<const uint8_t>(reinterpret_cast<const uint8_t*>(&rel32), 4))) {
-        FreeOwnCode(region);
-        g_original = nullptr;
+    const rollback::PatchSite patchSite = rollback::PatchSite::MakeCode(call + 1, &rel32, 4);
+    const rollback::RollbackOutcome outcome = rollback::ApplyPatchTransaction(
+        std::span<const rollback::PatchSite>(&patchSite, 1), region, {}, CurrentLoadStage() == LoadStage::Late, "shaderscreen");
+    if (!outcome.applied) {
+        if (outcome.canClearOriginals) g_original = nullptr;
         Log("[shaderscreen] writing the call at exe+0x%llX failed: ShaderScreenAfterDriverChange not installed",
             static_cast<unsigned long long>(call - game.base));
         return false;
@@ -289,8 +296,10 @@ void ShaderScreenTestSetup(void* original, bool (*gpu)(char*, size_t), const wch
     g_decision = -1;
     g_shownUnrecorded = 0;
     g_pending[0] = 0;
+    g_gpuVendorId.store(0, std::memory_order_relaxed);
 }
 
 int ShaderScreenShownUnrecorded() { return g_shownUnrecorded; }
+uint32_t ShaderScreenGpuVendorId() { return g_gpuVendorId.load(std::memory_order_relaxed); }
 
 }  // namespace opf

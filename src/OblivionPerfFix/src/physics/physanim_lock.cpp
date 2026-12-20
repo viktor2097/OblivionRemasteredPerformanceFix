@@ -28,6 +28,7 @@
 // offset from GetBoneSpaceTransforms' first compare, reached through the lambda's call at +0x36). The entry is replaced by a jump only before the game's
 // code runs; a trampoline runs the game's function; the key is live after that.
 #include "common.h"
+#include "rollback_safe.h"
 
 #include <atomic>
 #include <cstring>
@@ -140,12 +141,9 @@ bool InstallPhysAnimNoEmptyLock(bool beforeGameCode)
     memcpy(tramp + kPrologue, jmpAbs, sizeof jmpAbs);
     uint8_t* const back = site + kPrologue;
     memcpy(tramp + kPrologue + sizeof jmpAbs, &back, sizeof back);
-    DWORD old;
-    if (!VirtualProtect(region, 64, PAGE_EXECUTE_READ, &old)) {
-        FreeOwnCode(region);
+    if (!rollback::SealExecMemoryOrFree(region, 64, "physanim")) {
         return Fail("could not make the trampoline executable");
     }
-    FlushInstructionCache(GetCurrentProcess(), region, 64);
     g_numOff = numOff;
     g_meshOff = meshOff;
     g_taskOff = taskOff;
@@ -154,10 +152,14 @@ bool InstallPhysAnimNoEmptyLock(bool beforeGameCode)
     uint8_t bytes[5] = {0xE9};
     const int32_t rel32 = static_cast<int32_t>(rel);
     memcpy(bytes + 1, &rel32, 4);
-    if (!WriteCode(site, bytes)) {
-        g_game = nullptr;
-        g_tramp = nullptr;
-        FreeOwnCode(region);
+    const rollback::PatchSite patchSite = rollback::PatchSite::MakeCode(site, bytes, 5);
+    const rollback::RollbackOutcome outcome = rollback::ApplyPatchTransaction(
+        std::span<const rollback::PatchSite>(&patchSite, 1), region, {}, /*liveExposed=*/!beforeGameCode, "physanim");
+    if (!outcome.applied) {
+        if (outcome.canClearOriginals) {
+            g_game = nullptr;
+            g_tramp = nullptr;
+        }
         return Fail("could not patch the function");
     }
     g_installed = true;

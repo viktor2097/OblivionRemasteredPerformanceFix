@@ -61,6 +61,7 @@
 // WaterVelocityAndHeight, scalars WaterZMin/Max, GroundZMin; WaterBodyComponent.cpp:1725-1745): render only, no gameplay.
 // EQUIVALENT: intermediate textures of a crossing are not drawn; the final one has the same inputs as stock's last redraw.
 #include "common.h"
+#include "rollback_safe.h"
 #include "water_zone.h"
 
 #include <algorithm>
@@ -453,26 +454,28 @@ bool Install(const GameModule& game, const char** why)
     uint8_t* const mem = AllocNearGame(64);
     if (!mem) { *why = "no memory near the game's code"; return false; }
     const int64_t d = mem - (f.site + 5);
-    if (d != static_cast<int32_t>(d)) { *why = "stub out of reach"; return false; }
+    if (d != static_cast<int32_t>(d)) { FreeOwnCode(mem); *why = "stub out of reach"; return false; }
     const uint8_t jmpAbs[6] = {0xFF, 0x25, 0, 0, 0, 0};  // jmp [rip+0]; the hook's address follows
     const void* const hook = reinterpret_cast<void*>(&WaterSpreadHook);
     memcpy(mem, jmpAbs, 6);
     memcpy(mem + 6, &hook, 8);
-    DWORD old;
-    VirtualProtect(mem, 64, PAGE_EXECUTE_READ, &old);
-    FlushInstructionCache(GetCurrentProcess(), mem, 64);
+    if (!rollback::SealExecMemoryOrFree(mem, 64, "waterspread")) { *why = "could not make stub executable"; return false; }
     g_uwit = reinterpret_cast<UwitFn>(f.uwit);
     g_bounds = reinterpret_cast<BoundsFn>(f.bounds);
     g_tick = reinterpret_cast<TickFn>(*f.slot);
-    if (reinterpret_cast<uint8_t*>(g_tick) != f.tick) { *why = "the tick slot holds another function (another mod?)"; return false; }
+    if (reinterpret_cast<uint8_t*>(g_tick) != f.tick) { FreeOwnCode(mem); *why = "the tick slot holds another function (another mod?)"; return false; }
     g_flagOff = f.flag;
     g_texOff = f.tex;
     g_resOff = f.res;
     const int32_t rel = static_cast<int32_t>(d);
-    if (!WritePointer(f.slot, reinterpret_cast<void*>(&TickHook))) { *why = "could not write the tick slot"; return false; }
-    if (!WriteCode(f.site + 1, std::span<const uint8_t>(reinterpret_cast<const uint8_t*>(&rel), 4))) {
-        WritePointer(f.slot, reinterpret_cast<void*>(g_tick));
-        *why = "could not patch the call";
+    const rollback::PatchSite sites[2] = {
+        rollback::PatchSite::MakePointer(f.slot, reinterpret_cast<void*>(&TickHook)),
+        rollback::PatchSite::MakeCode(f.site + 1, &rel, 4),
+    };
+    const rollback::RollbackOutcome outcome = rollback::ApplyPatchTransaction(
+        sites, mem, {}, CurrentLoadStage() == LoadStage::Late, "waterspread");
+    if (!outcome.applied) {
+        *why = outcome.failedSite == 0 ? "could not write the tick slot" : "could not patch the call";
         return false;
     }
     g_site = f.site;

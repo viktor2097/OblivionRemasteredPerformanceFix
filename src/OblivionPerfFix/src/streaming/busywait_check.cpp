@@ -24,6 +24,7 @@
 // which thread runs it, and when, changes, which stock already varies with thread timing. Navigation tiles finish on
 // another worker; the game thread no longer waits for them in the world tick.
 #include "common.h"
+#include "rollback_safe.h"
 
 #include <atomic>
 #include <cstring>
@@ -91,14 +92,17 @@ void SetBusyWaitFlagCheck(bool enabled)
 {
     if (!g_count || g_on.load() == enabled) return;
     const uint8_t v = enabled ? 0x81 : 0x85;  // jno (always taken after TEST) / jne
+    std::vector<rollback::PatchSite> sites;
+    sites.reserve(g_count);
     for (size_t i = 0; i < g_count; ++i) {
-        if (!WriteCode(g_sites[i], std::span<const uint8_t>(&v, 1))) {
-            Log("[busywait] VirtualProtect failed at site %zu: BusyWaitFlagCheck left as it was", i);
-            // put back what was written so all sites agree
-            const uint8_t old = enabled ? 0x85 : 0x81;
-            for (size_t j = 0; j < i; ++j) WriteCode(g_sites[j], std::span<const uint8_t>(&old, 1));
-            return;
-        }
+        sites.push_back(rollback::PatchSite::MakeCode(g_sites[i], &v, 1));
+    }
+    const rollback::RollbackOutcome outcome = rollback::ApplyPatchTransaction(
+        sites, nullptr, {}, CurrentLoadStage() == LoadStage::Late, "busywait");
+    if (!outcome.applied) {
+        Log("[busywait] patch failed at site %zu (%s)", outcome.failedSite,
+            outcome.allRestored ? "BusyWaitFlagCheck verified left as it was" : "rollback INCOMPLETE");
+        return;
     }
     g_on = enabled;
     Log("[busywait] %s", enabled ? "tasks that must not run inside busy waits are never run there (the second dequeue is checked)"

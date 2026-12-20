@@ -69,6 +69,7 @@
 // in their Sets), or a lit one has not been drawn as a sky light lately, their Sets go the stock way (PostSet: rebuilt
 // every frame, as in the game). AtmosphereSunLightIndex's offset comes from the property tables.
 #include "common.h"
+#include "rollback_safe.h"
 
 #include <algorithm>
 #include <atomic>
@@ -379,12 +380,19 @@ struct LitLight {
     std::atomic<const void*> component{nullptr};
     std::atomic<int> index{-1};  // atmosphere index; -1: no directional proxy at its last Set
     std::atomic<uint64_t> us{0};
+    std::atomic<float> intensity{-1.0f};
+    std::atomic<uint64_t> lastClaimUs{0};
+    std::atomic<bool> everDrawn{false};
 };
 constexpr int kLitLights = 8;
 constexpr uint64_t kLitStaleUs = 2000000;  // a light not Set for this long no longer counts (only costs rebuilds)
 constexpr uint64_t kSkyChoiceUs = 100000;  // a lit light not drawn as a sky light for this long has lost its index
+constexpr uint64_t kClaimCooldownUs = 500000;  // if rebuilding once did not make UE draw this light as a sky light, do not rebuild 1000x/s
 LitLight g_lit[kLitLights];
 std::atomic<uint64_t> g_contested{0};
+std::atomic<uint64_t> g_skySmartSaved{0};
+std::atomic<uint64_t> g_skyDiagLogs{0};
+std::atomic<bool> g_skyChoiceSmart{true};
 
 // Game thread, every Set on a light component: note whether it is lit (a directional proxy) and at which index; true if
 // another lit directional light at the same index was seen lately (then this light is rebuilt as in the game).
@@ -403,10 +411,14 @@ bool SkyChoiceContested(const uint8_t* obj, int32_t size)
     int index = -1;
     if (kind == LightProxy::Directional)
         index = g_cloud.sunIndex >= 0 && g_cloud.sunIndex < size ? obj[g_cloud.sunIndex] : 0;
+    float myInt = -1.0f;
+    if (index >= 0 && !g_light.fields.empty() && static_cast<int32_t>(g_light.fields[0]) + 4 <= size)
+        memcpy(&myInt, obj + g_light.fields[0], sizeof myInt);
     const uint64_t now = NowUs();
     LitLight* mine = nullptr;
     LitLight* oldest = &g_lit[0];
-    bool contested = false;
+    bool hasPeer = false;
+    float maxOther = -1.0f;
     for (LitLight& l : g_lit) {
         const void* c = l.component.load(std::memory_order_relaxed);
         const uint64_t us = l.us.load(std::memory_order_relaxed);
@@ -414,19 +426,47 @@ bool SkyChoiceContested(const uint8_t* obj, int32_t size)
             mine = &l;
             continue;
         }
-        if (index >= 0 && c && now - us <= kLitStaleUs && l.index.load(std::memory_order_relaxed) == index) contested = true;
+        if (index >= 0 && c && now - us <= kLitStaleUs && l.index.load(std::memory_order_relaxed) == index) {
+            hasPeer = true;
+            const float oi = l.intensity.load(std::memory_order_relaxed);
+            if (oi > maxOther) maxOther = oi;
+        }
         if (us < oldest->us.load(std::memory_order_relaxed)) oldest = &l;
     }
     if (!mine) {
         if (index < 0) return false;  // only lit lights need a slot
         mine = oldest;
         mine->component.store(obj, std::memory_order_relaxed);
+        mine->lastClaimUs.store(0, std::memory_order_relaxed);
+        mine->everDrawn.store(false, std::memory_order_relaxed);
     }
     mine->index.store(index, std::memory_order_relaxed);
+    mine->intensity.store(myInt, std::memory_order_relaxed);
     mine->us.store(now, std::memory_order_relaxed);
-    // Lit but not drawn as a sky light lately: another light holds its index (e.g. a flash driven outside the weather's
-    // Sets); a rebuild lets the scene pick the brighter one again, as the game's per-frame rebuild does.
-    if (index >= 0 && g_cloud.component && !DrawnAsSkyLight(obj, now, kSkyChoiceUs)) contested = true;
+    const bool isDrawn = index >= 0 && g_cloud.component && DrawnAsSkyLight(obj, now, kSkyChoiceUs);
+    if (isDrawn) mine->everDrawn.store(true, std::memory_order_relaxed);
+    bool contested = hasPeer || (index >= 0 && g_cloud.component && !isDrawn);
+    if (contested && g_skyChoiceSmart.load(std::memory_order_relaxed) && index >= 0 && g_cloud.component && myInt >= 0.0f) {
+        // Smart sky-choice: only rebuild when the brightness winner at this atmosphere index actually differs from who owns the sky.
+        // - If we ARE drawn as sky light and strictly brighter than every peer: keep fast-path (no VSM cache wipe!).
+        // - If we are NOT drawn as sky light and a peer is strictly brighter than us: we would not win anyway, keep fast-path!
+        // - If we are NOT drawn as sky light and ALREADY tried a claim rebuild within kClaimCooldownUs (e.g. !bUsedAsAtmosphereSunLight
+        //   or secondary/fill directional light that UE never picks for SetAtmosphereRelatedProperties), do NOT thrash 1000 rebuilds/sec!
+        const bool shouldYield = isDrawn && hasPeer && maxOther > myInt;
+        const bool wantClaim = !isDrawn && myInt > 0.0f && (!hasPeer || myInt >= maxOther * 0.999f);
+        bool shouldClaim = false;
+        if (wantClaim) {
+            const uint64_t lastC = mine->lastClaimUs.load(std::memory_order_relaxed);
+            if (lastC == 0 || now - lastC >= kClaimCooldownUs) {
+                mine->lastClaimUs.store(now, std::memory_order_relaxed);
+                shouldClaim = true;
+            }
+        }
+        if (!shouldYield && !shouldClaim) {
+            contested = false;
+            g_skySmartSaved.fetch_add(1, std::memory_order_relaxed);
+        }
+    }
     if (contested) g_contested.fetch_add(1, std::memory_order_relaxed);
     return contested;
 }
@@ -462,7 +502,23 @@ bool PostCloud(const uint8_t* before, const uint8_t* obj, int32_t size)
     const uint64_t now = NowUs();
     // Another directional light (e.g. the weather's lightning light): the renderer never calls the setter for it, and
     // fields such as its specular scale or source angle matter to it, so it is rebuilt as before.
+    // However, if the light has 0 intensity (off, e.g. sun at night / moon at day) OR only sky-only Cloud* fields changed,
+    // rebuilding its render proxy has zero visual effect.
     if (g_cloud.component && !DrawnAsSkyLight(obj, now)) {
+        float curInt = -1.0f;
+        if (!g_light.fields.empty() && static_cast<int32_t>(g_light.fields[0]) + 4 <= size)
+            memcpy(&curInt, obj + g_light.fields[0], sizeof curInt);
+        if (curInt == 0.0f) {
+            return true;
+        }
+        bool onlySkyCloud = true;
+        for (int i = 0; i < g_cloud.numFields; ++i) {
+            const CloudField& f = g_cloud.fields[i];
+            if (static_cast<int32_t>(f.comp + f.size) <= size && memcmp(before + f.comp, obj + f.comp, f.size) != 0) {
+                if (strncmp(f.name, "Cloud", 5) != 0) { onlySkyCloud = false; break; }
+            }
+        }
+        if (onlySkyCloud) return true;
         g_cloudNotSky.fetch_add(1, std::memory_order_relaxed);
         return false;
     }
@@ -792,14 +848,17 @@ bool FindLightCloudPath(const GameModule& game)
 
 bool InstallLightCloudPath()
 {
-    int hooked = 0;
-    for (int i = 0; i < g_cloud.numVtables; ++i)
-        if (WritePointer(&g_cloud.vtables[i][g_cloud.slot], reinterpret_cast<void*>(&SetAtmosphereHook))) ++hooked;
-    g_cloud.hooked = hooked == g_cloud.numVtables;
+    std::vector<rollback::PatchSite> sites;
+    sites.reserve(static_cast<size_t>(g_cloud.numVtables));
+    for (int i = 0; i < g_cloud.numVtables; ++i) {
+        sites.push_back(rollback::PatchSite::MakePointer(&g_cloud.vtables[i][g_cloud.slot], reinterpret_cast<void*>(&SetAtmosphereHook)));
+    }
+    const rollback::RollbackOutcome outcome = rollback::ApplyPatchTransaction(
+        sites, nullptr, {}, CurrentLoadStage() == LoadStage::Late, "atm");
+    g_cloud.hooked = outcome.applied;
     if (!g_cloud.hooked) {
-        // a vtable left unwrapped would never apply its values: back to the stock rebuild for every light
-        for (int i = 0; i < g_cloud.numVtables; ++i) WritePointer(&g_cloud.vtables[i][g_cloud.slot], reinterpret_cast<void*>(g_cloud.original));
-        Log("[atm] cloud path: vtable write failed: off");
+        Log("[atm] cloud path: vtable write failed (%s): off",
+            outcome.allRestored ? "verified rolled back" : "rollback INCOMPLETE");
     }
     return g_cloud.hooked;
 }
@@ -1544,18 +1603,33 @@ bool ApplyAtmosphereDirtyFix()
         return false;
     }
 
+    const PostSetFn prevPostSet = g_originalPostSet;
+    const int prevNumVtables = g_numVtables;
     g_originalPostSet = reinterpret_cast<PostSetFn>(postSet);
     for (int i = 0; i < count; ++i) g_vtables[i] = found[i];
     g_numVtables = count;
     // Set first: a PostSet still unhooked for a moment simply behaves as before.
     int hooked = 0;
+    bool allCanClear = true;
     for (int i = 0; i < count; ++i) {
         void** vtable = found[i].vtable;
-        if (WritePointer(&vtable[kSlotSet], reinterpret_cast<void*>(&SetHook)) &&
-            WritePointer(&vtable[kSlotPostSet], reinterpret_cast<void*>(&PostSetHook)))
+        const rollback::PatchSite sites[2] = {
+            rollback::PatchSite::MakePointer(&vtable[kSlotSet], reinterpret_cast<void*>(&SetHook)),
+            rollback::PatchSite::MakePointer(&vtable[kSlotPostSet], reinterpret_cast<void*>(&PostSetHook)),
+        };
+        const rollback::RollbackOutcome ro = rollback::ApplyPatchTransaction(
+            sites, nullptr, {}, CurrentLoadStage() == LoadStage::Late, "atm");
+        if (ro.applied) {
             ++hooked;
-        else
-            Log("[atm] vtable exe+0x%X: write failed", static_cast<unsigned>(reinterpret_cast<uint8_t*>(vtable) - game.base));
+        } else {
+            if (!ro.canClearOriginals) allCanClear = false;
+            Log("[atm] vtable exe+0x%X: write failed (allRestored=%d)",
+                static_cast<unsigned>(reinterpret_cast<uint8_t*>(vtable) - game.base), ro.allRestored ? 1 : 0);
+        }
+    }
+    if (hooked == 0 && allCanClear) {
+        g_originalPostSet = prevPostSet;
+        g_numVtables = prevNumVtables;
     }
     Log("[atm] %d accessor vtables hooked", hooked);
     return hooked > 0;
@@ -1659,6 +1733,12 @@ bool AtmosphereCloudPathInfo(AtmosphereCloudPathInfoOut* out)
     return true;
 }
 
+void SetAtmosphereSkyChoiceSmartEnabled(bool enabled)
+{
+    if (g_skyChoiceSmart.exchange(enabled) != enabled)
+        Log("[atm] sky light smart choice %s", enabled ? "enabled" : "disabled (stock rebuild while sharing index)");
+}
+
 bool AtmosphereCloudTestPost(const uint8_t* before, const uint8_t* component, int32_t size)
 {
     return g_cloud.hooked && PostCloud(before, component, size);
@@ -1738,11 +1818,13 @@ void LogAtmosphereStats()
     lastNoCopy = noCopy;
     lastOtherThread = otherThread;
     lastNoClass = noClass;
-    static uint64_t lastContested = 0;
-    if (const uint64_t contested = g_contested.load(); contested != lastContested) {
-        Log("[atm] sky light choice: %llu Sets on lit directional lights sharing an atmosphere index went the game's way "
-            "(rebuilt, so the brightest one lights the sky)", contested - lastContested);
+    static uint64_t lastContested = 0, lastSmartSaved = 0;
+    const uint64_t contested = g_contested.load(), smartSaved = g_skySmartSaved.load();
+    if (contested != lastContested || smartSaved != lastSmartSaved) {
+        Log("[atm] sky light choice: %llu rebuilt, %llu saved by smart brightness check (smart=%d)",
+            contested - lastContested, smartSaved - lastSmartSaved, g_skyChoiceSmart.load() ? 1 : 0);
         lastContested = contested;
+        lastSmartSaved = smartSaved;
     }
 }
 

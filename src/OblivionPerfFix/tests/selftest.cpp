@@ -19,6 +19,7 @@
 #include <cstddef>
 #include <cstdio>
 #include <cstring>
+#include <malloc.h>
 #include <initializer_list>
 #include <mutex>
 #include <algorithm>
@@ -611,6 +612,7 @@ static uint64_t HashWords(uint64_t seed, const void* data, size_t bytes)
 #include "selftest_parallel.h"     // ScreenshotParallel's sites, stubs and row bands
 #include "selftest_slotclick.h"    // SlotClickPayloadCopy's sites and stubs (S-085)
 #include "selftest_oscache.h"      // OsPageCache's sites and the cache core with fake OS functions
+#include "selftest_binned2_unlock.h"  // Binned2Unlock: FMallocBinned2 mutex-held-across-OS-syscall fixes
 #include "selftest_pso.h"          // PsoPrecompileFast's sites, trampoline and mode choices with fakes
 #include "selftest_destroybatch.h" // PhysicsDestroyBatch: sites and the wrapper with fakes
 #include "selftest_clothreg.h"    // ClothRegisterLite: sites, lite builds and their completion with fakes
@@ -634,6 +636,33 @@ static uint64_t HashWords(uint64_t seed, const void* data, size_t bytes)
 #include "selftest_filereads.h"     // ParallelFileReads: the reader on the mapped exe, the replacement against stand-ins and a real file
 #include "selftest_lumennarrow.h"   // LumenCardsNarrow: sites, refusal, stub, unwind, the decision with fakes (lab: the proof)
 #include "selftest_lumenscan.h"    // LumenScanCull: sites, the call-site stub, the cull against the game's own scan body on fakes
+#include "selftest_lumen_remove_fast.h"  // LumenRemoveFast: sort, upload diff, fused loopA+B diff, loopB diff, adapters
+#include "selftest_lumen_add_fast.h"     // LumenAddFast + Fused Consolidate: ISM Add-Pass, SpanAlloc, Consolidate diff
+#include "selftest_async_work_wait.h"    // AsyncWorkNoBusyWait: SkeletalMergeNoBusyWait + GrassBuildNoBusyWait
+#include "selftest_dxr_putback.h"        // DxrAltarPutBack: exact-depth wait-scoped put-back
+#include "selftest_nanite_facegen_vtcache.h"  // NaniteRtFixes, VtFileCacheSize, LegacyFaceGenSkip, GcPrepAhead ramp
+#include "selftest_physics_predrain.h"   // PhysicsPreSwapDrain
+#include "selftest_vt_locked_io.h"       // VtLockedIoPriority
+#include "selftest_streaming_headroom.h" // CellBuffer headroom + RowPreload interleave & InstanceSceneData VRAM dwell
+#include "selftest_navlink_gc_ioflush.h" // NavLinkFast, Adaptive GC Purge + SoftGC, IoCellFlush
+#include "selftest_gc_lumen_cloth.h"     // GcPrepAhead delayed drain, Lumen parallel + large list, ClothDefer anti-stack
+#include "selftest_audit_flowslice.h"    // Hardening + GC backlog drain + native cell flow 3ms slicing
+#include "selftest_flowguard.h"          // FlowSessionGuard crash fix
+#include "selftest_preloadfast.h"        // PreloadCompleteFast UVAltarPreloadSubsystem optimization
+#include "selftest_vt_gather_pso.h"      // VtGatherParallel + PsoDriverWarm
+#include "selftest_nav_pair_tick_oscache.h"   // NavLayersFast, PairingSyncFast, TickQueuePrefetch, OsPageCache
+#include "selftest_lumen_arena_binned2.h"     // Lumen zero-copy arena + Binned2 OOM repair & Site 1 unlock
+#include "selftest_bodies_claim_partition.h"  // static_bodies ClaimThrough + body_spread linear stable partition
+#include "selftest_oscache_bucketing.h"  // Provenance-safe OsPageCache bucketing + 64 KiB floor + Binned2 Site 2
+#include "selftest_chaos_push_keep.h"    // ChaosPushKeep bounded push-array capacity retention
+#include "selftest_pso_first_bind_warm.h"     // PsoFirstBindWarm native D3D12 scratch-list pre-materialization
+#include "selftest_engine_thread_caches.h"    // EngineThreadCaches (OblivionThread + Reserve Workers + FD3D12Thread)
+#include "selftest_rt_upload_spare.h"    // RT InstanceUploadBuffer stepped growth + upload pool spare-ahead
+#include "selftest_control_rig_init.h"   // ControlRigInitFast (CacheBones + ResolveFunctions + ForceSingleThread)
+#include "selftest_anim_defer_gc_rig.h"  // Anim-Eval deferral + GC deferred-pass drain + RigImportTemplate pre-counts
+#include "selftest_gc_defer_coherence.h" // GC defer coherence + fail-closed clock + single wall-clock deadline
+#include "selftest_rollback_hardening.h" // Verified rollback & RtlDeleteFunctionTable-gated free
+#include "selftest_load_fast_and_hardening.h" // Rollback, unwind, weak-identity Stage B, LoadFast & PSO loading burst hardening
 #include "selftest_waterinfo_skip.h"  // WaterInfoSkip: layout reads on the mapped exe, the same-input decision with fakes
 #include "selftest_waterspread.h"     // WaterInfoSpread: sites + shared zone layout on the mapped exe, the defer / merge logic with fakes
 #include "selftest_mapspread.h"       // MapPopupSpread: sites by pattern on the mapped exe, the keep / drop / reuse logic with fakes
@@ -1291,6 +1320,17 @@ int wmain(int argc, wchar_t** argv)
         const wchar_t* ini = L"logfile\\t.ini";
         put(ini, "[General]\r\nLogFile=0\r\n");
         // DrawBehindLoadingScreen (loadreveal; public 1.3.0): 3 by default and when missing, read when set; its bookkeeping
+        Check(Config().vtPrimitiveScan == 1 && LoadConfig(ini).vtPrimitiveScan == 1, "VtPrimitiveScan: on by default");
+        put(ini, "[Fixes]\r\nVtPrimitiveScan=0\r\n");
+        Check(LoadConfig(ini).vtPrimitiveScan == 0, "VtPrimitiveScan: opt-out");
+        put(ini, "[Fixes]\r\n");
+        Check(Config().vtPageLookup == 1 && LoadConfig(ini).vtPageLookup == 1, "VtPageLookup: on by default");
+        put(ini, "[Fixes]\r\nVtPageLookup=0\r\n");
+        Check(LoadConfig(ini).vtPageLookup == 0, "VtPageLookup: opt-out");
+        put(ini, "[Fixes]\r\n");
+        Check(Config().earlierDoorCheck == 0 && LoadConfig(ini).earlierDoorCheck == 0, "EarlierDoorCheck: off by default");
+        put(ini, "[Fixes]\r\nEarlierDoorCheck=1\r\n");
+        Check(LoadConfig(ini).earlierDoorCheck == 1, "EarlierDoorCheck: opt-in");
         Check(Config().drawBehindLoading == 3 && LoadConfig(ini).drawBehindLoading == 3, "DrawBehindLoadingScreen: 3 by default");
         put(ini, "[Fixes]\r\nDrawBehindLoadingScreen=0\r\n");
         Check(LoadConfig(ini).drawBehindLoading == 0, "DrawBehindLoadingScreen=0 is read");
@@ -1953,15 +1993,20 @@ int wmain(int argc, wchar_t** argv)
         *reinterpret_cast<void**>(proxy + 0x10) = comp;
         memcpy(proxy + 0x2C8, &surface2, 4);  // as a rebuild would leave it
         Check(AtmosphereCloudPathInfo(&cp) && cp.outOfStep == 0, "cloud path: still never out of step");
-        // a directional light the renderer does not draw as a sky light (the weather's lightning light): its specular
-        // scale or source angle would never be written, so it is rebuilt as before
+        // a directional light the renderer does not draw as a sky light (the weather's lightning light): when lit (nonzero
+        // intensity) and a non-Cloud field such as SpecularScale changes, it is rebuilt as before
         {
             alignas(16) static uint8_t proxy2[0x300];
-            alignas(16) static uint8_t comp2[0x500];
+            alignas(16) static uint8_t comp2[0x500], before2[0x500];
             *reinterpret_cast<void**>(proxy2) = cp.vtable;
             *reinterpret_cast<void**>(proxy2 + 0x10) = comp2;
             *reinterpret_cast<void**>(comp2 + 0x3A8) = proxy2;
-            Check(!AtmosphereCloudTestPost(comp2, comp2, 0x500) && AtmosphereCloudPathInfo(&cp) && cp.notSky == 1,
+            const float litInt = 5.0f;
+            memcpy(comp2 + 0x2D4, &litInt, 4);  // nonzero Intensity (ULightComponent::Intensity)
+            memcpy(before2, comp2, sizeof comp2);
+            const float spec2 = 0.42f;
+            memcpy(comp2 + 0x314, &spec2, 4);   // SpecularScale changed (not a Cloud* sky-only field)
+            Check(!AtmosphereCloudTestPost(before2, comp2, 0x500) && AtmosphereCloudPathInfo(&cp) && cp.notSky == 1,
                   "cloud path: a directional light not drawn as a sky light is rebuilt as before");
         }
         // a pointer that is not a directional proxy: rebuild
@@ -1982,6 +2027,9 @@ int wmain(int argc, wchar_t** argv)
             *reinterpret_cast<void**>(sun + 0x3A8) = sunProxy;
             *reinterpret_cast<void**>(sunProxy + 0x10) = sun;
             *reinterpret_cast<void**>(thunderProxy + 0x10) = thunder;
+            const float sunInt = 10.0f, thunderInt = 20.0f;
+            memcpy(sun + 0x2D4, &sunInt, 4);
+            memcpy(thunder + 0x2D4, &thunderInt, 4);
             if (idx > 0 && idx < 0x500) sun[idx] = thunder[idx] = 0;
             setAtm(sunProxy, transmittance, sunDisc);  // the renderer draws the sun as the sky light
             Check(!AtmosphereSkyChoiceTest(sun, 0x500) && !AtmosphereSkyChoiceTest(thunder, 0x500) &&
@@ -2776,9 +2824,11 @@ int wmain(int argc, wchar_t** argv)
         DeleteFileW(path);
     }
 
-    // ClothConfigCache: the cloth config copy in FClothSimulationProxy::Tick_GameThread's InitializeConfigs loop.
-    // beforeGameCode = false: the call must be switched with one atomic write (as when loaded late).
-    Check(ApplyClothConfigFix(false), "cloth config cache installed with an atomic call switch");
+    // ClothConfigCache: the cloth config copy in FClothSimulationProxy::Tick_GameThread's InitializeConfigs loop (exe+0x53CEEFE).
+    // Because the complete 5-byte call instruction straddles an 8-byte boundary (0x53CEF00), a live (!beforeGameCode) install
+    // refuses before any write (preventing mixed targets across words), while start-up (beforeGameCode = true) installs cleanly.
+    Check(!ApplyClothConfigFix(false), "cloth config cache refuses live cross-word call at exe+0x53CEEFE before any write");
+    Check(ApplyClothConfigFix(true), "cloth config cache installed cleanly at start-up");
     ClothConfigInfo cloth{};
     Check(ClothConfigFixInfo(&cloth), "cloth config cache info");
     if (Installed(cloth.hook != nullptr && cloth.stub != nullptr, "ClothConfigCache (cloth config cache)")) {
@@ -4304,6 +4354,8 @@ int wmain(int argc, wchar_t** argv)
     sclick::Run(game);
     // OsPageCache: the OS page cache (selftest_oscache.h).
     osc::Run(game);
+    // Binned2Unlock: FMallocBinned2 mutex-held-across-OS-syscall fixes (selftest_binned2_unlock.h).
+    binned2::Run(game);
     // PsoPrecompileFast: the start-up PSO precompile's pace (selftest_pso.h).
     pso::Run(game);
     // Diagnostic HitchLedger (selftest_ledger.h): before BulkIndexInsert's test (its lab probe times the same tick-group entry).
@@ -4837,6 +4889,236 @@ int wmain(int argc, wchar_t** argv)
             SetLumenGroupsPrior(0, kSpareMB);
             LumenPriorTestCommitRoom(-1, -1);
             LumenGrowTestSetPeak(400000);  // as before this block
+        }
+        // LumenGrow parallel striped realloc: verify PE discovery of FMemory::QuantizeSize / ResizeAllocation / FMemory::Realloc,
+        // byte-exact parallel copy across varied sizes and odd remainders, live-count boundary, alignment, and OOM fallback.
+        {
+            Check(sc.lumenQuantizeFn == game.base + 0xE34780 && sc.lumenResizeAllocFn == game.base + 0xDE6200 &&
+                      sc.lumenReallocFn == game.base + 0xE34DB0,
+                  "lumen parallel realloc: QuantizeSize (0xE34780), ResizeAllocation (0xDE6200), FMemory::Realloc (0xE34DB0) found");
+            struct ParAllocState {
+                std::atomic<int> allocs{0}, frees{0}, alignBad{0};
+                std::atomic<bool> failNext{false};
+            };
+            static ParAllocState s_par{};
+            s_par.allocs = 0;
+            s_par.frees = 0;
+            s_par.alignBad = 0;
+            s_par.failNext = false;
+            auto mockQuantize = [](size_t count, uint32_t align) -> size_t {
+                if (align != 8) s_par.alignBad.fetch_add(1);
+                constexpr size_t kGran = 65536;
+                return ((count + kGran - 1) / kGran) * kGran;
+            };
+            auto mockRealloc = [](void* ptr, size_t count, uint32_t align) -> void* {
+                if (align != 8) s_par.alignBad.fetch_add(1);
+                if (count == 0) {
+                    if (ptr) {
+                        s_par.frees.fetch_add(1);
+                        _aligned_free(ptr);
+                    }
+                    return nullptr;
+                }
+                if (s_par.failNext.exchange(false)) return nullptr;
+                void* const p = _aligned_malloc(count, align < 16 ? 16 : align);
+                if (p) {
+                    memset(p, 0, count);
+                    s_par.allocs.fetch_add(1);
+                }
+                return p;
+            };
+            auto patternByte = [](uint64_t idx) -> uint8_t {
+                uint64_t x = idx * 0x9E3779B97F4A7C15ull ^ (idx >> 7);
+                x ^= x >> 33;
+                return static_cast<uint8_t>((x & 0xFFu) == 0xDDu ? 0x5Au : (x & 0xFFu));
+            };
+
+            StreamChurnTestParallelAlloc(mockQuantize, mockRealloc, 8ull * 1024ull * 1024ull, 256ull * 1024ull);
+            SetLumenGroupsPrior(0, 2048);
+            LumenGrowTestSetPeak(0);
+
+            // 1. Live-only copy (oldNum < oldMax), policy enabled, > 8 MiB with odd non-page-multiple byte count.
+            {
+                const int32_t oldNum = 131073;  // 10,485,840 bytes (> 8 MiB, non-page-multiple)
+                const int32_t oldMax = 140000;
+                const int32_t newNum = 140001;
+                const size_t oldBytes = static_cast<size_t>(oldMax) * 80;
+                const size_t liveBytes = static_cast<size_t>(oldNum) * 80;
+                auto* const oldBuf = static_cast<uint8_t*>(mockRealloc(nullptr, oldBytes, 8));
+                for (size_t i = 0; i < liveBytes; ++i) oldBuf[i] = patternByte(i);
+                memset(oldBuf + liveBytes, 0xDD, oldBytes - liveBytes);  // poison dead slack
+
+                SetLumenKeepCapacityEnabled(true);
+                FakeTArray arr{oldBuf, newNum, oldMax};
+                const uint64_t parBefore = LumenGrowParallelCount();
+                reinterpret_cast<GrowFn>(sc.growHook)(&arr, oldNum);
+                const uint64_t parAfter = LumenGrowParallelCount();
+
+                const int64_t want = int64_t{oldMax} * 2;
+                const int64_t eff = want * 8 / 11;
+                const size_t expCalc = static_cast<size_t>(eff + (3 * eff) / 8 + 16);
+                const int32_t expMax = static_cast<int32_t>(mockQuantize(expCalc * 80, 8) / 80);
+
+                bool exact = (arr.data != nullptr && arr.data != oldBuf && (reinterpret_cast<uintptr_t>(arr.data) & 7) == 0 &&
+                              arr.num == newNum && arr.max == expMax && parAfter == parBefore + 1);
+                const auto* const dst = static_cast<const uint8_t*>(arr.data);
+                for (size_t i = 0; exact && i < liveBytes; ++i)
+                    if (dst[i] != patternByte(i)) exact = false;
+                bool slackClean = exact;
+                for (size_t i = liveBytes; slackClean && i < oldBytes; ++i)
+                    if (dst[i] == 0xDD) slackClean = false;
+                Check(exact && slackClean && s_par.frees.load() == 1 && s_par.alignBad.load() == 0,
+                      "lumen parallel realloc: >8 MiB grow copies exact live bytes in parallel, skips dead slack, quantizes ArrayMax, frees old buffer");
+                if (arr.data) mockRealloc(arr.data, 0, 8);
+            }
+
+            // 2. Multi-size stress test (both policy on & off, exact chunk multiples & odd remainders, small 64 KiB chunks).
+            {
+                StreamChurnTestParallelAlloc(mockQuantize, mockRealloc, 512ull * 1024ull, 64ull * 1024ull);
+                const int32_t sizes[] = {6554, 8192, 16383, 16384, 16385, 32771, 65537};
+                bool stressOk = true;
+                for (int pass = 0; pass < 2 && stressOk; ++pass) {
+                    SetLumenKeepCapacityEnabled(pass == 0);
+                    for (int32_t n : sizes) {
+                        const int32_t oMax = n;
+                        const size_t bytes = static_cast<size_t>(n) * 80;
+                        auto* const buf = static_cast<uint8_t*>(mockRealloc(nullptr, bytes, 8));
+                        for (size_t i = 0; i < bytes; ++i) buf[i] = patternByte(i + static_cast<uint64_t>(n));
+                        FakeTArray arr{buf, n + 1, oMax};
+                        const uint64_t before = LumenGrowParallelCount();
+                        reinterpret_cast<GrowFn>(sc.growHook)(&arr, n);
+                        if (LumenGrowParallelCount() != before + 1 || !arr.data || arr.data == buf || arr.num != n + 1 || arr.max <= oMax) {
+                            stressOk = false;
+                            if (arr.data && arr.data != buf) mockRealloc(arr.data, 0, 8);
+                            break;
+                        }
+                        const auto* const dst = static_cast<const uint8_t*>(arr.data);
+                        for (size_t i = 0; i < bytes; ++i) {
+                            if (dst[i] != patternByte(i + static_cast<uint64_t>(n))) { stressOk = false; break; }
+                        }
+                        mockRealloc(arr.data, 0, 8);
+                        if (!stressOk) break;
+                    }
+                }
+                Check(stressOk && s_par.allocs.load() == s_par.frees.load() && s_par.alignBad.load() == 0,
+                      "lumen parallel realloc: stress test (14 varied sizes, odd remainders, policy on/off) 100% byte-exact with zero leaks");
+            }
+
+            // 3. Threshold boundary (< minBytes) and allocation-failure fallback cleanly invoke stock FakeResizeGrow.
+            {
+                StreamChurnTestParallelAlloc(mockQuantize, mockRealloc, 8ull * 1024ull * 1024ull, 256ull * 1024ull);
+                SetLumenKeepCapacityEnabled(true);
+                const int32_t smallN = 10000;  // 800 KB < 8 MiB
+                auto* const smallBuf = static_cast<uint8_t*>(mockRealloc(nullptr, static_cast<size_t>(smallN) * 80, 8));
+                FakeTArray smallArr{smallBuf, smallN + 1, smallN};
+                const uint64_t parBefore = LumenGrowParallelCount();
+                g_fakeGrowOldNum = -1;
+                reinterpret_cast<GrowFn>(sc.growHook)(&smallArr, smallN);
+                Check(LumenGrowParallelCount() == parBefore && g_fakeGrowOldNum == smallN && smallArr.data == smallBuf,
+                      "lumen parallel realloc: below 8 MiB threshold takes stock path unchanged");
+                mockRealloc(smallBuf, 0, 8);
+
+                const int32_t bigN = 120000;  // 9.6 MiB >= 8 MiB
+                auto* const bigBuf = static_cast<uint8_t*>(mockRealloc(nullptr, static_cast<size_t>(bigN) * 80, 8));
+                const int freesBefore = s_par.frees.load();
+                s_par.failNext = true;
+                g_fakeGrowOldNum = -1;
+                FakeTArray failArr{bigBuf, bigN + 1, bigN};
+                reinterpret_cast<GrowFn>(sc.growHook)(&failArr, bigN);
+                Check(LumenGrowParallelCount() == parBefore && g_fakeGrowOldNum == bigN && failArr.data == bigBuf &&
+                          failArr.num == bigN + 1 && s_par.frees.load() == freesBefore,
+                      "lumen parallel realloc: allocation failure falls back cleanly to stock ResizeGrow without freeing old buffer");
+                mockRealloc(bigBuf, 0, 8);
+            }
+
+            // 4. Async old-buffer free for large grows (bounded 2-slot pool + sync fallback when full or MemoryRelief off).
+            {
+                struct AsyncFreeState {
+                    std::atomic<int> allocs{0}, frees{0}, blocked{0};
+                    std::atomic<bool> holdFree{false};
+                    DWORD mainTid = 0;
+                };
+                static AsyncFreeState s_af{};
+                s_af.allocs = 0;
+                s_af.frees = 0;
+                s_af.blocked = 0;
+                s_af.holdFree = false;
+                s_af.mainTid = GetCurrentThreadId();
+                auto mockAsyncRealloc = [](void* ptr, size_t count, uint32_t align) -> void* {
+                    if (count == 0) {
+                        if (ptr) {
+                            if (s_af.holdFree.load(std::memory_order_acquire) && GetCurrentThreadId() != s_af.mainTid) {
+                                s_af.blocked.fetch_add(1, std::memory_order_acq_rel);
+                                for (int t = 0; t < 2000 && s_af.holdFree.load(std::memory_order_acquire); ++t) Sleep(1);
+                                s_af.blocked.fetch_sub(1, std::memory_order_release);
+                            }
+                            s_af.frees.fetch_add(1, std::memory_order_relaxed);
+                            _aligned_free(ptr);
+                        }
+                        return nullptr;
+                    }
+                    void* const p = _aligned_malloc(count, align < 16 ? 16 : align);
+                    if (p) {
+                        memset(p, 0, count);
+                        s_af.allocs.fetch_add(1, std::memory_order_relaxed);
+                    }
+                    return p;
+                };
+
+                StreamChurnTestParallelAlloc(mockQuantize, mockAsyncRealloc, 8ull * 1024ull * 1024ull, 256ull * 1024ull);
+                StreamChurnTestAsyncFree(true, 8ull * 1024ull * 1024ull);
+                SetLumenKeepCapacityEnabled(true);
+
+                // 4a. Normal async free completes cleanly
+                const int32_t n = 120000;  // 9.6 MiB >= 8 MiB test threshold
+                const uint64_t af0 = LumenGrowAsyncFreeCount();
+                auto* b0 = static_cast<uint8_t*>(mockAsyncRealloc(nullptr, static_cast<size_t>(n) * 80, 8));
+                FakeTArray a0{b0, n + 1, n};
+                reinterpret_cast<GrowFn>(sc.growHook)(&a0, n);
+                StreamChurnWaitAsyncFrees();
+                const uint64_t af1 = LumenGrowAsyncFreeCount();
+                if (a0.data) mockAsyncRealloc(a0.data, 0, 8);
+                Check(af1 == af0 + 1 && s_af.allocs.load() == s_af.frees.load(),
+                      "lumen parallel realloc: async old-buffer free completes with zero leaks");
+
+                // 4b. Bounded 2-slot fallback: fill both slots on worker threads, 3rd grow falls back synchronously on main thread
+                s_af.holdFree.store(true, std::memory_order_release);
+                const uint64_t fb0 = LumenGrowAsyncFallbackCount();
+                auto* b1 = static_cast<uint8_t*>(mockAsyncRealloc(nullptr, static_cast<size_t>(n) * 80, 8));
+                auto* b2 = static_cast<uint8_t*>(mockAsyncRealloc(nullptr, static_cast<size_t>(n) * 80, 8));
+                auto* b3 = static_cast<uint8_t*>(mockAsyncRealloc(nullptr, static_cast<size_t>(n) * 80, 8));
+                FakeTArray a1{b1, n + 1, n}, a2{b2, n + 1, n}, a3{b3, n + 1, n};
+                reinterpret_cast<GrowFn>(sc.growHook)(&a1, n);
+                reinterpret_cast<GrowFn>(sc.growHook)(&a2, n);
+                for (int t = 0; t < 500 && s_af.blocked.load(std::memory_order_acquire) < 2; ++t) Sleep(1);
+                const int blockedNow = s_af.blocked.load(std::memory_order_acquire);
+                reinterpret_cast<GrowFn>(sc.growHook)(&a3, n);
+                const uint64_t fb1 = LumenGrowAsyncFallbackCount();
+                s_af.holdFree.store(false, std::memory_order_release);
+                StreamChurnWaitAsyncFrees();
+                if (a1.data) mockAsyncRealloc(a1.data, 0, 8);
+                if (a2.data) mockAsyncRealloc(a2.data, 0, 8);
+                if (a3.data) mockAsyncRealloc(a3.data, 0, 8);
+                Check(blockedNow == 2 && fb1 == fb0 + 1 && s_af.allocs.load() == s_af.frees.load(),
+                      "lumen parallel realloc: bounded 2-slot async pool falls back synchronously when full with zero leaks");
+
+                // 4c. MemoryRelief / LumenKeepArrayCapacity off -> stays synchronous
+                SetLumenKeepCapacityEnabled(false);
+                const uint64_t afOff0 = LumenGrowAsyncFreeCount();
+                auto* b4 = static_cast<uint8_t*>(mockAsyncRealloc(nullptr, static_cast<size_t>(n) * 80, 8));
+                FakeTArray a4{b4, n + 1, n};
+                reinterpret_cast<GrowFn>(sc.growHook)(&a4, n);
+                const uint64_t afOff1 = LumenGrowAsyncFreeCount();
+                if (a4.data) mockAsyncRealloc(a4.data, 0, 8);
+                Check(afOff1 == afOff0 && s_af.allocs.load() == s_af.frees.load(),
+                      "lumen parallel realloc: async free disabled cleanly when LumenKeepArrayCapacity/MemoryRelief is off");
+
+                StreamChurnTestAsyncFree(false, 0);
+            }
+
+            StreamChurnTestParallelAlloc(nullptr, nullptr, 0, 0);
+            SetLumenKeepCapacityEnabled(true);
+            LumenGrowTestSetPeak(400000);
         }
 
         SetUploadMemoryKeep(true, 3600, 64, 0);
@@ -7759,6 +8041,31 @@ int wmain(int argc, wchar_t** argv)
         SetGpuSceneKeepCapacityEnabled(true);
         resize(nullptr, &primitives, 96u << 20, gs.name[1]);
         Check(g_fakeResizeBytes == 128u << 20, "gpuscene on: a grow past 1/8 of the session's largest goes straight to it");
+        // PrimitiveData (kind == 1) two-part hysteresis: hold when need*4 >= cap, else shrink to 2*need.
+        // Note: session peak g_gsLargest[1] is already 128 MiB from above.
+        {
+            void* p2 = nullptr;
+            constexpr uint32_t kMB128 = 128u << 20, kMB64 = 64u << 20, kMB32 = 32u << 20, kMB16 = 16u << 20, kMB2 = 2u << 20, kMB4 = 4u << 20;
+            resize(nullptr, &p2, kMB128, gs.name[1]);
+            p2 = &p2;
+            // Row 1: 128 MB cap, need drops to 32 MB (exact 1/4) -> HELD at 128 MB (0 reallocs).
+            resize(nullptr, &p2, kMB32, gs.name[1]);
+            const bool row1Hold = g_fakeResizeBytes == kMB128;
+            resize(nullptr, &p2, kMB64, gs.name[1]);
+            const bool row1Stay = g_fakeResizeBytes == kMB128;
+            // Row 3: 128 MB cap, need drops to 16 MB (1/8) -> shrinks ONCE to 2*need = 32 MB, then 32 <-> 16 stays at 32 MB!
+            resize(nullptr, &p2, kMB16, gs.name[1]);
+            const bool row3Shrink = g_fakeResizeBytes == kMB32;
+            resize(nullptr, &p2, kMB32, gs.name[1]);
+            const bool row3NoGrow = g_fakeResizeBytes == kMB32;
+            resize(nullptr, &p2, kMB16, gs.name[1]);
+            const bool row3Hold = g_fakeResizeBytes == kMB32;
+            // Row 4: interior steady 2 MB -> shrinks to 2*need = 4 MB.
+            resize(nullptr, &p2, kMB2, gs.name[1]);
+            const bool row4Interior = g_fakeResizeBytes == kMB4;
+            Check(row1Hold && row1Stay && row3Shrink && row3NoGrow && row3Hold && row4Interior,
+                  "gpuscene on: PrimitiveData holds at 1/4 cap and shrinks to 2*need below 1/4 (zero oscillation)");
+        }
         void* payload = &payload;
         resize(nullptr, &payload, 4096, gs.name[2]);
         resize(nullptr, &payload, 16384, gs.name[2]);
@@ -9525,6 +9832,34 @@ int wmain(int argc, wchar_t** argv)
             DeleteCriticalSection(Lock());
         }
     }
+    LumenRemoveFastRun(game);       // LumenRemoveFast: differential tests + fused Consolidate + install + coexistence
+    LumenAddFastRun(game);          // LumenAddFast: unmerged ISM Add-Pass + FSpanAllocator::Allocate + Consolidate diff + install
+    DxrPutBackRun(game);            // DxrAltarPutBack: discovery, zero overlap, unit & stub tests
+    AsyncWorkNoBusyWaitRun(game);   // AsyncWorkNoBusyWait: discovery + IQueuedWork ABI unit tests + install
+    DxrPutBackVerifyInstall(game);  // DxrAltarPutBack: verify scope & dequeue patches after install
+    NaniteFaceGenVtCacheRun(game);  // NaniteRtFixes, VtFileCacheSize, LegacyFaceGenSkip, GcPrepAhead ramp
+    PhysicsPreDrainRun(game);       // PhysicsPreSwapDrain
+    VtLockedIoRun(game);            // VtLockedIoPriority
+    StreamingHeadroomRun(game);     // CellBuffer headroom + RowPreload interleave & InstanceSceneData VRAM dwell
+    NavLinkGcIoFlushRun(game);      // NavLinkFast, Adaptive GC Purge + SoftGC, IoCellFlush
+    GcLumenClothRun(game);          // GcPrepAhead delayed drain, Lumen parallel + large list, ClothDefer anti-stack
+    AuditFlowSliceRun(game);        // Hardening + GC backlog drain + native cell flow 3ms slicing
+    FlowSessionGuardRun(game);      // FlowSessionGuard crash fix
+    PreloadCompleteFastRun(game);   // PreloadCompleteFast UVAltarPreloadSubsystem optimization
+    VtGatherPsoRun(game);           // VtGatherParallel + PsoDriverWarm
+    nav_pair_tick_oscache::Run(game);    // NavLayersFast, PairingSyncFast, TickQueuePrefetch, OsPageCache
+    lumen_arena_binned2::Run(game);      // Lumen zero-copy arena + Binned2 OOM repair & Site 1 unlock
+    bodies_claim_partition::Run();       // static_bodies ClaimThrough + body_spread linear stable partition
+    oscache_bucketing::Run(game);        // Provenance-safe OsPageCache bucketing + 64 KiB floor + Binned2 Site 2
+    chaos_push_keep::Run(game);          // ChaosPushKeep bounded push-array capacity retention
+    pso_first_bind_warm::Run(game);      // PsoFirstBindWarm native D3D12 scratch-list pre-materialization
+    engine_thread_caches::Run(game);     // EngineThreadCaches
+    rt_upload_spare::Run(game);          // RT InstanceUploadBuffer + Upload Pool Spare-Ahead
+    control_rig_init::Run(game);         // ControlRigInitFast (CacheBones + ResolveFunctions + ForceSingleThread)
+    AnimDeferGcRigRun(game);             // Anim-Eval deferral + GC drain + RigImportTemplate pre-counts
+    RunGcDeferCoherenceTests();          // GC defer state + fail-closed clock + 15 ms pre-admission wall-clock
+    RunRollbackHardeningTests();         // Verified rollback + RtlDeleteFunctionTable-gated free across legacy installers
+    RunLoadFastAndHardeningTests(game);  // Rollback, unwind, Stage-B weak-identity, LoadFast & PSO loading burst hardening
     rtb::RtBatchSelfTest(game);     // RayTracingBuildBatch (last: it patches a call other searches might read)
     // obseparity review S2: no fix's search or install met a [hook] case on the clean exe (only the hook test's own)
     Check(ForeignHooksMet() == hooks_test::g_hooksAfterRun, "hooks: zero [hook] lines from the other fixes' searches and writes the self-test runs, on the clean exe");

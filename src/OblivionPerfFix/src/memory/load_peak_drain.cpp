@@ -46,6 +46,7 @@
 // Needs UploadMemoryKeep (its per-frame clean-up counter; and UploadPagePreGrow's probe, installed with either key, for the "no
 // page made" time): without UploadMemoryKeep neither key installs the probe and the repeat stops after the first frame.
 #include "common.h"
+#include "../core/rollback_safe.h"
 
 #include <atomic>
 #include <cstring>
@@ -185,6 +186,11 @@ bool InstallLoadPeakDrain(bool beforeGameCode)
     if (!beforeGameCode) return Fail("only installed while the game starts");
     uint8_t* const stub = AllocNearGame(96);
     if (!stub) return Fail("no free memory near the game's code");
+    const int64_t rel = stub - (g.call + 5);
+    if (rel != static_cast<int32_t>(rel)) {
+        FreeOwnCode(stub);
+        return Fail("the stub is out of reach");
+    }
     // stub: sub rsp,28h; call [rip+del]; call [rip+repeat]; add rsp,28h; test al,al; jz done; mov rax,[rip+guard]; mov [rsp],rax;
     // done: ret; then the three 8-byte slots
     uint8_t s[] = {
@@ -210,15 +216,14 @@ bool InstallLoadPeakDrain(bool beforeGameCode)
     memcpy(stub, s, sizeof s);
     void* const slots[3] = {g.del, reinterpret_cast<void*>(&LoadPeakDrainRepeat), g.guard};
     memcpy(stub + kSlots, slots, sizeof slots);
-    DWORD old;
-    if (!VirtualProtect(stub, 96, PAGE_EXECUTE_READ, &old)) return Fail("could not make the stub executable");
-    FlushInstructionCache(GetCurrentProcess(), stub, 96);
-    const int64_t rel = stub - (g.call + 5);
-    if (rel != static_cast<int32_t>(rel)) return Fail("the stub is out of reach");
+    if (!rollback::SealExecMemoryOrFree(stub, 96, "loaddrain")) return Fail("could not make the stub executable");
     uint8_t patch[5] = {0xE8, 0, 0, 0, 0};
     const int32_t rel32 = static_cast<int32_t>(rel);
     memcpy(patch + 1, &rel32, 4);
-    if (!WriteCode(g.call, patch)) return Fail("could not patch the call");
+    const rollback::PatchSite site = rollback::PatchSite::MakeCode(g.call, patch, sizeof patch);
+    const rollback::RollbackOutcome ro = rollback::ApplyPatchTransaction(
+        std::span<const rollback::PatchSite>(&site, 1), stub, {}, /*liveExposed=*/!beforeGameCode, "loaddrain");
+    if (!ro.applied) return Fail("could not patch the call");
     g_stub = stub;
     g_installed = true;
     const GameModule& gm = Game();

@@ -42,6 +42,7 @@
 // preparation's, insert = CellBufferPacedEvict's), exactly three request calls in the grid change, the grid change's no-shift
 // branch (load flags, bBackgroundCellLoads, its loading test).
 #include "common.h"
+#include "../core/rollback_safe.h"
 
 #include <atomic>
 #include <cstring>
@@ -287,6 +288,17 @@ void RowPreloadGridCall(uint8_t* tes, bool shifted)
     g.sinceShift = 0;
 }
 
+// cell_buffer.cpp's grid hook, before Trim: pure read-only check whether RowPreload has a ready next-row cell to load this frame.
+bool RowPreloadCanStep(const uint8_t* tes)
+{
+    if (!g.installed || !tes) return false;
+    if (!g.mode.load(std::memory_order_relaxed)) return false;
+    if (!g.nReq) return false;
+    if (g.sinceShift < kSettleFrames) return false;  // RowPreloadOtStep increments sinceShift before testing <= kSettleFrames
+    if (g.gt.load(std::memory_order_relaxed) != 1) return false;
+    return true;
+}
+
 // cell_buffer.cpp's grid hook, after the per-frame grid-change call that runs the paced unload (OT, no shift in this frame).
 // busy: this frame shifted the grid at the other call or unloaded a cell; tailFree: CellBufferPacedEvict's free spare slots.
 void RowPreloadOtStep(uint8_t* tes, bool busy, uint32_t tailFree)
@@ -424,13 +436,26 @@ bool InstallRowPreload(bool beforeGameCode)
         Log("[rowpreload] RowPreload: no free memory near the game's code, not installed");
         return false;
     }
+    rollback::PatchSite sites[3]{};
+    for (int i = 0; i < 3; ++i) {
+        const int64_t rel = mem - (rs.calls[i] + 5);
+        if (rel != static_cast<int32_t>(rel)) {
+            FreeOwnCode(mem);
+            Log("[rowpreload] RowPreload: the stub is out of reach, not installed");
+            return false;
+        }
+        uint8_t code[5] = {0xE8};
+        const int32_t r32 = static_cast<int32_t>(rel);
+        memcpy(code + 1, &r32, 4);
+        sites[i] = rollback::PatchSite::MakeCode(rs.calls[i], code, sizeof code);
+    }
     const uint8_t jmpAbs[6] = {0xFF, 0x25, 0, 0, 0, 0};
     void* const hook = reinterpret_cast<void*>(&RequestHook);
     memcpy(mem, jmpAbs, 6);
     memcpy(mem + 6, &hook, 8);
-    DWORD old;
-    VirtualProtect(mem, 4096, PAGE_EXECUTE_READ, &old);
-    FlushInstructionCache(GetCurrentProcess(), mem, 4096);
+    if (!rollback::SealExecMemoryOrFree(mem, 4096, "rowpreload")) {
+        return false;
+    }
     g.s.stub = rs.stub;
     g.s.lookup = reinterpret_cast<LookupFn>(rs.lookup);
     g.s.isInterior = reinterpret_cast<CellFn>(rs.isInterior);
@@ -443,24 +468,16 @@ bool InstallRowPreload(bool beforeGameCode)
     g.s.flagsSlot = reinterpret_cast<uint64_t*>(rs.flagsSlot);
     g.s.grids = reinterpret_cast<const uint32_t*>(rs.grids);
     g.stubOrig = reinterpret_cast<StubFn>(rs.stub);
-    for (int i = 0; i < 3; ++i) {
-        const int64_t rel = mem - (rs.calls[i] + 5);
-        if (rel != static_cast<int32_t>(rel)) {
-            Log("[rowpreload] RowPreload: the stub is out of reach, not installed");
-            return false;
+    const rollback::RollbackOutcome outcome = rollback::ApplyPatchTransaction(
+        std::span<const rollback::PatchSite>(sites, 3), mem, {}, /*liveExposed=*/false, "rowpreload");
+    if (!outcome.applied) {
+        if (outcome.canClearOriginals) {
+            g.stubOrig = nullptr;
         }
+        Log("[rowpreload] RowPreload: could not patch request call %zu (not installed)", outcome.failedSite);
+        return false;
     }
-    for (int i = 0; i < 3; ++i) {
-        uint8_t code[5] = {0xE8};
-        const int32_t r32 = static_cast<int32_t>(mem - (rs.calls[i] + 5));
-        memcpy(code + 1, &r32, 4);
-        if (!WriteCode(rs.calls[i], std::span<const uint8_t>(code, 5))) {
-            // undo what was written (the stub forwards to the game's request, so a partial state is still stock)
-            Log("[rowpreload] RowPreload: could not patch request call %d (the stub forwards: behaviour unchanged)", i);
-            return false;
-        }
-        g.s.calls[i] = rs.calls[i];
-    }
+    for (int i = 0; i < 3; ++i) g.s.calls[i] = rs.calls[i];
     g.installed = true;
     Log("[rowpreload] RowPreload installed (request stub exe+0x%llX, calls exe+0x%llX / 0x%llX / 0x%llX, cell load exe+0x%llX, "
         "buffer insert exe+0x%llX)",
