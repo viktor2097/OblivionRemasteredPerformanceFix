@@ -71,7 +71,7 @@ Measured at **4K (3840×2160) · All Max (Ultra) · Hardware Lumen · DLSS Perfo
 
 ### 3. Optional Distant LOD Pop-In Fix (`HlodGapFill=1`)
 
-![HlodGapFill Before vs After — Lake Rumare Ruins & New Sheoth Crystals](docs/images/hlod_gap_fill_before_after.jpg)
+![HlodGapFill Before vs After — Lake Rumare & Kvatch Ayleid Ruins](docs/images/hlod_gap_fill_before_after.jpg)
 
 - **What it fixes:** UE5's World Partition only loads full gameplay cells (`MainGrid`) out to 128 m and relies on `HLOD0` out to 768 m, but thousands of exterior meshes (buildings, ruins, arches, bridges, glowing rune stones, obelisks, docks, fences, boardwalks, cliffs) were never baked into `HLOD0` — causing them to pop into existence at 128 m.
 - **How it works:** On first visit to any World Partition map (Cyrodiil, Shivering Isles, or modded maps), a low-priority background thread reads cooked `.utoc`/`.ucas` packages directly using the game's own Oodle decompressor, diffs missing solid geometry against existing HLODs (filtering out foliage, alpha cards, clutter, and quest-dependent/destructible actors), and saves a small per-map cache (`OblivionPerfFix-hlodgap-<Map>.bin`, ~16 ms reload thereafter). At runtime, it attaches lightweight, collision-free, non-ticking Instanced Static Meshes (`768 m` for landmarks, `320 m` shadow-free for clean smaller details) that hide automatically the exact frame the real 128 m cell loads in — zero extra ticking actors, zero z-fighting, and near-zero measured FPS impact.
