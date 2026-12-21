@@ -657,6 +657,7 @@ static uint64_t HashWords(uint64_t seed, const void* data, size_t bytes)
 #include "selftest_chaos_push_keep.h"    // ChaosPushKeep bounded push-array capacity retention
 #include "selftest_pso_first_bind_warm.h"     // PsoFirstBindWarm native D3D12 scratch-list pre-materialization
 #include "selftest_d3d_scache.h"              // D3dShaderCacheFast (NoCompress + AsyncFlush)
+#include "selftest_core_v2.h"                 // Stage 1 core C++20 foundation (util/pattern/detour/ue_reflect)
 #include "selftest_pso_wait.h"                // PsoWaitNoSpin (FD3D12PipelineState::InternalGetPipelineState)
 #include "selftest_engine_thread_caches.h"    // EngineThreadCaches (OblivionThread + Reserve Workers + FD3D12Thread)
 #include "selftest_rt_upload_spare.h"    // RT InstanceUploadBuffer stepped growth + upload pool spare-ahead
@@ -9857,6 +9858,7 @@ int wmain(int argc, wchar_t** argv)
     pso_first_bind_warm::Run(game);      // PsoFirstBindWarm native D3D12 scratch-list pre-materialization
     d3d_scache_fast::Run();              // D3dShaderCacheFast (NoCompress + AsyncFlush)
     pso_wait_fix::Run(game);             // PsoWaitNoSpin (FD3D12PipelineState off-lock wait + reserve handoff)
+    selftest_core_v2::Run(game);         // Stage 1 core C++20 foundation (util/pattern/detour/ue_reflect)
     engine_thread_caches::Run(game);     // EngineThreadCaches
     rt_upload_spare::Run(game);          // RT InstanceUploadBuffer + Upload Pool Spare-Ahead
     control_rig_init::Run(game);         // ControlRigInitFast (CacheBones + ResolveFunctions + ForceSingleThread)
