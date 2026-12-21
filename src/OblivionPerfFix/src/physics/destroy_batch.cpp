@@ -1,46 +1,8 @@
-// PhysicsDestroyBatch (worker physwait 2026-10-22, reviewed twice; public since 1.1.9, worker destroyic 2026-10-23):
-// the physics step's destruction of removed bodies made shorter, with the same physics state afterwards.
-//
-// Where the time goes (IC stone bridge, PhysWaitProbe, 2026-10-22): when World Partition unloads a cell, its big
-// instanced-mesh components (rocks, trees, ~1,000-2,500 instance bodies each) are unregistered one per frame; each body's
-// removal reaches the physics side twice: the push's UnregisterObject command (disable, ~1.8 us) and, at the end of that
-// step, FPBDRigidsSolver::DestroyPendingProxies_Internal (exe+0x1A27840, called by AdvanceSolverBy at exe+0x1A209F8):
-// per proxy Evolution->DestroyParticle (inlined: unique index, acceleration queues, DisconnectConstraints,
-// DestroyTransientConstraints, IslandManager.RemoveParticle, Particles.DestroyParticle = SOA removal + UpdateViews) and
-// `delete Proxy`. 3.4 us per body: the proxy's deleting destructor (exe+0x1A653E0: the game-thread particle, its shapes,
-// the physics object, IPhysicsProxyBase's RemoveDirtyProxy) 1.44 us, the SOA removal 0.97 us of which UpdateViews ~0.35 us.
-// The game thread waits for it in TG_EndPhysics: 4-9 ms in each of ~8 frames at the bridge (31 % of the flight's
-// EndPhysics waits over calm, 47-58 % at the bridge).
-//
-// What it changes (both parts only inside DestroyPendingProxies, only when >= PhysicsDestroyBatchMin bodies are pending):
-//  1 (parallel deletes): the loop's `delete Info.Proxy` (exe+0x1A27C0B: mov rax,[rcx]; mov edx,r12d; call [rax+8])
-//    hands the proxy to a helper thread instead; the step's thread continues with the next body; before
-//    DestroyPendingProxies returns (and so before the step completes) every handed-over proxy is deleted. Why the
-//    result is the same: the proxy is unreachable at that point (UnregisterObject cleared the game thread's pointers and
-//    removed it from the dirty set; the command cleared its handle; stock deletes it right here), and nothing the loop
-//    does afterwards can touch it (stock would read freed memory otherwise). The destructor touches only the proxy's own
-//    members (game-thread particle and shapes, the physics object, the timestamp's thread-safe shared pointer, the
-//    geometry's thread-safe reference counts) and, in IPhysicsProxyBase's destructor, the dirty set's Remove under the
-//    game's dirty-proxy SRW lock (solver+0x128, taken by stock on the step thread the same way), which returns at once
-//    when the proxy's DirtyIdx (+0x18) is INDEX_NONE (checked before handing over; else stock). Only the order and the
-//    thread of the memory frees differ (heap addresses, as in stock from run to run). The game thread may be running
-//    TG_DuringPhysics meanwhile (it can add dirty proxies under that same lock), so the lock is what makes the
-//    dirty-set access safe, for the helper exactly as for the stock deletes on the step thread; everything else a
-//    delete touches is the proxy's own. One batch at a time (a busy flag): a second solver stepping at the same moment
-//    deletes inline as stock.
-//  2 (one UpdateViews): Particles.DestroyParticle ends with UpdateViews (exe+0x18FA1AF, call exe+0x178D500), which
-//    rebuilds the SOA's ~10 particle views from its arrays. Inside DestroyPendingProxies' loop nothing reads a view (the
-//    loop's other calls work on handles, maps and constraint lists; checked in the UE 5.3 source and this exe), so the
-//    calls are skipped there and the game's UpdateViews runs once after the loop, on the final arrays: the same views.
-//    Only when no geometry-collection or cluster-union proxies are pending (their clean-up after the loop may read
-//    views) and only on the calling thread inside the call (thread-local, so concurrent solvers are independent).
-// Live: 0 = off (not installed), 1 = parallel deletes, 2 = one UpdateViews, 3 = both, 4 = installed but off (for A/B in
-// one game); installed at start-up when != 0; other values are treated as 4. Sites and the solver / proxy offsets by
-// byte pattern (build 19115871 addresses in the comments); a mismatch leaves it off with a log line. The helper thread
-// only with at least ParallelMinProcessors (8) usable logical processors and WaitOnAddress (looked up at run time, so the
-// DLL still imports only KERNEL32); otherwise only the one-UpdateViews part acts.
+// PhysicsDestroyBatch: parallelizes proxy deletion and coalesces SOAs::DestroyParticle UpdateViews inside DestroyPendingProxies_Internal.
 #include "common.h"
+#include "detour.h"
 #include "rollback_safe.h"
+#include "util.h"
 
 #include <intrin.h>
 
@@ -137,27 +99,16 @@ struct State {
     // more than 1 ms for an in-flight helper delete, the parallel deletes stay off for the session
     std::atomic<int> stalls{0};
     std::atomic<bool> deletesDisabled{false};
-    int64_t freq = 1;
 } g;
 
-thread_local bool tl_inBatch = false;   // this thread owns the open batch (inside the wrapper)
+thread_local bool tl_inBatch = false;
 thread_local bool tl_deferViews = false;
 thread_local void* tl_soas = nullptr;
 thread_local uint32_t tl_skippedViews = 0;
 thread_local uint32_t tl_handed = 0;
 
-int64_t Qpc()
-{
-    LARGE_INTEGER t;
-    QueryPerformanceCounter(&t);
-    return t.QuadPart;
-}
-
-void Max(std::atomic<uint64_t>& m, uint64_t v)
-{
-    uint64_t cur = m.load(std::memory_order_relaxed);
-    while (v > cur && !m.compare_exchange_weak(cur, v, std::memory_order_relaxed)) {}
-}
+int64_t Qpc() { return static_cast<int64_t>(util::NowTicks()); }
+void Max(std::atomic<uint64_t>& m, uint64_t v) { util::AtomicMax(m, v); }
 
 void DeleteNow(void* proxy)
 {
@@ -181,7 +132,7 @@ void HelperDrain()
 {
     int spins = 0;
     int64_t idleSince = 0;
-    const int64_t spinTicks = g.freq / 30000;  // ~33 us of spinning (about 15 loop bodies) before sleeping
+    const int64_t spinTicks = util::QpcFreq() / 30000;  // ~33 us of spinning before sleeping
     for (;;) {
         uint64_t w = g.word.load(std::memory_order_acquire);
         if (w & kClosed) return;
@@ -347,10 +298,10 @@ void DestroyWrapper(uint8_t* solver)
         const uint64_t hw = static_cast<uint64_t>(Qpc() - th);
         helperWait = hw;
         Max(g.maxHelperWaitTicks, hw);
-        if (hw * 1000 > static_cast<uint64_t>(g.freq) && g.stalls.fetch_add(1, std::memory_order_relaxed) + 1 >= kMaxStalls &&
+        if (hw * 1000 > static_cast<uint64_t>(util::QpcFreq()) && g.stalls.fetch_add(1, std::memory_order_relaxed) + 1 >= kMaxStalls &&
             !g.deletesDisabled.exchange(true))
             Log("[destroybatch] the helper was not running when its last delete was needed (%d waits > 1 ms, last %.2f ms): "
-                "parallel deletes off for this session (one UpdateViews stays)", kMaxStalls, static_cast<double>(hw) * 1000.0 / static_cast<double>(g.freq));
+                "parallel deletes off for this session (one UpdateViews stays)", kMaxStalls, util::TicksToMs(hw));
         g.busy.store(false, std::memory_order_release);
     }
     const int64_t t1 = Qpc();
@@ -406,20 +357,16 @@ bool FindSites(const GameModule& game)
     return true;
 }
 
-// call rel32 to a stub (through a jmp in the slot near the game: absolute jump to the C++ stub)
 bool PrepareCallSite(uint8_t* site, size_t len, uint8_t* slot, void* stub, rollback::PatchSite* out)
 {
     if (len < 5 || len > 16) return false;
-    const uint8_t jmpAbs[6] = {0xFF, 0x25, 0, 0, 0, 0};
-    memcpy(slot, jmpAbs, 6);
-    memcpy(slot + 6, &stub, 8);
     const int64_t rel = slot - (site + 5);
-    if (rel != static_cast<int32_t>(rel)) return false;
+    if (!util::FitsRel32(rel)) return false;
+    x64::Emitter(slot, 16).jmpAbs(stub);
     uint8_t code[16];
     memset(code, 0x90, sizeof code);
     code[0] = 0xE8;
-    const int32_t rel32 = static_cast<int32_t>(rel);
-    memcpy(code + 1, &rel32, 4);
+    util::WriteUnaligned<int32_t>(code + 1, static_cast<int32_t>(rel));
     *out = rollback::PatchSite::MakeCode(site, code, len);
     return out->snapshotOk;
 }
@@ -464,9 +411,6 @@ bool InstallPhysicsDestroyBatch(bool beforeGameCode, int minProcessors)
     if (!beforeGameCode) return Fail("only installed while the game starts");
     const GameModule& game = Game();
     if (!FindSites(game)) return false;
-    LARGE_INTEGER f;
-    QueryPerformanceFrequency(&f);
-    g.freq = f.QuadPart ? f.QuadPart : 1;
     uint8_t* const region = AllocNearGame(64);
     if (!region) return Fail("no memory near the game's code");
     const int cpus = static_cast<int>(UsableLogicalProcessors());
@@ -512,30 +456,29 @@ void SetPhysicsDestroyBatch(int mode, int minPending)
 void LogPhysicsDestroyBatchStats()
 {
     if (!g.installed) return;
-    const double msPerTick = 1000.0 / static_cast<double>(g.freq);
     if (const uint64_t ob = g.offBatches.take()) {
         const uint64_t op = g.offParticles.take(), ot = g.offTicks.take();
         Log("[destroybatch] off (4) since last report: %llu batches, %llu pending bodies, %.1f ms (%.2f us per body, max %.2f ms)",
-            static_cast<unsigned long long>(ob), static_cast<unsigned long long>(op), static_cast<double>(ot) * msPerTick,
-            static_cast<double>(ot) * msPerTick * 1000.0 / static_cast<double>(op ? op : 1),
-            static_cast<double>(g.maxOffTicks.exchange(0)) * msPerTick);
+            static_cast<unsigned long long>(ob), static_cast<unsigned long long>(op), util::TicksToMs(ot),
+            util::TicksToUs(ot) / static_cast<double>(op ? op : 1), util::TicksToMs(g.maxOffTicks.exchange(0)));
     }
     const uint64_t b = g.batches.take();
     if (!b) return;
     const uint64_t p = g.particles.take(), wt = g.wrapTicks.take();
     Log("[destroybatch] on since last report: %llu pending bodies, %.2f us per body", static_cast<unsigned long long>(p),
-        static_cast<double>(wt) * msPerTick * 1000.0 / static_cast<double>(p ? p : 1));
+        util::TicksToUs(wt) / static_cast<double>(p ? p : 1));
     Log("[destroybatch] since last report: %llu batches, %llu proxies deleted by the helper, %llu inline, %llu batches while another "
         "was open; UpdateViews %llu skipped, %llu run after the loop; wrapper %.1f ms (max %.2f), of it %.1f ms after the loop "
         "(last deletes), longest wait for an in-flight helper delete %.2f ms; overlapping calls so far %llu%s",
         static_cast<unsigned long long>(b), static_cast<unsigned long long>(g.handed.take()), static_cast<unsigned long long>(g.inlineDel.take()),
         static_cast<unsigned long long>(g.busyInline.take()), static_cast<unsigned long long>(g.viewsSkipped.take()),
-        static_cast<unsigned long long>(g.viewsRun.take()), static_cast<double>(wt) * msPerTick,
-        static_cast<double>(g.maxWrapTicks.exchange(0)) * msPerTick, static_cast<double>(g.waitTicks.take()) * msPerTick,
-        static_cast<double>(g.maxHelperWaitTicks.exchange(0)) * msPerTick, static_cast<unsigned long long>(g.overlaps.v.load()),
+        static_cast<unsigned long long>(g.viewsRun.take()), util::TicksToMs(wt),
+        util::TicksToMs(g.maxWrapTicks.exchange(0)), util::TicksToMs(g.waitTicks.take()),
+        util::TicksToMs(g.maxHelperWaitTicks.exchange(0)), static_cast<unsigned long long>(g.overlaps.v.load()),
         g.deletesDisabled.load() ? "; parallel deletes off (helper stalls)" : "");
 }
 
+#ifdef OPF_SELFTEST
 // ---- self-test (tests/selftest_destroybatch.h) ----
 bool PhysicsDestroyBatchTestSites(const GameModule& game)
 {
@@ -555,6 +498,7 @@ std::atomic<int> s_fakeViews{0};
 std::atomic<long> s_doubles{0}, s_late{0};
 thread_local std::vector<FakeProxy>* tl_fakes = nullptr;
 thread_local int tl_gapMs = 0;  // the fake loop sleeps between bodies (the helper then takes its sleep path)
+thread_local int tl_spinIters = 20;
 void* FakeDelete(void* p, uint32_t)
 {
     auto* f = static_cast<FakeProxy*>(p);
@@ -567,7 +511,7 @@ void FakeViews(void*) { s_fakeViews.fetch_add(1); }
 void FakeDestroy(uint8_t*)
 {
     for (auto& f : *tl_fakes) {
-        for (volatile int k = 0; k < 20; ++k) {}
+        for (volatile int k = 0; k < tl_spinIters; ++k) {}
         if (tl_gapMs) Sleep(static_cast<DWORD>(tl_gapMs));
         ViewsStub(reinterpret_cast<void*>(0x1234));
         DeleteStub(&f);
@@ -741,18 +685,22 @@ const char* PhysicsDestroyBatchTestPaths()
         tl_gapMs = 0;
         if (!AllOnce(list) || s_doubles.load() || s_late.load() || g.handed.take() != 60) return "destroy batch: loop with gaps (helper sleeping): not deleted exactly once";
     }
-    {  // stall guard: the last proxies' deletes take 3 ms, so the close waits for them (when the helper took them)
+    {  // stall guard: one near-tail proxy's delete takes 5 ms while the loop finishes the last fast ones, so the close waits > 1 ms
+        tl_spinIters = 2000;
         int batches = 0;
         while (!g.deletesDisabled.load() && batches < 40) {
-            std::vector<FakeProxy> list(40);
+            std::vector<FakeProxy> list(120);
             std::atomic<bool> retired{false};
             Prepare(list, &retired);
-            list.back().slowMs = 3;
-            list[list.size() - 2].slowMs = 3;
+            list[list.size() - 5].slowMs = 5;
             RunOne(&list, 0, 0, &retired);
             ++batches;
-            if (!AllOnce(list) || s_late.load()) return "destroy batch: stall-guard batches: not deleted exactly once before the wrapper returned";
+            if (!AllOnce(list) || s_late.load()) {
+                tl_spinIters = 20;
+                return "destroy batch: stall-guard batches: not deleted exactly once before the wrapper returned";
+            }
         }
+        tl_spinIters = 20;
         if (!g.deletesDisabled.load()) return "destroy batch: the stall guard did not switch the parallel deletes off";
         std::vector<FakeProxy> list(300);
         std::atomic<bool> retired{false};
@@ -763,4 +711,5 @@ const char* PhysicsDestroyBatchTestPaths()
     }
     return nullptr;
 }
+#endif
 }  // namespace opf

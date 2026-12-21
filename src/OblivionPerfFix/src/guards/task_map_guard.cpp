@@ -44,8 +44,7 @@
 // count for all five kinds, every call to the same assignment, whose bytes are checked; the two next-step blocks in one
 // function; with 2 copies every site of the first copy before every site of the second); else not installed, one log line.
 // Start-up only (before game code runs; nothing executes these sites then).
-#include "common.h"
-#include "rollback_safe.h"
+#include "guard_common.h"
 
 namespace opf {
 namespace {
@@ -102,21 +101,6 @@ bool Fail(const char* why)
 {
     Log("[taskguard] %s: TaskMapReadGuard not installed", why);
     return false;
-}
-
-void Put(uint8_t* out, size_t& n, std::initializer_list<uint8_t> bytes)
-{
-    for (const uint8_t b : bytes) out[n++] = b;
-}
-void Put32(uint8_t* out, size_t& n, uint32_t v)
-{
-    memcpy(out + n, &v, 4);
-    n += 4;
-}
-void Put64(uint8_t* out, size_t& n, uint64_t v)
-{
-    memcpy(out + n, &v, 8);
-    n += 8;
 }
 
 }  // namespace
@@ -202,12 +186,9 @@ void** TaskMapReplaceIfLive(void** slot, void* const* src, uint32_t site)
 // thunk for a retargeted call (rcx, rdx: the call's own arguments): mov r8d,site; jmp [rip+0]; dq fn (20 bytes)
 size_t TaskMapBuildCallThunk(uint8_t* out, uint32_t site, const void* fn)
 {
-    size_t n = 0;
-    Put(out, n, {0x41, 0xB8});
-    Put32(out, n, site);
-    Put(out, n, {0xFF, 0x25, 0x00, 0x00, 0x00, 0x00});
-    Put64(out, n, reinterpret_cast<uint64_t>(fn));
-    return n;
+    x64::Emitter em(out, 32);
+    em.bytes({0x41, 0xB8}).u32(site).jmpAbs(fn);
+    return em.size();
 }
 
 // stub for an inline block (kind 0 found, 1 next, 2 GetAt): the block's own register set-up (found / next: mov rsi,
@@ -216,26 +197,20 @@ size_t TaskMapBuildCallThunk(uint8_t* out, uint32_t site, const void* fn)
 // followed by mov rax,imm64 (no epilogue shape for the unwinder); rax is dead after every block.
 size_t TaskMapBuildBlockStub(uint8_t* out, int kind, uint32_t site, const void* fn, const void* back)
 {
-    size_t n = 0;
+    x64::Emitter em(out, 64);
     if (kind == 2) {
-        Put(out, n, {0x48, 0x8B, 0x5F, 0x28});  // mov rbx,[rdi+28h]
-        Put(out, n, {0x48, 0x83, 0xE3, 0xFE});  // and rbx,-2
-        Put(out, n, {0x49, 0x8B, 0xCE});        // mov rcx,r14
-        Put(out, n, {0x48, 0x8D, 0x53, 0x08});  // lea rdx,[rbx+8]
+        em.bytes({0x48, 0x8B, 0x5F, 0x28, 0x48, 0x83, 0xE3, 0xFE, 0x49, 0x8B, 0xCE, 0x48, 0x8D, 0x53, 0x08});
     } else {
-        Put(out, n, {0x48, 0x8B, 0x73, static_cast<uint8_t>(kind == 0 ? 0x30 : 0x28)});  // mov rsi,[rbx+disp]
-        Put(out, n, {0x48, 0x83, 0xE6, 0xFE});  // and rsi,-2
-        Put(out, n, {0x48, 0x8B, 0xCF});        // mov rcx,rdi
-        Put(out, n, {0x48, 0x8D, 0x56, 0x08});  // lea rdx,[rsi+8]
+        em.bytes({0x48, 0x8B, 0x73, static_cast<uint8_t>(kind == 0 ? 0x30 : 0x28), 0x48, 0x83, 0xE6, 0xFE, 0x48, 0x8B, 0xCF,
+                  0x48, 0x8D, 0x56, 0x08});
     }
-    Put(out, n, {0x41, 0xB8});  // mov r8d,site
-    Put32(out, n, site);
-    Put(out, n, {0xFF, 0x15, 0x0C, 0x00, 0x00, 0x00});  // call [rip+12] -> fn
-    Put(out, n, {0x48, 0xB8});                          // mov rax,back
-    Put64(out, n, reinterpret_cast<uint64_t>(back));
-    Put(out, n, {0xFF, 0xE0});  // jmp rax
-    Put64(out, n, reinterpret_cast<uint64_t>(fn));
-    return n;
+    em.bytes({0x41, 0xB8})
+        .u32(site)
+        .bytes({0xFF, 0x15, 0x0C, 0x00, 0x00, 0x00})
+        .movRax(reinterpret_cast<uint64_t>(back))
+        .bytes({0xFF, 0xE0})
+        .u64(reinterpret_cast<uint64_t>(fn));
+    return em.size();
 }
 
 bool TaskMapGuardDiscover(const GameModule& game, TaskMapGuardInfo* out)
@@ -396,6 +371,7 @@ bool InstallTaskMapReadGuard(bool beforeGameCode)
     return true;
 }
 
+#ifdef OPF_SELFTEST
 bool TaskMapGuardState(TaskMapGuardInfo* out, int64_t* skips)
 {
     if (out) *out = g_info;
@@ -424,6 +400,7 @@ rollback::RollbackOutcome TaskMapGuardTestRollback(std::span<const rollback::Pat
     g_assign = prev;
     return out;
 }
+#endif  // OPF_SELFTEST
 
 void LogTaskMapGuardStats()
 {

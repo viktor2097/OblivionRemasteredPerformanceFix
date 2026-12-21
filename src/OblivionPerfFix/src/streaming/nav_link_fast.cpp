@@ -9,7 +9,10 @@
 //     - Uses exact IEEE-754 Detour overlapSlabs math + the game's own getHeightFromDMesh & connectClusterLink
 //     - 100% byte-identical links, order, bmin/bmax, and cluster links on the exact same frame (verified by selftest).
 #include "common.h"
+#include "detour.h"
+#include "pattern.h"
 #include "rollback_safe.h"
+#include "util.h"
 
 #include <algorithm>
 #include <atomic>
@@ -203,10 +206,10 @@ std::atomic<uint64_t> s_coordsAdds{0}, s_coordsRemoves{0}, s_coordsRebuilds{0};
 std::atomic<uint64_t> s_finds{0}, s_findsFast{0}, s_polysScanned{0}, s_candidates{0};
 std::atomic<uint64_t> s_chunks{0}, s_chunkTicks{0}, s_chunkMax{0}, s_removes{0}, s_removeTicks{0}, s_removeMax{0};
 
-inline uint16_t U16(const uint8_t* p) { uint16_t v; memcpy(&v, p, 2); return v; }
-inline uint32_t U32(const uint8_t* p) { uint32_t v; memcpy(&v, p, 4); return v; }
-inline int32_t I32(const uint8_t* p) { int32_t v; memcpy(&v, p, 4); return v; }
-template <class T> inline T* Ptr(const uint8_t* p) { T* v; memcpy(&v, p, sizeof v); return v; }
+inline uint16_t U16(const uint8_t* p) { return util::ReadUnaligned<uint16_t>(p); }
+inline uint32_t U32(const uint8_t* p) { return util::ReadUnaligned<uint32_t>(p); }
+inline int32_t I32(const uint8_t* p) { return util::ReadUnaligned<int32_t>(p); }
+template <class T> inline T* Ptr(const uint8_t* p) { return util::ReadUnaligned<T*>(p); }
 
 // ---- O(1) hash index mirroring ARecastNavMesh::ActiveTileCoords (TArray<FIntPoint>) ----
 // Eliminates O(M*N) linear scans in AttachTiles (AddUnique) and DetachTiles (RemoveSwap + per-tile Shrink).
@@ -344,6 +347,7 @@ struct CoordsHashIndex {
         return true;
     }
 
+#ifdef OPF_SELFTEST
     // Convenience wrappers (for unit tests) that rebuild cleanly from authoritative array first.
     bool AddUnique(FIntPointArray* a, uint64_t key, CoordsGrowFn growFn)
     {
@@ -356,6 +360,7 @@ struct CoordsHashIndex {
         Rebuild(a);
         return RemoveAllSwapInBatch(a, key);
     }
+#endif
 };
 
 CoordsHashIndex& CoordsIndex()
@@ -475,29 +480,6 @@ void* DetachTilesHook(void* chunk, void* outResult, void* navMesh, uint8_t a4, u
         }
     }
     return ret;
-}
-
-uint64_t Now()
-{
-    LARGE_INTEGER t;
-    QueryPerformanceCounter(&t);
-    return static_cast<uint64_t>(t.QuadPart);
-}
-uint64_t Freq()
-{
-    static uint64_t f = 0;
-    if (!f) {
-        LARGE_INTEGER q;
-        QueryPerformanceFrequency(&q);
-        f = static_cast<uint64_t>(q.QuadPart);
-    }
-    return f;
-}
-double Ms(uint64_t ticks) { return static_cast<double>(ticks) * 1000.0 / static_cast<double>(Freq()); }
-void Max(std::atomic<uint64_t>& m, uint64_t v)
-{
-    uint64_t c = m.load(std::memory_order_relaxed);
-    while (v > c && !m.compare_exchange_weak(c, v, std::memory_order_relaxed)) {}
 }
 
 void BuildTileMeta(TileCache& c, TileMeta& t, const uint8_t* tile, uint32_t salt, const uint8_t* header, uint16_t polyCount)
@@ -640,6 +622,7 @@ int SkipClassWithMeta(const TileMeta& ti, const TileMeta& gi, uint64_t side64)
     return (need & gi.exact) ? 0 : 2;
 }
 
+#ifdef OPF_SELFTEST
 int SkipClass(const void* nav, const uint8_t* tile, const uint8_t* target, uint64_t side64)
 {
     if (tile == nullptr || target == nullptr) return 0;
@@ -647,6 +630,7 @@ int SkipClass(const void* nav, const uint8_t* tile, const uint8_t* target, uint6
     const TileMeta& gi = GetMeta(nav, target);
     return SkipClassWithMeta(ti, gi, side64);
 }
+#endif
 
 // Exact Detour overlapSlabs + detail-mesh height check (100% IEEE-754 identical to exe+0x4174C30).
 inline bool EdgeConnects(double walkableClimb, const uint8_t* fromTile, int32_t fromPolyIdx, const double* va,
@@ -899,15 +883,15 @@ void ConnectHook(void* nav, uint8_t* tile, uint8_t* target, uint64_t side64, uin
 void AddChunkHook(void* navSys, void* chunkActor)
 {
     const bool outer = t_chunkDepth++ == 0;
-    const uint64_t t0 = Now();
+    const uint64_t t0 = util::NowTicks();
     g_addChunk(navSys, chunkActor);
-    const uint64_t t1 = Now(), dt = t1 - t0;
+    const uint64_t dt = util::NowTicks() - t0;
     --t_chunkDepth;
     if (!outer) return;
     if (t_connectDepth == 0) Cache().ResetScope();
     s_chunks.fetch_add(1, std::memory_order_relaxed);
     s_chunkTicks.fetch_add(dt, std::memory_order_relaxed);
-    Max(s_chunkMax, dt);
+    util::AtomicMax(s_chunkMax, dt);
 }
 
 // Unlink all external links (int8_t(side) >= 0) on `tile`'s polygon `pi` pointing to `targetId`.
@@ -1118,24 +1102,21 @@ void UnconnectHook(void* nav, uint8_t* tile, uint8_t* target)
 void RemoveChunkHook(void* navSys, void* chunkActor)
 {
     const bool outer = t_chunkDepth++ == 0;
-    const uint64_t t0 = Now();
+    const uint64_t t0 = util::NowTicks();
     g_removeChunk(navSys, chunkActor);
-    const uint64_t t1 = Now(), dt = t1 - t0;
+    const uint64_t dt = util::NowTicks() - t0;
     --t_chunkDepth;
     if (outer && t_connectDepth == 0) Cache().ResetScope();
     s_removes.fetch_add(1, std::memory_order_relaxed);
     s_removeTicks.fetch_add(dt, std::memory_order_relaxed);
-    Max(s_removeMax, dt);
+    util::AtomicMax(s_removeMax, dt);
 }
 
 uint8_t* FindOne(const char* text, const char* what)
 {
-    const auto hits = FindAll(Game().text, ParsePattern(text));
-    if (hits.size() != 1) {
-        Log("[navlink] %s found %zu times (expected 1): NavLinkFast unavailable", what, hits.size());
-        return nullptr;
-    }
-    return hits[0];
+    uint8_t* const hit = pat::FindUnique(Game().text, text);
+    if (!hit) Log("[navlink] %s not found uniquely: NavLinkFast unavailable", what);
+    return hit;
 }
 
 bool Fail(const char* why)
@@ -1144,18 +1125,12 @@ bool Fail(const char* why)
     return false;
 }
 
-uint8_t* Stub(uint8_t* at, void* target)
-{
-    const uint8_t jmpAbs[6] = {0xFF, 0x25, 0, 0, 0, 0};
-    memcpy(at, jmpAbs, sizeof jmpAbs);
-    memcpy(at + sizeof jmpAbs, &target, sizeof target);
-    return at;
-}
+bool CallTo(const uint8_t* site, const uint8_t* fn) { return pat::FollowCall(site) == fn; }
 
-bool CallTo(const uint8_t* site, const uint8_t* fn) { return site[0] == 0xE8 && RipTarget(site, 1, 5) == fn; }
-
+#ifdef OPF_SELFTEST
 uint8_t* g_findSite = nullptr;
 uint8_t* g_connectSites[4] = {};
+#endif
 void** g_chunkSlot = nullptr;
 
 }  // namespace
@@ -1339,11 +1314,9 @@ bool InstallNavLinkFast(bool beforeGameCode, int mode)
     uint8_t* const detachStub = region + 64;
     uint8_t* const coordsStub = region + 80;
     auto rel = [](const uint8_t* site, const uint8_t* to, uint8_t out[5]) {
-        const int64_t r = to - (site + 5);
-        if (r != static_cast<int32_t>(r)) return false;
-        const int32_t r32 = static_cast<int32_t>(r);
+        if (!util::FitsRel32(site + 5, to)) return false;
         out[0] = 0xE8;
-        memcpy(out + 1, &r32, 4);
+        util::WriteUnaligned<int32_t>(out + 1, static_cast<int32_t>(to - (site + 5)));
         return true;
     };
     // Verify rel32 reach for all required and eligible optional sites BEFORE sealing executable memory.
@@ -1368,12 +1341,12 @@ bool InstallNavLinkFast(bool beforeGameCode, int mode)
                             rel(attachCallSite, attachStub, ba) && rel(detachCallSite, detachStub, bd) &&
                             rel(attachCoordsSite, coordsStub, bca) && rel(detachCoordsSite, coordsStub, bcd));
 
-    Stub(findStub, reinterpret_cast<void*>(&FindHook));
-    Stub(connectStub, reinterpret_cast<void*>(&ConnectHook));
-    Stub(unconnectStub, reinterpret_cast<void*>(&UnconnectHook));
-    Stub(attachStub, reinterpret_cast<void*>(&AttachTilesHook));
-    Stub(detachStub, reinterpret_cast<void*>(&DetachTilesHook));
-    Stub(coordsStub, reinterpret_cast<void*>(&GetActiveCoordsHook));
+    x64::Emitter(findStub, 16).jmpAbs(reinterpret_cast<void*>(&FindHook));
+    x64::Emitter(connectStub, 16).jmpAbs(reinterpret_cast<void*>(&ConnectHook));
+    x64::Emitter(unconnectStub, 16).jmpAbs(reinterpret_cast<void*>(&UnconnectHook));
+    x64::Emitter(attachStub, 16).jmpAbs(reinterpret_cast<void*>(&AttachTilesHook));
+    x64::Emitter(detachStub, 16).jmpAbs(reinterpret_cast<void*>(&DetachTilesHook));
+    x64::Emitter(coordsStub, 16).jmpAbs(reinterpret_cast<void*>(&GetActiveCoordsHook));
     if (!rollback::SealExecMemoryOrFree(region, 128, "navlink")) {
         return Fail("could not make hook stubs executable");
     }
@@ -1445,8 +1418,10 @@ bool InstallNavLinkFast(bool beforeGameCode, int mode)
         return Fail("could not patch navlink call/vtable sites");
     }
 
+#ifdef OPF_SELFTEST
     g_findSite = findSite;
     for (int i = 0; i < 4; ++i) g_connectSites[i] = sites[i];
+#endif
     const int pUnc = canUnconnect ? nUnc : 0;
     if (canCoords) g_coordsFastReady = true;
     if (slot) g_chunkSlot = slot;
@@ -1482,9 +1457,10 @@ void LogNavLinkFastStats()
     const uint64_t ca = s_coordsAdds.exchange(0), cr = s_coordsRemoves.exchange(0), cb = s_coordsRebuilds.exchange(0);
     if (!c && !ch && !r) return;
     Log("[navlink] v4 (mode %d): chunk attaches %llu (%.2f ms, max %.2f), detaches %llu (%.2f ms, max %.2f); connects %llu (skip %llu/%llu, direct %llu); unconnects fast=%llu (diag=%llu offMesh=%llu) fb=%llu; coords add=%llu rm=%llu rebuild=%llu; fallback finds %llu (fast %llu: %llu edges; stock %llu)",
-        g_mode.load(), ch, Ms(cht), Ms(chm), r, Ms(rt), Ms(rm), c, sk1, sk2, dc, uf, ud, uo, ub, ca, cr, cb, f, ff, cand, ps);
+        g_mode.load(), ch, util::TicksToMs(cht), util::TicksToMs(chm), r, util::TicksToMs(rt), util::TicksToMs(rm), c, sk1, sk2, dc, uf, ud, uo, ub, ca, cr, cb, f, ff, cand, ps);
 }
 
+#ifdef OPF_SELFTEST
 int NavLinkFastTestFind(int mode, void* nav, const double* va, const double* vb, void* fromTile, int fromPolyIdx, uint8_t* tile, int side,
                         void* cons)
 {
@@ -1702,5 +1678,6 @@ bool NavLinkFastTestUnconnectOffMeshUnit()
     // Both links on tile0 (poly 0 landing + poly 1 own off-mesh) must be unlinked, stock must NOT be called, cluster called once!
     return stockCalls == 0 && clusterCalls == 1 && U32(polys0 + 0 * kPolySize) == none && U32(polys0 + 1 * kPolySize) == none;
 }
+#endif
 
 }  // namespace opf

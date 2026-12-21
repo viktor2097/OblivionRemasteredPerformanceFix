@@ -40,6 +40,7 @@
 //   facade:    views {T* data, int32 num}: Key +0x08 (FString), LowValue +0x18, HighValue +0x28
 //              (FVector3f), StringValue +0x38 (FString), Flags +0x48 (uint8); collection at +0xA8.
 #include "common.h"
+#include "render_common.h"
 #include "rollback_safe.h"
 
 #include <emmintrin.h>
@@ -146,9 +147,8 @@ std::atomic<int32_t> g_maxLods{0}, g_maxProperties{0};  // largest config seen a
 // (compare without, then warm up and compare again, count disagreements; the first result decides).
 std::atomic<int> g_warm{1};
 std::atomic<uint64_t> g_warmFaults{0}, g_verified{0}, g_verifyDiffs{0};
-std::atomic<uint64_t> g_decideTicks{0}, g_decideCount{0};  // lab: TSC ticks spent deciding (warm-up + comparison)
 
-uint32_t ReadU32(const uint8_t* p) { uint32_t v; memcpy(&v, p, sizeof v); return v; }
+uint32_t ReadU32(const uint8_t* p) { return util::ReadUnaligned<uint32_t>(p); }
 
 const UeView& ViewAt(const uint8_t* facade, size_t offset) { return *reinterpret_cast<const UeView*>(facade + offset); }
 
@@ -501,25 +501,20 @@ bool Redirect(uint8_t* call, uint8_t* original, void* hook, bool beforeGameCode,
         return false;
     }
     uint8_t* const stub = region + (reinterpret_cast<uintptr_t>(original) & 0xFFFF);
-    const int64_t rel = stub - (call + 5);
-    if (rel != static_cast<int32_t>(rel)) {
+    if (!util::FitsRel32(call + 5, stub)) {
         FreeOwnCode(region);
         Log("[cloth] call stub out of reach: fix disabled");
         return false;
     }
-    const uint8_t jmp[6] = {0xFF, 0x25, 0, 0, 0, 0};
-    memcpy(stub, jmp, sizeof jmp);
-    memcpy(stub + sizeof jmp, &hook, sizeof hook);
+    render::WriteJmpAbs(stub, hook);
     if (!rollback::SealExecMemoryOrFree(region, kRegion, "cloth", {}, nullptr, stub, 14)) {
         Log("[cloth] could not make call stub executable: fix disabled");
         return false;
     }
     uint8_t origExpected[5] = {0xE8};
-    const int32_t origRel32 = static_cast<int32_t>(original - (call + 5));
-    memcpy(origExpected + 1, &origRel32, sizeof origRel32);
+    util::WriteUnaligned<int32_t>(origExpected + 1, static_cast<int32_t>(original - (call + 5)));
     uint8_t insn[5] = {0xE8};
-    const int32_t rel32 = static_cast<int32_t>(rel);
-    memcpy(insn + 1, &rel32, sizeof rel32);
+    util::WriteUnaligned<int32_t>(insn + 1, static_cast<int32_t>(stub - (call + 5)));
     const rollback::RollbackOutcome outcome = rollback::CommitSingleSiteAtomic(
         call, origExpected, insn, sizeof insn, beforeGameCode, region, {}, "cloth");
     if (!outcome.applied) {
@@ -586,6 +581,7 @@ void LogClothConfigStats()
     lastWarmFaults = warmFaults;
 }
 
+#ifdef OPF_SELFTEST
 void SetClothConfigWarm(int mode)
 {
     mode = mode < 0 ? 0 : mode > 2 ? 2 : mode;
@@ -634,5 +630,6 @@ void ClothConfigTestOriginal(void* fakeInitialize)
 {
     g.original = reinterpret_cast<InitializeFn>(fakeInitialize);
 }
+#endif
 
 }  // namespace opf

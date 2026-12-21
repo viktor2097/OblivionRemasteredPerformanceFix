@@ -29,6 +29,7 @@
 // that screenshot, which would then show the save's picture as the backdrop (only possible because of the leftover).
 // Removals and compaction order the invocation list as the game's own Remove does. Start-up only (hook), then live 0/1.
 #include "common.h"
+#include "detour.h"
 #include "rollback_safe.h"
 
 #include <atomic>
@@ -83,29 +84,6 @@ uint8_t* FindRequest(const Section& text, int* count)
     for (uint8_t* h : FindAll(text, tail))
         if (h - kRequestAnchor >= text.begin && MatchesAt(h - kRequestAnchor, full)) { hit = h - kRequestAnchor; ++*count; }
     return *count == 1 ? hit : nullptr;
-}
-
-uint8_t* JumpThunk(void* target)
-{
-    uint8_t* const region = AllocNearGame(16);
-    if (!region) return nullptr;
-    const uint8_t jmpAbs[6] = {0xFF, 0x25, 0, 0, 0, 0};
-    memcpy(region, jmpAbs, sizeof jmpAbs);
-    memcpy(region + sizeof jmpAbs, &target, sizeof target);
-    if (!rollback::SealExecMemoryOrFree(region, 16, "shotrebind")) return nullptr;
-    return region;
-}
-
-bool RedirectSite(uint8_t* call, uint8_t* thunk)
-{
-    const int64_t rel = thunk - (call + 5);
-    if (call[0] != 0xE8 || rel != static_cast<int32_t>(rel)) {
-        FreeOwnCode(thunk);
-        return false;
-    }
-    const int32_t rel32 = static_cast<int32_t>(rel);
-    const rollback::PatchSite site = rollback::PatchSite::MakeCode(call + 1, &rel32, 4);
-    return rollback::ApplyPatchTransaction(std::span<const rollback::PatchSite>(&site, 1), thunk, {}, /*liveExposed=*/false, "shotrebind").applied;
 }
 
 // The request's AddUObject (game thread, as the game calls it).
@@ -190,12 +168,9 @@ bool InstallMenuShotRebindFix(bool beforeGameCode)
         Log("[shotrebind] %s not found: MenuShotRebindFix not installed (the game's double binding stays)", why);
         return false;
     }
-    g_add = reinterpret_cast<AddFn>(RipTarget(s.addCall, 1, 5));
     g_remove = reinterpret_cast<RemoveFn>(s.remove);
     g_engineDelegate = s.engineDelegate;
-    uint8_t* const thunk = JumpThunk(reinterpret_cast<void*>(&AddHook));
-    if (!thunk) { Log("[shotrebind] no memory near the game's code: MenuShotRebindFix not installed"); return false; }
-    if (!RedirectSite(s.addCall, thunk)) {
+    if (!hook::InstallCallRedirect("shotrebind", s.addCall, &AddHook, &g_add, /*liveExposed=*/false).ok) {
         Log("[shotrebind] the request's AddUObject call could not be redirected: MenuShotRebindFix not installed");
         return false;
     }
@@ -225,6 +200,7 @@ void LogMenuShotRebindStats()
             l ? " (some requests came inside a screenshot broadcast: left for the next request)" : "");
 }
 
+#ifdef OPF_SELFTEST
 // Self-test: the hook with fake game functions (nothing installed). setup: the game's AddUObject / Remove stand-ins, the
 // engine delegate and the switch; clears the noted handles.
 void MenuShotRebindTestSetup(void* add, void* remove, void* engineDelegate, bool on)
@@ -243,5 +219,6 @@ int MenuShotRebindTestNoted()
     std::lock_guard<std::mutex> lk(g_lock);
     return g_notedCount;
 }
+#endif
 
 }  // namespace opf

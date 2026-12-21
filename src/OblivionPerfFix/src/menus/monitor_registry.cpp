@@ -83,7 +83,9 @@ const RegApis& Apis()
 
 constexpr size_t kMaxBytes = 256 * 1024;
 
+#ifdef OPF_SELFTEST
 RegApis g_testApis;  // self-test fakes (MonitorRegistryTestSetup); used while g_testApis.ok
+#endif
 
 // Every value of an open key (false: not all read)
 bool PutValues(std::vector<uint8_t>& o, const RegApis& a, HKEY key)
@@ -111,7 +113,11 @@ bool PutValues(std::vector<uint8_t>& o, const RegApis& a, HKEY key)
 void SampleMonitorRegistry(std::vector<uint8_t>& o)
 {
     o.clear();
+#ifdef OPF_SELFTEST
     const RegApis& a = g_testApis.ok ? g_testApis : Apis();
+#else
+    const RegApis& a = Apis();
+#endif
     if (!a.ok) return;
     static const GUID kMonitorClass = {0x4d36e96e, 0xe325, 0x11ce, {0xbf, 0xc1, 0x08, 0x00, 0x2b, 0xe1, 0x03, 0x18}};
     const HDEVINFO di = a.classDevs(&kMonitorClass, nullptr, nullptr, DIGCF_PRESENT, nullptr, nullptr, nullptr);
@@ -152,6 +158,7 @@ void SampleMonitorRegistry(std::vector<uint8_t>& o)
     if (!complete || o.size() > kMaxBytes) o.clear();  // not all of it read: no key
 }
 
+#ifdef OPF_SELFTEST
 void MonitorRegistryTestSetup(void* classDevs, void* enumInfo, void* openKey, void* destroy, void* deviceId, void* enumValue,
                               void* closeKey, void* openSubKey)
 {
@@ -167,5 +174,6 @@ void MonitorRegistryTestSetup(void* classDevs, void* enumInfo, void* openKey, vo
     r.ok = r.classDevs && r.enumInfo && r.openKey && r.destroy && r.deviceId && r.enumValue && r.closeKey && r.openSubKey;
     g_testApis = r;  // all nullptr: the real functions again
 }
+#endif
 
 }  // namespace opf

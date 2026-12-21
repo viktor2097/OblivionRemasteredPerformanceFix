@@ -24,7 +24,7 @@
 // or when the reset did not leave the state (then not again until the camera has left it). Everything is found by its
 // reflected name (classes, properties, the UFunction, the gameplay tags; UObject::ProcessEvent and the FName
 // constructor by their patterns); a name or property not found -> one log line, nothing done. No code is patched.
-#include "common.h"
+#include "guard_common.h"
 
 #include <atomic>
 #include <cstring>
@@ -34,14 +34,16 @@
 namespace opf {
 namespace {
 
-// UE 5.3 layouts (as StuckEffectLookFix and the HDR menu use them): UObjectBase ClassPrivate +0x10, NamePrivate +0x18;
-// UStruct SuperStruct +0x40, Children +0x48, ChildProperties +0x50; UField::Next +0x28; FField Next +0x18, NamePrivate
-// +0x20; FProperty ElementSize +0x34, Offset_Internal +0x44; UFunction FunctionFlags +0xB0, NumParms +0xB4, ParmsSize +0xB6.
-constexpr size_t kObjClass = 0x10, kObjName = 0x18;
-constexpr size_t kStructSuper = 0x40, kStructChildren = 0x48, kStructProps = 0x50, kFieldNextObj = 0x28;
-constexpr size_t kFieldNext = 0x18, kFieldName = 0x20, kPropElementSize = 0x34, kPropOffset = 0x44;
-constexpr size_t kFnFlags = 0xB0, kFnNumParms = 0xB4, kFnParmsSize = 0xB6;
-constexpr uint32_t kFuncNative = 0x400, kFuncBlueprintCallable = 0x04000000;
+using guard::FNameFn;
+using guard::kFuncBlueprintCallable;
+using guard::kFuncNative;
+using ue::NameId;
+constexpr size_t kObjClass = ue::kObjClass, kObjName = ue::kObjName;
+constexpr size_t kStructSuper = ue::kStructSuper, kStructChildren = ue::kStructChildren,
+                 kStructProps = ue::kStructChildProperties, kFieldNextObj = ue::kUFieldNext;
+constexpr size_t kFieldNext = ue::kFFieldNext, kFieldName = ue::kFFieldName, kPropElementSize = ue::kPropElementSize,
+                 kPropOffset = ue::kPropOffset;
+constexpr size_t kFnFlags = ue::kFuncFlags, kFnNumParms = ue::kFuncNumParms, kFnParmsSize = ue::kFuncParmsSize;
 constexpr uint32_t kCheckEveryFrames = 16;  // ~0.27 s at 60 fps
 constexpr float kStuckSeconds = 1.0f;       // of the weapon state's own timer (play time), held at every check
 constexpr int kMaxDepth = 6;                // nested state machines followed
@@ -49,12 +51,6 @@ constexpr int32_t kMaxTags = 256;           // a tag array longer than this is n
 constexpr uint64_t kResetCapMs = 10000;     // at most one reset per 10 s of wall time (a bound on any loop nobody foresaw)
 constexpr uint32_t kNameLogAfter = 450;     // ~2 min of checks with a player controller: then a still missing name is logged
 
-struct NameId {
-    uint32_t index = 0, number = 0;
-    bool operator==(const NameId& o) const { return index == o.index && number == o.number; }
-    bool valid() const { return index != 0; }
-};
-using FNameFn = NameId* (*)(NameId* out, const wchar_t* name, int findType);
 using PeFn = void (*)(void* obj, void* fn, void* parms);
 using PcFn = void* (*)();
 
@@ -141,77 +137,26 @@ std::atomic<bool> g_on{false};
 std::atomic<uint64_t> g_checks{0}, g_armed{0}, g_resets{0}, g_mounted{0}, g_noEffect{0}, g_horse{0}, g_capped{0};
 uint64_t g_logged = ~0ull;
 
-template <class T> bool Rd(const void* p, T* v)
-{
-    if (!p) return false;
-    __try {
-        memcpy(v, p, sizeof(T));
-        return true;
-    } __except (EXCEPTION_EXECUTE_HANDLER) {
-        return false;
-    }
-}
-uint8_t* Ptr(const uint8_t* p, size_t off)
-{
-    uint8_t* v = nullptr;
-    return p && Rd(p + off, &v) ? v : nullptr;
-}
-NameId NameOf(const uint8_t* obj)
-{
-    NameId n;
-    Rd(obj + kObjName, &n);
-    return n;
-}
-// The class (or one of its parents) named `name`, or null
-const uint8_t* ClassNamed(const uint8_t* cls, const NameId& name)
-{
-    for (int depth = 0; cls && depth < 24; ++depth) {
-        if (NameOf(cls) == name) return cls;
-        cls = Ptr(cls, kStructSuper);
-    }
-    return nullptr;
-}
-bool IsA(const uint8_t* obj, const uint8_t* cls)
-{
-    const uint8_t* c = Ptr(obj, kObjClass);
-    for (int depth = 0; c && cls && depth < 24; ++depth) {
-        if (c == cls) return true;
-        c = Ptr(c, kStructSuper);
-    }
-    return false;
-}
+template <class T> bool Rd(const void* p, T* v) { return util::SafeRead(p, *v); }
+uint8_t* Ptr(const uint8_t* p, size_t off) { return guard::ReadPtrRaw(p, off); }
+const uint8_t* ClassNamed(const uint8_t* cls, const NameId& name) { return ue::FindSuperById(cls, name, 24); }
+bool IsA(const uint8_t* obj, const uint8_t* cls) { return guard::IsClassPtr(obj, cls, 24); }
 // A property of the struct (or a parent) by name and element size: its offset, or 0
 uint32_t PropOffset(const uint8_t* st, const NameId& name, int32_t size)
 {
-    for (int depth = 0; st && depth < 24; ++depth) {
-        const uint8_t* f = Ptr(st, kStructProps);
-        for (int k = 0; f && k < 1024; ++k) {
-            NameId fn;
-            if (Rd(f + kFieldName, &fn) && fn == name) {
-                int32_t off = -1, es = -1;
-                if (!Rd(f + kPropOffset, &off) || !Rd(f + kPropElementSize, &es) || es != size) return 0;
-                return off > 0 && off < 0x10000 ? static_cast<uint32_t>(off) : 0;
-            }
-            f = Ptr(f, kFieldNext);
-        }
-        st = Ptr(st, kStructSuper);
-    }
-    return 0;
+    const int32_t off = ue::PropOffset(st, name, size, /*walkSuper=*/true, 0x10000);
+    return off > 0 ? static_cast<uint32_t>(off) : 0;
 }
 // The class's (or a parent's) UFunction `name`: native, BlueprintCallable, no parameters; else null
 uint8_t* NoParmFunction(const uint8_t* cls, const NameId& name)
 {
-    for (int depth = 0; cls && depth < 24; ++depth, cls = Ptr(cls, kStructSuper))
-        for (uint8_t* f = Ptr(cls, kStructChildren); f; f = Ptr(f, kFieldNextObj)) {
-            if (!(NameOf(f) == name)) continue;
-            uint32_t flags = 0;
-            uint8_t parms = 0xFF;
-            uint16_t size = 0xFFFF;
-            if (!Rd(f + kFnFlags, &flags) || !Rd(f + kFnNumParms, &parms) || !Rd(f + kFnParmsSize, &size)) return nullptr;
-            if ((flags & (kFuncNative | kFuncBlueprintCallable)) != (kFuncNative | kFuncBlueprintCallable) || parms || size) return nullptr;
-            return f;
-        }
-    return nullptr;
+    const uint8_t* const f = ue::FindFunctionById(cls, name, /*walkSuper=*/true, 24);
+    uint32_t flags = 0;
+    uint8_t parms = 0xFF;
+    uint16_t size = 0xFFFF;
+    if (!f || !Rd(f + kFnFlags, &flags) || !Rd(f + kFnNumParms, &parms) || !Rd(f + kFnParmsSize, &size)) return nullptr;
+    if ((flags & (kFuncNative | kFuncBlueprintCallable)) != (kFuncNative | kFuncBlueprintCallable) || parms || size) return nullptr;
+    return const_cast<uint8_t*>(f);
 }
 bool HasTag(const uint8_t* obj, uint32_t off, const NameId& tag)
 {
@@ -284,16 +229,12 @@ bool Resolve(const uint8_t* pc)
             l.baseTag, l.timer);
         return false;
     }
-    for (const uint8_t* st = l.cmClass; st && !l.arm; st = Ptr(st, kStructSuper))
-        for (const uint8_t* f = Ptr(st, kStructProps); f; f = Ptr(f, kFieldNext)) {
-            NameId fn;
-            if (!Rd(f + kFieldName, &fn) || !(fn == g.opt[kOCurrentSetting]) || !fn.valid()) continue;
-            int32_t outer = -1;
-            const uint8_t* const inner = Ptr(f, 0x70);  // FStructProperty::Struct
-            const uint32_t a = inner ? PropOffset(inner, g.opt[kODesiredArm], 4) : 0;
-            if (Rd(f + kPropOffset, &outer) && outer > 0 && a) l.arm = static_cast<uint32_t>(outer) + a;
-            break;
-        }
+    if (const uint8_t* const f = ue::FindPropertyById(l.cmClass, g.opt[kOCurrentSetting])) {
+        int32_t outer = -1;
+        const uint8_t* const inner = ue::ObjectPropClass(f);  // FStructProperty::Struct (+0x70)
+        const uint32_t a = inner ? PropOffset(inner, g.opt[kODesiredArm], 4) : 0;
+        if (Rd(f + kPropOffset, &outer) && outer > 0 && a) l.arm = static_cast<uint32_t>(outer) + a;
+    }
     g.l = l;
     g.layoutReady = true;
     Log("[weapcam] camera state machine found: PlayerCameraManager +0x%X, Pawn +0x%X, StateMachineComponent +0x%X, "
@@ -496,6 +437,7 @@ void LogWeaponCameraStateStats()
         static_cast<unsigned long long>(g_capped.load()), static_cast<unsigned long long>(g_checks.load()));
 }
 
+#ifdef OPF_SELFTEST
 // ---- self-test: discovery by name and the decision on fake objects (classes, properties, a UFunction, tags) ----
 namespace {
 struct Fake {
@@ -918,5 +860,6 @@ int WeaponCameraStateTestLogic()
     g_testPc = nullptr;
     return failed;
 }
+#endif  // OPF_SELFTEST
 
 }  // namespace opf

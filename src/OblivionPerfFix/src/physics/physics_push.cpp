@@ -1,65 +1,8 @@
-// PhysicsPushParallel: the physics side of the game thread's push of new collision bodies, with the
-// particles of one push created together and their shapes set up on several threads. Same particles, same numbering,
-// same data, same order of everything the solver files.
-//
-// Where the time goes (Kvatch spot C, 2026-10-15, PhysicsFlushParallel and ParallelStaticBodies-31 on): when a forest streams in, the game thread
-// registers a few thousand ISM static bodies per frame and pushes them to the physics side. The next physics step starts
-// with FPBDRigidsSolver::ProcessPushedData_Internal (exe+0x1A2E420), which walks the push's dirty proxies
-// (FDirtySet::ForEachProxy, exe+0x1A179B0) on one task worker; per new static proxy (ProcessProxyPT, exe+0x1A15990):
-// CreateStaticParticles(1) (CreateParticlesHelper exe+0x1A16B70: every SOA array resized by one, a handle, a particle id)
-// and UpdateViews (exe+0x178D500: ~12 particle views rebuilt), then PushToPhysicsState (static: exe+0x1A63040):
-// SetParticleTransform, InvalidateParticle, SetNonFrequentData (exe+0x18E0930: geometry, shapes array, local and world
-// bounds), the world-space state, the acceleration-queue entries, shape data; then RegisterParticle. 69-82 ms per C
-// arrival in calls of up to 16 ms, all of it before the step's own work, while the game thread waits in its EndPhysics
-// tick group and the other workers are idle. In those bursts: creation ~35 %, UpdateViews ~15 %, SetNonFrequentData
-// ~40 % (sampled runs bi3/bi4, 2026-10-15).
-//
-// What PhysicsPushParallel changes, for each run of consecutive new static proxies in a push (transform and non-frequent data dirty,
-// not skipped this step, no rewind data):
-//  (1) Batch creation: at the run's first creation, the game's CreateParticlesHelper creates the whole run at once
-//      (n instead of 1, the run's unique indices as the existing-index array), and UpdateViews runs once; each proxy's
-//      own creation call then hands over its particle, and its UpdateViews call is skipped. The helper is the same
-//      code with n: particle and handle indices in the same order (Size, AddHandles), ParticleID = BiggestParticleID++
-//      in the same order, the same unique indices, HasCollision = true. Between two creations of a run, stock only
-//      runs that run's own push and registration, which create no particle, generate no index and read no view (their
-//      code: exe+0x1A63040, 0x1A2F0A0). The views after the run are rebuilt from the same arrays. Only array capacities
-//      (growth in one step instead of n) differ.
-//  (2) Parallel set-up (PhysicsPushParallel=1, runs of PhysicsPushMin+ proxies): helper threads run, per particle of
-//      the run, the game's SetParticleTransform (exe+0x193F0B0: X and R; a new particle has no constraints; teleport)
-//      and SetNonFrequentData with the push's own data. The push of that proxy (still on the worker, in order) then
-//      waits for its particle (or does it itself) and skips its own SetNonFrequentData call; its SetParticleTransform
-//      writes the same X and R again. Stock order is SetParticleTransform, InvalidateParticle, SetNonFrequentData;
-//      InvalidateParticle on a new particle does nothing (no graph node, no collisions: IslandManager
-//      RemoveParticleConstraints exe+0x18AB370, DestroyTransientConstraints vtable +0x10) and reads no geometry.
-//      SetNonFrequentData writes only that particle's SOA slots (geometry and shared geometry, shapes array, has-bounds,
-//      local bounds, CCD threshold, world bounds of particle and shapes, unique/spatial index, resim type, particle id)
-//      from X, R and the push's data; the geometry is shared read-only (const implicit objects, atomic reference
-//      counts); its allocations go through the game allocator (thread-safe; per-thread caches with HelperThreadCaches).
-//      The helper then also runs the world-space update the push makes right after SetNonFrequentData (exe+0x18951A0,
-//      from the particle's X and R, the push's unit-scale constants and no expansion: the same inputs, since nothing in
-//      between changes them), and the push skips that call too.
-//      Everything that is shared or ordered (acceleration-queue entries, registration, the proxy tables, the dirty
-//      lists, the island graph) stays in the worker's stock sequence.
-// So: identical results; only heap addresses and array capacities differ, neither of which is deterministic in stock.
-//
-// PhysicsPushGrowParallel (needs PhysicsPushParallel on): the batch creation's array growth on several threads. The helper's
-// first step (exe+0x1A16B96) is the SOA's AddParticles(n): MSize += n, then each of the ~50 particle arrays'
-// virtual Resize(MSize) (TArrayCollectionArray<T>::Resize = TArray::SetNum), one after another; then the same for the
-// particle-handle arrays (SOAs +0x658). An array whose capacity runs out is reallocated and copied (with the new pages
-// faulted in): ~2.5 of the ~3.2 ms of a 4.8k-statics batch creation at Kvatch C. With 33b on, just before the batch
-// creation, the arrays that will be reallocated (capacity < MSize + n) get that same Resize(MSize + n) call on the fix's
-// helpers and the push thread side by side; the helper's own calls afterwards find each array at that size already
-// (SetNum to its current size does nothing). Each Resize touches only its own array (and the thread-safe allocator); the
-// SOA is only used by this push's thread at that point (PhysicsPushParallel's helpers have left their run). Checked live: every array
-// at the collection's size before (else no pre-growth), at the new size after, and its header (data, size, capacity)
-// unchanged by the helper's own call (else 33b goes off for the session with a log line). Same contents, same calls.
-//
-// Sites (byte patterns; a mismatch turns the fix off with a log line): ProcessPushedData's call of ForEachProxy, the
-// static creation and UpdateViews calls in ProcessProxyPT, the static push's SetNonFrequentData and world-space calls.
-// Installed at start-up (five calls redirected); afterwards the ini switches it live (0 off, 1 batch + parallel, 2 batch only,
-// 3 = 1 plus a check: the push's own world-space update runs again and must give the same bits; a "[push] verify" line).
+// PhysicsPushParallel: batches consecutive new static proxy particle creation in ProcessPushedData_Internal and parallelizes shape/world-space setup.
 #include "common.h"
+#include "detour.h"
 #include "rollback_safe.h"
+#include "util.h"
 
 #include <intrin.h>
 
@@ -169,8 +112,11 @@ bool g_installed = false;
 std::atomic<int> g_mode{0};   // 0 off, 1 batch + parallel, 2 batch only
 int g_minParallel = 32;
 constexpr int kMinBatch = 2;
-std::atomic<bool> g_broken{false};  // an unexpected call order: the fix stays off for the rest of the session
+std::atomic<bool> g_broken{false};
+#ifdef OPF_SELFTEST
 std::atomic<bool> g_testJitter{false};
+std::atomic<int> g_testHoldMs{0};
+#endif
 
 // ---- helper pool: K threads that set up the particles of the current run ----
 constexpr int kMaxThreads = 8;
@@ -198,7 +144,6 @@ std::atomic<bool> g_poolBusy{false};  // one run at a time (one solver pushes at
 // run closed, or enters a later run, which is as good).
 constexpr uint32_t kRunOpen = 0x80000000u;
 std::atomic<uint32_t> g_runGate{0};
-std::atomic<int> g_testHoldMs{0};  // self-test only: helpers sleep this long after each wake (late helpers)
 WaitGate g_drainGate;  // the run's thread waiting for the last helper inside to leave
 WaitGate g_jobGate;    // the push thread waiting for a job a helper is running
 
@@ -222,6 +167,7 @@ void CloseRun()
     WaitWord(g_runGate, g_drainGate, [](uint32_t v) { return v == 0; });
 }
 
+#ifdef OPF_SELFTEST
 void Jitter(uint32_t& rnd)
 {
     if (!g_testJitter.load(std::memory_order_relaxed)) return;
@@ -229,10 +175,11 @@ void Jitter(uint32_t& rnd)
     switch (rnd >> 29) {
         case 0: case 1: Sleep(0); break;
         case 2: SwitchToThread(); break;
-        case 3: if ((rnd & 0xFF) < 32) Sleep(1); break;  // a late or preempted helper
+        case 3: if ((rnd & 0xFF) < 32) Sleep(1); break;
         default: break;
     }
 }
+#endif
 
 // The world-space update exactly as the static push calls it after SetNonFrequentData: the transform from the particle's
 // X and R and the unit scale, no expansion.
@@ -258,22 +205,30 @@ void RunJob(Job& j)
 
 DWORD WINAPI Helper(void*)
 {
+#ifdef OPF_SELFTEST
     uint32_t rnd = GetCurrentThreadId();
+#endif
     for (;;) {
         WaitForSingleObject(g_wake, INFINITE);
-        HelperThreadCache();  // the game allocator's per-thread cache (HelperThreadCaches), between runs only
+        HelperThreadCache();
+#ifdef OPF_SELFTEST
         if (const int ms = g_testHoldMs.load(std::memory_order_relaxed)) Sleep(static_cast<DWORD>(ms));
         Jitter(rnd);
+#endif
         if (!EnterRun()) continue;
         for (;;) {
+#ifdef OPF_SELFTEST
             Jitter(rnd);
+#endif
             const int i = g_run.next.fetch_add(1, std::memory_order_relaxed);
             if (i >= g_run.count) break;
             Job& j = g_run.jobs[i];
             int expected = 0;
             if (!j.state.compare_exchange_strong(expected, 1, std::memory_order_acquire)) continue;
             RunJob(j);
+#ifdef OPF_SELFTEST
             Jitter(rnd);
+#endif
             j.state.store(2, std::memory_order_release);
             WakeWord(j.state, g_jobGate);
         }
@@ -309,15 +264,8 @@ std::atomic<uint64_t> s_pushOn{0}, s_usOn{0}, s_newOn{0}, s_pushOff{0}, s_usOff{
 std::atomic<uint64_t> s_batched{0}, s_runs{0}, s_parallel{0}, s_selfDone{0}, s_waitUs{0}, s_maxUsOn{0}, s_maxUsOff{0};
 std::atomic<uint64_t> s_anomaly{0}, s_verified{0}, s_mismatch{0};
 
-uint64_t NowUs()
-{
-    static const uint64_t freq = [] { LARGE_INTEGER f; QueryPerformanceFrequency(&f); return static_cast<uint64_t>(f.QuadPart); }();
-    LARGE_INTEGER c;
-    QueryPerformanceCounter(&c);
-    return QpcToMicroseconds(static_cast<uint64_t>(c.QuadPart), freq);
-}
-
-template <class T> T At(const void* base, uint32_t off) { T v; memcpy(&v, static_cast<const uint8_t*>(base) + off, sizeof v); return v; }
+inline uint64_t NowUs() { return util::NowUs(); }
+template <class T> inline T At(const void* base, uint32_t off) { return util::ReadUnaligned<T>(static_cast<const uint8_t*>(base) + off); }
 
 const uint8_t* Entry(const uint8_t* dirtySet, int bucket, int i)
 {
@@ -525,11 +473,7 @@ void UwsStub(uint8_t* soa, int32_t idx, const void* transform, const void* expan
     g.uws(soa, idx, transform, expansion);
 }
 
-void MaxStore(std::atomic<uint64_t>& m, uint64_t v)
-{
-    uint64_t cur = m.load(std::memory_order_relaxed);
-    while (v > cur && !m.compare_exchange_weak(cur, v, std::memory_order_relaxed)) {}
-}
+inline void MaxStore(std::atomic<uint64_t>& m, uint64_t v) { util::AtomicMax(m, v); }
 
 void ForEachHook(uint8_t* dirtySet, void** capture)
 {
@@ -713,14 +657,14 @@ bool InstallPhysicsPush(bool beforeGameCode, int threads, int minParallel)
     };
     uint8_t* const region = AllocNearGame(5 * 16);
     if (!region) return Fail("no memory near the game's code");
-    const uint8_t jmpAbs[6] = {0xFF, 0x25, 0, 0, 0, 0};
+    x64::Emitter e(region, 5 * 16);
     rollback::PatchSite patchSites[5]{};
     for (size_t i = 0; i < 5; ++i) {
         uint8_t* const stub = region + i * 16;
-        memcpy(stub, jmpAbs, sizeof jmpAbs);
-        memcpy(stub + sizeof jmpAbs, &calls[i].target, sizeof calls[i].target);
+        e.jmpAbs(calls[i].target);
+        e.alignCC(16);
         const int64_t rel = stub - (calls[i].call + 5);
-        if (calls[i].call[0] != 0xE8 || rel != static_cast<int32_t>(rel)) {
+        if (calls[i].call[0] != 0xE8 || !util::FitsRel32(rel)) {
             FreeOwnCode(region);
             return Fail("could not patch the calls");
         }
@@ -766,6 +710,7 @@ void LogPhysicsPushStats()
                  static_cast<unsigned long long>(mis));
 }
 
+#ifdef OPF_SELFTEST
 bool PhysicsPushInfo(PhysicsPushInfoOut* out)
 {
     if (!g.pushCall) return false;
@@ -821,5 +766,6 @@ void PhysicsPushTestMode(int mode, bool jitter
 }
 
 uint64_t PhysicsPushTestAnomalies() { return s_anomaly.load(); }
+#endif
 
 }  // namespace opf

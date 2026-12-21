@@ -52,6 +52,7 @@
 // Both vtable slots are plain pointer writes, done at start-up on either route (version.dll or OBSE64: the reader thread
 // fetches the slot at every call); with the key at 0 or 1 at start-up nothing is touched.
 #include "common.h"
+#include "pattern.h"
 #include "rollback_safe.h"
 
 #include <windows.h>
@@ -142,10 +143,12 @@ std::atomic<uint64_t> g_reads{0}, g_inFlightMost{0}, g_waits{0}, g_retried{0}, g
 std::atomic<int> g_state{0};  // for the log: 0 running, 1 block cache on, 2 hard disk, 3 unexpected file handle
 uint64_t g_lastLogged = 0;
 
+#ifdef OPF_SELFTEST
 // self-test only (never set in the game): the next N completions count as failed; a forced seek-penalty answer (-2 = ask
 // Windows); any handle accepted as a container file
 int g_testFailCompletions = 0, g_testSeekPenalty = -2;
 bool g_testAnyFile = false;
+#endif
 
 inline uint8_t*& Ptr(uint8_t* base, size_t off) { return *reinterpret_cast<uint8_t**>(base + off); }
 inline uint64_t U64(const uint8_t* base, size_t off) { return *reinterpret_cast<const uint64_t*>(base + off); }
@@ -210,7 +213,9 @@ void EngineRead(uint8_t* req)
 // Asked once per volume.
 int SeekPenalty(HANDLE file)
 {
+#ifdef OPF_SELFTEST
     if (g_testSeekPenalty != -2) return g_testSeekPenalty;
+#endif
     wchar_t path[600];
     const DWORD n = GetFinalPathNameByHandleW(file, path, 600, FILE_NAME_NORMALIZED | VOLUME_NAME_GUID);  // \\?\Volume{guid}\...
     if (!n || n >= 600) return -1;
@@ -250,7 +255,10 @@ HANDLE FileOf(uint8_t* req, int* why)
     const HANDLE os = *reinterpret_cast<HANDLE*>(object + kFileOsHandle);
     for (int i = 0; i < g_knownN; ++i)
         if (g_known[i].object == object && g_known[i].os == os) return os;
-    if (!g_testAnyFile) {
+#ifdef OPF_SELFTEST
+    if (!g_testAnyFile)
+#endif
+    {
         LARGE_INTEGER size{};
         if (!os || os == INVALID_HANDLE_VALUE || GetFileType(os) != FILE_TYPE_DISK || !GetFileSizeEx(os, &size) ||
             static_cast<uint64_t>(size.QuadPart) != U64(part, kPartSize))
@@ -330,10 +338,12 @@ int Harvest(uint8_t* impl, int reads, bool wait)
         uint8_t* req = s.req;
         DWORD got = 0;
         bool ok = GetOverlappedResult(s.file, &s.ov, &got, FALSE) && got == static_cast<DWORD>(U64(req, kReqSize));
+#ifdef OPF_SELFTEST
         if (ok && g_testFailCompletions > 0) {
             --g_testFailCompletions;
             ok = false;
         }
+#endif
         if (ok) req[kReqFailed] = 0;
         else Retry(s, req, s.file);
         AppendCompleted(impl, req);
@@ -444,19 +454,19 @@ void ServiceNotifyHook(void* impl)
 bool FindParallelFileReads(const GameModule& game, ParallelFileReadsInfo* info)
 {
     *info = ParallelFileReadsInfo{};
-    const auto fn = FindAll(game.text, ParsePattern(kStartRequests));
-    if (fn.size() != 1) return false;
+    uint8_t* const fn = pat::FindUnique(game.text, kStartRequests);
+    if (!fn) return false;
     // its six import calls: KERNEL32's EnterCriticalSection / LeaveCriticalSection
     void** const enter = FindImportSlot(game.base, "KERNEL32.dll", "EnterCriticalSection");
     void** const leave = FindImportSlot(game.base, "KERNEL32.dll", "LeaveCriticalSection");
     if (!enter || !leave) return false;
     for (size_t off : kEnterCalls)
-        if (RipTarget(fn[0] + off, 2, 6) != reinterpret_cast<uint8_t*>(enter)) return false;
+        if (RipTarget(fn + off, 2, 6) != reinterpret_cast<uint8_t*>(enter)) return false;
     for (size_t off : kLeaveCalls)
-        if (RipTarget(fn[0] + off, 2, 6) != reinterpret_cast<uint8_t*>(leave)) return false;
+        if (RipTarget(fn + off, 2, 6) != reinterpret_cast<uint8_t*>(leave)) return false;
     void** slot = nullptr;
     int slots = 0;
-    const uintptr_t want = reinterpret_cast<uintptr_t>(fn[0]);
+    const uintptr_t want = reinterpret_cast<uintptr_t>(fn);
     for (uint8_t* p = game.rdata.begin; p + 8 <= game.rdata.end; p += 8)
         if (*reinterpret_cast<const uintptr_t*>(p) == want) {
             slot = reinterpret_cast<void**>(p);
@@ -465,9 +475,9 @@ bool FindParallelFileReads(const GameModule& game, ParallelFileReadsInfo* info)
     if (slots != 1 || reinterpret_cast<uint8_t*>(slot + kNotifySlot + 1) > game.rdata.end) return false;
     uint8_t* const notify = reinterpret_cast<uint8_t*>(slot[kNotifySlot]);
     if (!game.text.Contains(notify) || !MatchesAt(notify, ParsePattern(kServiceNotify))) return false;
-    uint8_t* const pop = RipTarget(fn[0] + kPopCall, 1, 5);
+    uint8_t* const pop = RipTarget(fn + kPopCall, 1, 5);
     if (!game.text.Contains(pop)) return false;
-    info->startRequests = fn[0];
+    info->startRequests = fn;
     info->slot = slot;
     info->pop = pop;
     info->serviceNotify = notify;
@@ -552,6 +562,7 @@ void LogParallelFileReadsStats()
         static_cast<unsigned long long>(g_failed.load(std::memory_order_relaxed)), static_cast<unsigned long long>(g_engineReads.load(std::memory_order_relaxed)));
 }
 
+#ifdef OPF_SELFTEST
 // ---- self-test only: the replacement run against stand-ins for the engine's objects ----
 static void TestEvents()
 {
@@ -628,5 +639,6 @@ void ParallelFileReadsTestCounts(uint64_t* reads, uint64_t* inFlightMost, uint64
     *state = g_state.load();
     if (seekQueries) *seekQueries = g_seekQueries.load();
 }
+#endif
 
 }  // namespace opf

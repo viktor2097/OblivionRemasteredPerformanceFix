@@ -1,33 +1,7 @@
-// PhysicsPreSwapDrain: 3-way background pre-swap drain of Chaos AsyncAccelerationQueue.
-//
-// In UE 5.3 Chaos, FPBDRigidsEvolutionBase::ComputeIntermediateSpatialAcceleration runs on the physics thread inside
-// TG_EndPhysics. While a background BuilderTask rebuilds AsyncInternal (+0x2E0) and AsyncExternal (+0x2E8), every
-// collision add/update/remove queues into AsyncAccelerationQueue (+0x380). During fast traversal (streaming thousands
-// of static & dynamic bodies), 14,000-85,000 ops accumulate before the builder finishes; on the swap step,
-// FlushAsyncAccelerationQueue applies the entire queue synchronously on the physics thread (with PhysicsFlushParallel
-// splitting AsyncExternal to one helper), blocking the Game Thread at TG_EndPhysics for 10-19 ms in a single frame.
-//
-// Why this can run off the physics thread with zero visual or simulation compromise:
-//  1. Once AsyncTask->IsComplete() is true (bit 26 set with acquire semantics) and before the swap runs,
-//     AsyncInternal (+0x2E0), AsyncExternal (+0x2E8), and PendingCache (+0x3A0/+0x3B0) are three 100% disjoint
-//     memory structures owned exclusively by the evolution step (verified by full xref audit of the binary).
-//  2. ComputeIntermediateSpatialAcceleration checks bAsyncTaskLocked (+0x420): when non-zero, it skips the swap and
-//     runs only FlushInternalAccelerationQueue (+0x2D8), leaving both InternalAcceleration (PT) and ExternalAcceleration
-//     (GT) 100% up-to-date every step — shifting only the background rebuild's swap 1-2 frames later (stock already
-//     varies swap timing arbitrarily based on BuilderTask wall time).
-//  3. On the trigger step (block == 0, builder complete, count >= kPreDrainMinOps), the physics thread snapshots all
-//     op inputs as self-contained POD values (bounds, hasBounds, AccelHandle with query/sim filters, raw 0x38-byte
-//     handle, pre-resolved PendingCache bucket*), resets AsyncAccelerationQueue counts to 0 (keeping PendingFreeHandles
-//     +0x338 untouched so UniqueIdxs cannot be recycled while workers run), dispatches 3 persistent helper threads
-//     (AsyncInternal, AsyncExternal, PendingCache) in parallel, and defers the swap via bAsyncTaskLocked = 1.
-//  4. Zero particle pointers are ever dereferenced on background threads (immune to DestroyPendingProxies between steps).
-//  5. On subsequent steps, if workers are still running (block == 0, deferCount < kMaxDeferSteps), swap stays deferred
-//     with 0.00 ms wait; once workers finish (or on block != 0, or WaitOnAccelerationStructure / teardown), we join
-//     all 3 workers and let stock FlushAsyncAccelerationQueue flush only the small 1-2 frame delta, transfer
-//     PendingFreeHandles, stamp SyncTimestamp on both copies, and complete the swap identically to stock.
-//
-// All addresses and struct offsets are pattern-discovered fail-closed from PhysicsFlushInfo + the mapped exe.
+// PhysicsPreSwapDrain: 3-way background pre-swap drain of Chaos AsyncAccelerationQueue onto AsyncInternal, AsyncExternal, and PendingCache.
 #include "common.h"
+#include "detour.h"
+#include "util.h"
 #include "../core/rollback_safe.h"
 
 #include <atomic>
@@ -207,40 +181,18 @@ struct WorkerJob {
 };
 WorkerJob g_jobs[3]{};
 
-// Self-test hook: optional hold (ms) inside workers to exercise multi-step defer & WaitOnAccelerationStructure join.
+#ifdef OPF_SELFTEST
 std::atomic<int> g_testHoldMs{0};
+#endif
 
 // Stats
 std::atomic<uint64_t> s_launched{0}, s_ops{0}, s_defers{0}, s_waitJoins{0}, s_preflightReject{0};
 std::atomic<uint64_t> s_snapUs{0}, s_joinWaitUs{0}, s_maxOps{0}, s_maxSnapUs{0}, s_maxJoinWaitUs{0};
 std::atomic<uint64_t> s_maxW0Us{0}, s_maxW1Us{0}, s_maxW2Us{0};
 
-uint32_t Disp32(const uint8_t* p)
-{
-    uint32_t v;
-    memcpy(&v, p, 4);
-    return v;
-}
-
-LARGE_INTEGER Freq()
-{
-    static LARGE_INTEGER f = [] { LARGE_INTEGER x; QueryPerformanceFrequency(&x); return x; }();
-    return f;
-}
-
-uint64_t NowUs()
-{
-    LARGE_INTEGER c;
-    QueryPerformanceCounter(&c);
-    return QpcToMicroseconds(static_cast<uint64_t>(c.QuadPart), static_cast<uint64_t>(Freq().QuadPart));
-}
-
-void AtomicMax(std::atomic<uint64_t>& a, uint64_t v)
-{
-    uint64_t cur = a.load(std::memory_order_relaxed);
-    while (v > cur && !a.compare_exchange_weak(cur, v, std::memory_order_relaxed)) {
-    }
-}
+inline uint32_t Disp32(const uint8_t* p) { return util::ReadUnaligned<uint32_t>(p); }
+inline uint64_t NowUs() { return util::NowUs(); }
+inline void AtomicMax(std::atomic<uint64_t>& a, uint64_t v) { util::AtomicMax(a, v); }
 
 uint8_t* FindPatternIn(const uint8_t* begin, size_t len, const char* patStr)
 {
@@ -372,8 +324,9 @@ DWORD WINAPI PreDrainWorker(LPVOID arg)
         if (WaitForSingleObject(go, INFINITE) != WAIT_OBJECT_0) return 0;
         if (job.priority != priority) SetThreadPriority(GetCurrentThread(), priority = job.priority);
         HelperThreadCache();
-        const int hold = g_testHoldMs.load(std::memory_order_relaxed);
-        if (hold > 0) Sleep(static_cast<DWORD>(hold));
+#ifdef OPF_SELFTEST
+        if (const int hold = g_testHoldMs.load(std::memory_order_relaxed); hold > 0) Sleep(static_cast<DWORD>(hold));
+#endif
         const uint64_t t0 = NowUs();
         if (id < 2) {
             BulkBatchBegin(job.count);
@@ -598,7 +551,6 @@ bool EnsureWorkers()
     return true;
 }
 
-// Build relocated 11-byte trampoline for WaitOnAccelerationStructure (relocating mov rax,[rip+__security_cookie]).
 bool PrepareWaitDetour(uint8_t* fn, void* hook, uint8_t* slot)
 {
     if (fn[0] != 0x48 || fn[1] != 0x83 || fn[2] != 0xEC || fn[3] != 0x68 ||
@@ -606,30 +558,23 @@ bool PrepareWaitDetour(uint8_t* fn, void* hook, uint8_t* slot)
         return false;
     const uint8_t* const cookieAddr = RipTarget(fn + kWaitCookieInsn, 3, 7);
     const int64_t newDisp = cookieAddr - (slot + kWaitPrologueSize);
-    if (newDisp != static_cast<int32_t>(newDisp)) return false;
-
-    memcpy(slot, fn, kWaitPrologueSize);
-    const int32_t disp32 = static_cast<int32_t>(newDisp);
-    memcpy(slot + kWaitCookieDisp, &disp32, 4);
-
-    const uint8_t jmpAbs[6] = {0xFF, 0x25, 0, 0, 0, 0};
-    uint8_t* const resume = fn + kWaitPrologueSize;
-    memcpy(slot + kWaitPrologueSize, jmpAbs, 6);
-    memcpy(slot + kWaitPrologueSize + 6, &resume, 8);
-
-    memcpy(slot + 32, jmpAbs, 6);
-    memcpy(slot + 32 + 6, &hook, 8);
+    if (!util::FitsRel32(newDisp)) return false;
+    x64::Emitter e(slot, 64);
+    e.raw(fn, kWaitPrologueSize);
+    util::WriteUnaligned<int32_t>(slot + kWaitCookieDisp, static_cast<int32_t>(newDisp));
+    e.jmpAbs(fn + kWaitPrologueSize);
+    e.alignCC(32);
+    e.jmpAbs(hook);
     return true;
 }
 
 bool EncodeWaitDetour(const uint8_t* fn, const uint8_t* slot, uint8_t patch[kWaitPrologueSize])
 {
     const int64_t rel = (slot + 32) - (fn + 5);
-    if (rel != static_cast<int32_t>(rel)) return false;
+    if (!util::FitsRel32(rel)) return false;
     memset(patch, 0x90, kWaitPrologueSize);
     patch[0] = 0xE9;
-    const int32_t rel32 = static_cast<int32_t>(rel);
-    memcpy(patch + 1, &rel32, 4);
+    util::WriteUnaligned<int32_t>(patch + 1, static_cast<int32_t>(rel));
     return true;
 }
 
@@ -849,6 +794,7 @@ void LogPhysicsPreDrainStats()
         maxW0 / 1000.0, maxW1 / 1000.0, maxW2 / 1000.0);
 }
 
+#ifdef OPF_SELFTEST
 // ---- Self-test hooks ----
 bool PhysicsPreDrainTestDiscover(const GameModule& game, PhysicsPreDrainInfoOut* out, const char** why)
 {
@@ -1247,5 +1193,6 @@ int PhysicsPreDrainTestUnit()
     g_waitOrig = savedWait;
     return fails;
 }
+#endif
 
 }  // namespace opf

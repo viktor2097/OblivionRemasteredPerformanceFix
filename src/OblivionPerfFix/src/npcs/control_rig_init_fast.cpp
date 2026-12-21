@@ -41,7 +41,9 @@
 //     via memcmp; if ANY restore or RtlDeleteFunctionTable fails, the relay, unwind table, and original runtime
 //     pointers remain permanently alive.
 #include "common.h"
-#include "../core/rollback_safe.h"
+#include "npc_common.h"
+#include "rollback_safe.h"
+#include "util.h"
 
 #include <algorithm>
 #include <atomic>
@@ -296,13 +298,7 @@ std::atomic<uint64_t> g_g4CachedEntriesCount{0};
 // ---- Helpers ----
 
 bool Rel32Fits(int64_t rel) noexcept { return rel == static_cast<int32_t>(rel); }
-
-uint32_t ReadU32(const uint8_t* p) noexcept
-{
-    uint32_t v = 0;
-    memcpy(&v, p, sizeof v);
-    return v;
-}
+uint32_t ReadU32(const uint8_t* p) noexcept { return util::ReadUnaligned<uint32_t>(p); }
 
 inline size_t HashFName64(uint64_t v) noexcept
 {
@@ -312,15 +308,7 @@ inline size_t HashFName64(uint64_t v) noexcept
     return static_cast<size_t>(v);
 }
 
-uint64_t Fnv64(const void* data, size_t bytes) noexcept
-{
-    const auto* p = static_cast<const uint8_t*>(data);
-    uint64_t h = 0xcbf29ce484222325ull;
-    for (size_t i = 0; i < bytes; ++i) {
-        h = (h ^ p[i]) * 0x100000001b3ull;
-    }
-    return h;
-}
+uint64_t Fnv64(const void* data, size_t bytes) noexcept { return npc::Fnv1a64(data, bytes); }
 
 struct CsGuard {
     CRITICAL_SECTION* cs;
@@ -594,6 +582,7 @@ bool SameNames(const G4CacheEntry& e, uint64_t hash, const uint64_t* names, int3
            memcmp(e.inNames.data(), names, static_cast<size_t>(n) * sizeof(uint64_t)) == 0;
 }
 
+#ifdef OPF_SELFTEST
 void G4ClearCache()
 {
     SrwExclusiveGuard guard(&g_g4Lock);
@@ -602,6 +591,7 @@ void G4ClearCache()
     g_g4Stamp = RegStamp{};
     g_g4CachedEntriesCount.store(0, std::memory_order_relaxed);
 }
+#endif  // OPF_SELFTEST
 
 uint8_t G4ResolveFunctionsHook(uint8_t* vm)
 {
@@ -1408,6 +1398,7 @@ void LogControlRigInitFastStats()
         st.g7Active ? "active" : "off");
 }
 
+#ifdef OPF_SELFTEST
 // ---- Self-test helpers (never called in production) ----
 
 void* ControlRigInitFastTestRelay() { return g_installedRelay; }
@@ -1859,5 +1850,6 @@ uint32_t ControlRigInitFastTestHardening()
     g_g4RegGet.store(savedRegGet, std::memory_order_release);
     return failMask;
 }
+#endif
 
 }  // namespace opf

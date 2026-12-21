@@ -90,8 +90,7 @@
 // before the overlaps are updated, which is why the line is not changed where it is made). Every other caller of +0xC80
 // (the jump test, Blueprint) gets the game's answer; in real water (a water body around, the inside test true, deeper than
 // the sea's band) the game's answer stands.
-#include "common.h"
-#include "rollback_safe.h"
+#include "guard_common.h"
 
 #include <atomic>
 #include <cmath>
@@ -152,8 +151,7 @@ constexpr char kWalkable[] = "8B 87 28 04 00 00 83 E0 03 3C 03 75";
 // that holds the inside test must have the same code pointer there (build 19115871: 5 vtables, GetGravityZ exe+0x357B490).
 constexpr size_t kGravitySlotBack = 3;
 constexpr size_t kVolFlags = 0x2DC, kVolRoot = 0x1A0;           // APhysicsVolume: flag byte (bit 0 water), AActor root
-constexpr size_t kObjClass = 0x10, kObjOuter = 0x20;            // UObjectBase
-constexpr size_t kSuper = 0x40;                                 // UStruct::SuperStruct
+constexpr size_t kObjOuter = ue::kObjOuter;                     // UObjectBase::OuterPrivate
 constexpr size_t kOverlaps = 0x3B8, kOverlapsNum = 0x3C0;       // UPrimitiveComponent::OverlappingComponents
 constexpr size_t kOverlapSize = 0xF0, kOverlapComponent = 0xD8;
 constexpr size_t kComponentOwner = 0xA8;                        // UActorComponent's owner (render/water_rebuild_skip.cpp)
@@ -254,38 +252,13 @@ std::atomic<uint32_t> g_cacheNext{0};
 
 bool NameIs(const uint8_t* pool, const void* obj, const char* want)
 {
-    const uint32_t index = *reinterpret_cast<const uint32_t*>(static_cast<const uint8_t*>(obj) + 0x18);
-    const uint32_t number = *reinterpret_cast<const uint32_t*>(static_cast<const uint8_t*>(obj) + 0x1C);
-    const uint8_t* const block = *reinterpret_cast<const uint8_t* const*>(pool + 16 + (index >> 16) * 8);
-    if (!block || number != 0) return false;
-    const uint8_t* const e = block + (index & 0xFFFF) * 2;
-    const uint16_t hdr = *reinterpret_cast<const uint16_t*>(e);
-    const size_t n = hdr >> 6;
-    if (n != strlen(want) || (hdr & 1)) return false;
-    return memcmp(e + 2, want, n) == 0;
+    return guard::PoolObjectNameIs(pool, obj, want);
 }
 
 // Whether the object's class is, or derives from, the class of that name.
 bool ClassChainHas(const uint8_t* pool, const void* obj, const char* name, std::atomic<uintptr_t>* cache)
 {
-    const void* const cls = *reinterpret_cast<void* const*>(static_cast<const uint8_t*>(obj) + kObjClass);
-    const uintptr_t key = reinterpret_cast<uintptr_t>(cls);
-    if (!key || (key & 3)) return false;
-    for (int i = 0; i < 16; ++i) {
-        const uintptr_t e = cache[i].load(std::memory_order_acquire);
-        if ((e & ~uintptr_t{3}) == key) return (e & 3) == 1;
-    }
-    bool has = false;
-    const void* c = cls;
-    for (int depth = 0; c && depth < 32; ++depth) {
-        if (NameIs(pool, c, name)) {
-            has = true;
-            break;
-        }
-        c = *reinterpret_cast<void* const*>(static_cast<const uint8_t*>(c) + kSuper);
-    }
-    cache[g_cacheNext.fetch_add(1, std::memory_order_relaxed) & 15].store(key | (has ? 1u : 2u), std::memory_order_release);
-    return has;
+    return guard::PoolClassVerdictCached(pool, ue::ClassOf(obj), name, cache, 15, g_cacheNext, 32) == 1;
 }
 
 // The rules of the header. Read game objects the engine is using in this very call (game thread).
@@ -563,29 +536,20 @@ bool PinsHold(const GameModule& game, const char** missing)
     const uint8_t* strs[kNumPins] = {};
     bool found[kNumPins] = {};
     for (int i = 0; i < kNumPins; ++i) {
-        // the name as a whole C string: "\0<name>\0"
-        char hex[3 * 64 + 8] = {};
-        size_t n = 0;
-        const size_t len = strlen(kPins[i].name);
-        n += snprintf(hex + n, sizeof hex - n, "00 ");
-        for (size_t k = 0; k < len; ++k) n += snprintf(hex + n, sizeof hex - n, "%02X ", static_cast<uint8_t>(kPins[i].name[k]));
-        snprintf(hex + n, sizeof hex - n, "00");
-        const auto hits = FindAll(game.rdata, ParsePattern(hex));
-        if (hits.empty()) {
+        strs[i] = pat::FindAsciiString(game.rdata, kPins[i].name);
+        if (!strs[i]) {
             *missing = kPins[i].name;
             return false;
         }
-        strs[i] = hits[0] + 1;  // the linker keeps one copy of a string literal
     }
     for (auto* p = reinterpret_cast<const uint8_t* const*>(game.rdata.begin);
          reinterpret_cast<const uint8_t*>(p) + 0x34 <= game.rdata.end; ++p) {
         for (int i = 0; i < kNumPins; ++i) {
             if (*p != strs[i] || found[i]) continue;
-            const uint8_t* const params = reinterpret_cast<const uint8_t*>(p);
-            uint16_t dim, off;
-            memcpy(&dim, params + 0x30, 2);
-            memcpy(&off, params + 0x32, 2);
-            if (dim == 1 && off == kPins[i].offset) found[i] = true;
+            const auto* const params = reinterpret_cast<const uint8_t*>(p);
+            if (util::ReadUnaligned<uint16_t>(params + 0x30) == 1 &&
+                util::ReadUnaligned<uint16_t>(params + 0x32) == kPins[i].offset)
+                found[i] = true;
         }
     }
     for (int i = 0; i < kNumPins; ++i) {
@@ -666,6 +630,7 @@ bool Discover(const GameModule& game, State* d, const char** why)
 
 }  // namespace
 
+#ifdef OPF_SELFTEST
 bool WaterVolumeDryGroundDiscover(const GameModule& game, WaterVolumeDryGroundInfo* out)
 {
     State d{};
@@ -692,6 +657,7 @@ bool WaterVolumeDryGroundDiscover(const GameModule& game, WaterVolumeDryGroundIn
     }
     return true;
 }
+#endif
 
 bool InstallWaterVolumeDryGroundFix()
 {
@@ -801,6 +767,7 @@ void WaterVolumeDryGroundTick()
     }
 }
 
+#ifdef OPF_SELFTEST
 bool WaterVolumeDryGroundState(WaterVolumeDryGroundInfo* out, uint64_t* dry, uint64_t* dryLow)
 {
     if (!g.numSlots) return false;
@@ -853,5 +820,6 @@ bool WaterVolumeDryGroundFootHookCall(void* fakeOrig, const void* mover)
     g_nearOrig.store(keep);
     return r;
 }
+#endif  // OPF_SELFTEST
 
 }  // namespace opf

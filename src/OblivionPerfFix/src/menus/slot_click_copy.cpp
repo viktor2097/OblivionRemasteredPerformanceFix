@@ -28,12 +28,12 @@
 // copies and frees otherwise). The sites are rel32 call retargets to two stubs next to the exe (`jmp [rip] hook`); the
 // hooks switch live (0 = they call the game's constructor, the game's behaviour).
 #include "common.h"
+#include "detour.h"
 #include "rollback_safe.h"
-
+#include "util.h"
 
 #include <atomic>
 #include <cstring>
-#include <intrin.h>
 
 namespace opf {
 namespace {
@@ -138,20 +138,6 @@ uint64_t g_logged = 0;
 
 bool FixOn(int mode) { return mode == 1 || mode == 3 || mode == 4; }
 
-uint64_t Ticks()
-{
-    LARGE_INTEGER t;
-    QueryPerformanceCounter(&t);
-    return static_cast<uint64_t>(t.QuadPart);
-}
-
-double Ms(uint64_t ticks)
-{
-    static const double perMs = [] { LARGE_INTEGER f; QueryPerformanceFrequency(&f); return static_cast<double>(f.QuadPart) / 1000.0; }();
-    return static_cast<double>(ticks) / perMs;
-}
-
-
 }  // namespace
 
 // c1-c3: the destination takes the source's buffer; the source (dead: only destroyed afterwards) is left empty.
@@ -207,31 +193,13 @@ uint8_t* FindIn(uint8_t* from, size_t len, const Pattern& p)
 
 bool Retarget(uint8_t* call, const uint8_t* to, bool liveExposed)
 {
-    const int64_t rel = to - (call + 5);
-    if (rel != static_cast<int32_t>(rel)) return false;
-    const int32_t rel32 = static_cast<int32_t>(rel);
+    if (!util::FitsRel32(call + 5, to)) return false;
+    const auto rel32 = static_cast<int32_t>(to - (call + 5));
     const rollback::PatchSite site = rollback::PatchSite::MakeCode(call + 1, &rel32, sizeof rel32);
     return rollback::ApplyPatchTransaction(
                std::span<const rollback::PatchSite>(&site, 1), nullptr, {}, liveExposed, "slotclick")
         .applied;
 }
-
-bool Reach(const uint8_t* from, const uint8_t* to)
-{
-    const int64_t rel = to - (from + 5);
-    return rel == static_cast<int32_t>(rel);
-}
-
-void Put64(uint8_t* at, const void* p) { memcpy(at, &p, 8); }
-
-uint8_t* EmitJump(uint8_t* at, const void* hook)
-{
-    const uint8_t jmp[6] = {0xFF, 0x25, 0, 0, 0, 0};
-    memcpy(at, jmp, 6);
-    Put64(at + 6, hook);
-    return at;
-}
-
 
 }  // namespace
 
@@ -330,7 +298,9 @@ const char* FindSites(Found& f)
 
 }  // namespace
 
+#ifdef OPF_SELFTEST
 bool SlotClickTestFind() { Found f; return FindSites(f) == nullptr; }
+#endif
 
 bool InstallSlotClickPayloadCopy(bool beforeGameCode)
 {
@@ -348,13 +318,16 @@ bool InstallSlotClickPayloadCopy(bool beforeGameCode)
     if (!region) return Fail("no free memory near the game's code");
     uint8_t* const moveStub = region;
     uint8_t* const emptyStub = region + 16;
-    if (!Reach(c1, moveStub) || !Reach(c2, moveStub) || !Reach(c3, moveStub) || !Reach(c4, emptyStub)) {
+    if (!util::FitsRel32(c1 + 5, moveStub) || !util::FitsRel32(c2 + 5, moveStub) || !util::FitsRel32(c3 + 5, moveStub) ||
+        !util::FitsRel32(c4 + 5, emptyStub)) {
         FreeOwnCode(region);
         return Fail("stubs out of reach");
     }
-    EmitJump(moveStub, reinterpret_cast<const void*>(&SlotClickMoveHook));
-    EmitJump(emptyStub, reinterpret_cast<const void*>(&SlotClickEmptyHook));
-    if (!rollback::SealExecMemoryOrFree(region, 4096, "slotclick"))
+    x64::Emitter em(region, 32);
+    em.jmpAbs(reinterpret_cast<const void*>(&SlotClickMoveHook))
+        .alignCC(16)
+        .jmpAbs(reinterpret_cast<const void*>(&SlotClickEmptyHook));
+    if (!em.ok() || !rollback::SealExecMemoryOrFree(region, 4096, "slotclick"))
         return Fail("could not make stubs executable");
     g_ctor = reinterpret_cast<CtorFn>(ctor);
     const int32_t c1Rel = static_cast<int32_t>(moveStub - (c1 + 5));
@@ -414,6 +387,7 @@ void LogSlotClickPayloadCopyStats()
         static_cast<unsigned long long>(g_empties.load()), static_cast<double>(g_emptyBytes.load()) / 1048576.0);
 }
 
+#ifdef OPF_SELFTEST
 bool SlotClickPayloadCopyInfo(SlotClickCopySites* out)
 {
     if (!g_installed) return false;
@@ -422,6 +396,6 @@ bool SlotClickPayloadCopyInfo(SlotClickCopySites* out)
 }
 
 void SlotClickTestSetCtor(void* ctor) { g_ctor = reinterpret_cast<CtorFn>(ctor); }
-
+#endif
 
 }  // namespace opf

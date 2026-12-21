@@ -30,8 +30,7 @@
 // and buffer places) AND by the parameters' names; each value's place comes from the program entry that is exactly that one
 // parameter. Anything else (other materials, a cloud material of another mod or of a later game version) is left as it is.
 // Found by byte pattern and checked; not found: nothing is written. 0 (live) = the game's values, bit for bit.
-#include "common.h"
-#include "rollback_safe.h"
+#include "guard_common.h"
 
 #include <atomic>
 #include <cfloat>
@@ -427,29 +426,22 @@ bool CommitCloudEmptyLayerPatch(uint8_t* fn, const rollback::RollbackOps& ops = 
         if (errOut) *errOut = "no free memory near the game's code";
         return false;
     }
-    const uint8_t jmpAbs[6] = {0xFF, 0x25, 0, 0, 0, 0};
-    const uint8_t* const back = fn + kSteal;
-    void* const hook = reinterpret_cast<void*>(&FillHook);
-    memcpy(mem, fn, kSteal);
-    memcpy(mem + kSteal, jmpAbs, 6);
-    memcpy(mem + kSteal + 6, &back, 8);
     uint8_t* const stub = mem + 32;
-    memcpy(stub, jmpAbs, 6);
-    memcpy(stub + 6, &hook, 8);
-    const int64_t rel = stub - (fn + 5);
-    const int32_t rel32 = static_cast<int32_t>(rel);
-    if (rel != rel32) {
+    if (!util::FitsRel32(fn + 5, stub)) {
         const auto freeFn = ops.freeCode ? ops.freeCode : &FreeOwnCode;
         (void)freeFn(mem);
         if (errOut) *errOut = "a stub is out of reach";
         return false;
     }
-    if (!rollback::SealExecMemoryOrFree(mem, 64, "clouds", ops)) {
+    x64::Emitter tramp(mem, 32), relay(stub, 32);
+    tramp.bytes(fn, kSteal).jmpAbs(fn + kSteal);
+    relay.jmpAbs(reinterpret_cast<const void*>(&FillHook));
+    if (!tramp.ok() || !relay.ok() || !rollback::SealExecMemoryOrFree(mem, 64, "clouds", ops)) {
         if (errOut) *errOut = "could not seal trampoline memory";
         return false;
     }
     uint8_t jump[kSteal] = {0xE9, 0, 0, 0, 0, 0x90};
-    memcpy(jump + 1, &rel32, 4);
+    guard::EncodeRel32(jump + 1, fn + 5, stub);
     g_orig = reinterpret_cast<FillFn>(mem);
     const rollback::PatchSite site = rollback::PatchSite::MakeCode(fn, jump, kSteal);
     const rollback::RollbackOutcome ro = rollback::ApplyPatchTransaction(
@@ -574,6 +566,7 @@ void CloudEmptyLayerTick()  // monitor thread, every second
 }
 
 
+#ifdef OPF_SELFTEST
 // ---- self-test: a set made here (no game data), its buffer and layout ----
 namespace {
 uint64_t* FakeFName(uint64_t* out, const wchar_t* name, int)
@@ -890,5 +883,6 @@ const char* CloudEmptyLayerTestRollback()
     g_orig = savedOrig;
     return fail;
 }
+#endif  // OPF_SELFTEST
 
 }  // namespace opf

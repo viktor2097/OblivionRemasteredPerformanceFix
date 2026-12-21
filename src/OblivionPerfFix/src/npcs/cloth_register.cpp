@@ -80,7 +80,10 @@
 // compared, 0 mismatches). Nothing else in the call changes (the child actor is still destroyed and respawned as in the
 // game). A refresh inside an EquipBodyPart call (or the reverse) nests: each window completes the builds opened in it.
 #include "common.h"
+#include "npc_common.h"
+#include "pattern.h"
 #include "rollback_safe.h"
+#include "util.h"
 
 #include <atomic>
 #include <cstdarg>
@@ -328,16 +331,9 @@ std::atomic<uint64_t> s_liteRegisters{0}, s_liteBuilds{0}, s_liteLearning{0}, s_
 std::atomic<uint64_t> s_refreshes{0};  // ClothRegisterLiteRefresh: refresh calls run inside the window
 #define CLOTHREG_COUNT_BUILD() ((void)0)
 
-uint64_t NowUs()
-{
-    static LARGE_INTEGER freq{};
-    if (!freq.QuadPart) QueryPerformanceFrequency(&freq);
-    LARGE_INTEGER t;
-    QueryPerformanceCounter(&t);
-    return QpcToMicroseconds(static_cast<uint64_t>(t.QuadPart), static_cast<uint64_t>(freq.QuadPart));
-}
+using util::NowUs;
 
-template <typename T> T Read(const uint8_t* p, size_t off) { T v; memcpy(&v, p + off, sizeof v); return v; }
+template <typename T> T Read(const uint8_t* p, size_t off) { return util::ReadUnaligned<T>(p + off); }
 void*& ProxyOf(uint8_t* comp) { return *reinterpret_cast<void**>(comp + g.proxyOff); }
 bool Registered(const uint8_t* comp) { return (comp[g.registeredOff] & 1) != 0; }
 
@@ -1395,15 +1391,6 @@ bool Fail(const char* what)
     return false;
 }
 
-std::vector<void**> SlotsHolding(const GameModule& game, const void* target)
-{
-    std::vector<void**> out;
-    const uintptr_t want = reinterpret_cast<uintptr_t>(target);
-    for (uint8_t* p = game.rdata.begin; p + 8 <= game.rdata.end; p += 8)
-        if (*reinterpret_cast<const uintptr_t*>(p) == want) out.push_back(reinterpret_cast<void**>(p));
-    return out;
-}
-
 // The function slot of a native table entry {const char* name, FNativeFuncPtr func} whose function matches the pattern.
 void** NativeSlot(const GameModule& game, const char* name, const Pattern& start)
 {
@@ -1412,7 +1399,7 @@ void** NativeSlot(const GameModule& game, const char* name, const Pattern& start
     int hits = 0;
     for (uint8_t* p = game.rdata.begin; p + n <= game.rdata.end; ++p) {
         if (*p != static_cast<uint8_t>(name[0]) || memcmp(p, name, n) != 0 || (p > game.rdata.begin && p[-1] != 0)) continue;
-        for (void** s : SlotsHolding(game, p)) {
+        for (void** s : npc::FindRdataSlots(game, p)) {
             if (reinterpret_cast<uint8_t*>(s + 2) > game.rdata.end) continue;
             auto* fn = static_cast<uint8_t*>(s[1]);
             if (game.text.Contains(fn) && MatchesAt(fn, start) && found != s + 1) { found = s + 1; ++hits; }
@@ -1423,9 +1410,7 @@ void** NativeSlot(const GameModule& game, const char* name, const Pattern& start
 
 const uint8_t* Within(const uint8_t* from, size_t len, const Pattern& p)
 {
-    for (size_t i = 0; i + p.size() <= len; ++i)
-        if (MatchesAt(from + i, p)) return from + i;
-    return nullptr;
+    return npc::FindFirstNearPattern(from, len, p);
 }
 
 bool Find()
@@ -1489,7 +1474,7 @@ bool Find()
     }
 
     // The component's vtable: the only slot holding OnRegister; then RequiresPreEndOfFrameSync and CalcBounds.
-    const std::vector<void**> regSlots = SlotsHolding(game, onRegister);
+    const std::vector<void**> regSlots = npc::FindRdataSlots(game, onRegister);
     if (regSlots.size() != 1) return Fail("cloth component vtable not unique");
     s.vtable = regSlots[0];
     s.requiresSyncSlot = s.vtable + kSlotRequiresSync;
@@ -1524,7 +1509,7 @@ bool Find()
     const std::vector<uint8_t*> equips = FindAll(game.text, ParsePattern(kEquip));
     if (equips.size() != 1) return Fail("EquipBodyPart not found");
     s.equip = equips[0];
-    for (void** slot : SlotsHolding(game, s.equip)) {
+    for (void** slot : npc::FindRdataSlots(game, s.equip)) {
         if (s.numEquipSlots == 4) return Fail("EquipBodyPart: too many vtable slots");
         s.equipSlots[s.numEquipSlots++] = slot;
     }
@@ -1615,17 +1600,13 @@ bool RedirectCall(uint8_t* call, void* hook, bool liveExposed)
 {
     uint8_t* const stub = AllocNearGame(16);
     if (!stub) return false;
-    const int64_t rel = stub - (call + 5);
-    if (rel != static_cast<int32_t>(rel)) {
+    rollback::PatchSite site{};
+    if (!npc::MakeDisp4Patch(call, stub, &site)) {
         FreeOwnCode(stub);
         return false;
     }
-    const uint8_t jmpAbs[6] = {0xFF, 0x25, 0, 0, 0, 0};
-    memcpy(stub, jmpAbs, sizeof jmpAbs);
-    memcpy(stub + sizeof jmpAbs, &hook, sizeof hook);
+    npc::WriteJumpStub(stub, hook);
     if (!rollback::SealExecMemoryOrFree(stub, 16, "clothreg")) return false;
-    const int32_t rel32 = static_cast<int32_t>(rel);
-    const rollback::PatchSite site = rollback::PatchSite::MakeCode(call + 1, &rel32, 4);
     return rollback::ApplyPatchTransaction(
         std::span<const rollback::PatchSite>(&site, 1), stub, {}, liveExposed, "clothreg").applied;
 }
@@ -1727,31 +1708,16 @@ bool InstallClothRegisterSkip(bool beforeGameCode)
     g_equip = reinterpret_cast<EquipFn>(g.equip);
     const bool liveExposed = !beforeGameCode;
     bool ok = false;
-    {
-        uint8_t* const regStubs = AllocNearGame(32);
-        if (regStubs) {
-            const int64_t relOnReg = regStubs - (g.onRegisterCall + 5);
-            const int64_t relSetAsset = (regStubs + 16) - (g.setAssetCall + 5);
-            if (relOnReg == static_cast<int32_t>(relOnReg) && relSetAsset == static_cast<int32_t>(relSetAsset)) {
-                const uint8_t jmpAbs[6] = {0xFF, 0x25, 0, 0, 0, 0};
-                void* const onRegHook = reinterpret_cast<void*>(&OnRegisterRecreateHook);
-                void* const setAssetHook = reinterpret_cast<void*>(&SetAssetRecreateHook);
-                memcpy(regStubs, jmpAbs, sizeof jmpAbs);
-                memcpy(regStubs + sizeof jmpAbs, &onRegHook, sizeof onRegHook);
-                memcpy(regStubs + 16, jmpAbs, sizeof jmpAbs);
-                memcpy(regStubs + 16 + sizeof jmpAbs, &setAssetHook, sizeof setAssetHook);
-                if (rollback::SealExecMemoryOrFree(regStubs, 32, "clothreg")) {
-                    const int32_t rOnReg = static_cast<int32_t>(relOnReg);
-                    const int32_t rSetAsset = static_cast<int32_t>(relSetAsset);
-                    const rollback::PatchSite regSites[2] = {
-                        rollback::PatchSite::MakeCode(g.onRegisterCall + 1, &rOnReg, 4),
-                        rollback::PatchSite::MakeCode(g.setAssetCall + 1, &rSetAsset, 4),
-                    };
-                    ok = rollback::ApplyPatchTransaction(regSites, regStubs, {}, liveExposed, "clothreg").applied;
-                }
-            } else {
-                FreeOwnCode(regStubs);
-            }
+    if (uint8_t* const regStubs = AllocNearGame(32)) {
+        rollback::PatchSite regSites[2]{};
+        if (npc::MakeDisp4Patch(g.onRegisterCall, regStubs, &regSites[0]) &&
+            npc::MakeDisp4Patch(g.setAssetCall, regStubs + 16, &regSites[1])) {
+            npc::WriteJumpStub(regStubs, reinterpret_cast<const void*>(&OnRegisterRecreateHook));
+            npc::WriteJumpStub(regStubs + 16, reinterpret_cast<const void*>(&SetAssetRecreateHook));
+            if (rollback::SealExecMemoryOrFree(regStubs, 32, "clothreg"))
+                ok = rollback::ApplyPatchTransaction(regSites, regStubs, {}, liveExposed, "clothreg").applied;
+        } else {
+            FreeOwnCode(regStubs);
         }
     }
     if (!ok) return Fail("could not redirect the calls");
@@ -1767,29 +1733,15 @@ bool InstallClothRegisterSkip(bool beforeGameCode)
         g_onUnregister = reinterpret_cast<RecreateFn>(*g.onUnregisterSlot);
         g_ccUpdate = reinterpret_cast<CcUpdateFn>(RipTarget(g.ccUpdateCall, 1, 5));
         bool liteOk = false;
-        uint8_t* const liteStubs = AllocNearGame(32);
-        if (liteStubs) {
-            const int64_t relUpd = liteStubs - (g.ccUpdateCall + 5);
-            const int64_t relAdd = (liteStubs + 16) - (g.addRulesCall + 5);
-            if (relUpd == static_cast<int32_t>(relUpd) && relAdd == static_cast<int32_t>(relAdd)) {
-                const uint8_t jmpAbs[6] = {0xFF, 0x25, 0, 0, 0, 0};
-                void* const updHook = reinterpret_cast<void*>(&CcUpdateHook);
-                void* const addHook = reinterpret_cast<void*>(&AddRulesHook);
-                memcpy(liteStubs, jmpAbs, sizeof jmpAbs);
-                memcpy(liteStubs + sizeof jmpAbs, &updHook, sizeof updHook);
-                memcpy(liteStubs + 16, jmpAbs, sizeof jmpAbs);
-                memcpy(liteStubs + 16 + sizeof jmpAbs, &addHook, sizeof addHook);
-                if (rollback::SealExecMemoryOrFree(liteStubs, 32, "clothreg-lite")) {
-                    const int32_t rUpd = static_cast<int32_t>(relUpd);
-                    const int32_t rAdd = static_cast<int32_t>(relAdd);
-                    const rollback::PatchSite liteSites[3] = {
-                        rollback::PatchSite::MakePointer(g.onUnregisterSlot, reinterpret_cast<void*>(&OnUnregisterHook)),
-                        rollback::PatchSite::MakeCode(g.ccUpdateCall + 1, &rUpd, 4),
-                        rollback::PatchSite::MakeCode(g.addRulesCall + 1, &rAdd, 4),
-                    };
-                    liteOk = rollback::ApplyPatchTransaction(
-                        liteSites, liteStubs, {}, liveExposed, "clothreg-lite").applied;
-                }
+        if (uint8_t* const liteStubs = AllocNearGame(32)) {
+            rollback::PatchSite liteSites[3]{
+                rollback::PatchSite::MakePointer(g.onUnregisterSlot, reinterpret_cast<void*>(&OnUnregisterHook)), {}, {}};
+            if (npc::MakeDisp4Patch(g.ccUpdateCall, liteStubs, &liteSites[1]) &&
+                npc::MakeDisp4Patch(g.addRulesCall, liteStubs + 16, &liteSites[2])) {
+                npc::WriteJumpStub(liteStubs, reinterpret_cast<const void*>(&CcUpdateHook));
+                npc::WriteJumpStub(liteStubs + 16, reinterpret_cast<const void*>(&AddRulesHook));
+                if (rollback::SealExecMemoryOrFree(liteStubs, 32, "clothreg-lite"))
+                    liteOk = rollback::ApplyPatchTransaction(liteSites, liteStubs, {}, liveExposed, "clothreg-lite").applied;
             } else {
                 FreeOwnCode(liteStubs);
             }
@@ -2001,6 +1953,7 @@ bool ClothRegisterInfo(ClothRegisterInfoOut* out)
     return true;
 }
 
+#ifdef OPF_SELFTEST
 ClothRegisterStats GetClothRegisterStats()
 {
     ClothRegisterStats s;
@@ -2071,5 +2024,6 @@ void ClothRegisterLiteTestSetup(void* addRules, void* ccEnable, void* ccUpdate)
     g.ccUpdateCall = static_cast<uint8_t*>(ccUpdate);
     for (LiteRec& r : g_recs) r.used = false;
 }
+#endif  // OPF_SELFTEST
 
 }  // namespace opf

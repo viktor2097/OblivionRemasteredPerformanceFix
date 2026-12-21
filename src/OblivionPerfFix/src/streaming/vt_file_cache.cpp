@@ -144,6 +144,7 @@ void LogVtFileCacheSizeLive()
         (*g_blockSizeVar * nb) / 1024, g_setBlocks && nb == g_setBlocks ? "ours" : "game/ini");
 }
 
+#ifdef OPF_SELFTEST
 bool VtFileCacheTestDiscover(const GameModule& game, uint32_t rva[2], const char** why)
 {
     int32_t* bs = nullptr;
@@ -154,5 +155,6 @@ bool VtFileCacheTestDiscover(const GameModule& game, uint32_t rva[2], const char
     rva[1] = static_cast<uint32_t>(reinterpret_cast<uint8_t*>(nb) - game.base);
     return true;
 }
+#endif
 
 }  // namespace opf

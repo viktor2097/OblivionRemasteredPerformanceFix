@@ -51,7 +51,7 @@
 // The block summaries (box, largest extent, flags) and the dirty flags are plain arrays indexed by block (BlockSummaries()):
 // the same "which blocks can matter this frame" test could later feed a GPU pass that tests only those blocks' groups.
 #include "common.h"
-#include "rollback_safe.h"
+#include "render_common.h"
 
 #include <windows.h>
 
@@ -67,6 +67,8 @@
 
 namespace opf {
 namespace {
+using render::Rd;
+using render::Wr;
 
 // ---- The game's code (build 19115871; found by pattern, offsets read or pinned by the patterns) ----
 
@@ -227,7 +229,9 @@ int32_t g_lastNum = 0;
 // reset seen while not culling (mode 0: the list entries it empties are not read), a misaligned task, a proof mismatch.
 std::atomic<bool> g_needAll{true};
 std::atomic<bool> g_prepSinceReset{true};
+#ifdef OPF_SELFTEST
 bool g_testLegacyGap = false;                  // self-test only: the first version's mode handling (finding 1 reproduced)
+#endif
 int g_lastMode = 0;
 double g_tscToMs = 0;
 
@@ -256,9 +260,6 @@ constexpr int kMaxMismatchLog = 8;
 Mismatch g_mm[kMaxMismatchLog];
 std::atomic<int> g_mmCount{0};
 int g_mmLogged = 0;
-
-template <class T> T Rd(const void* p, uint32_t off) { T v; memcpy(&v, static_cast<const uint8_t*>(p) + off, sizeof v); return v; }
-template <class T> void Wr(void* p, uint32_t off, T v) { memcpy(static_cast<uint8_t*>(p) + off, &v, sizeof v); }
 
 bool Allocated(const uint8_t* pg, int32_t g)
 {
@@ -646,7 +647,10 @@ void LumenScanCullListsReset(const void* lsdv)
     if (!g_mode.load(std::memory_order_relaxed)) {
         // Not culling: what this reset empties is not read, so nothing the summaries say can be trusted any more.
         g_prep.resetsOff.fetch_add(1, std::memory_order_relaxed);
-        if (!g_testLegacyGap) g_needAll.store(true, std::memory_order_relaxed);
+#ifdef OPF_SELFTEST
+        if (!g_testLegacyGap)
+#endif
+        g_needAll.store(true, std::memory_order_relaxed);
         return;
     }
     const uint8_t* const lsd = static_cast<const uint8_t*>(lsdv);
@@ -727,43 +731,22 @@ bool Discover(const GameModule& game, ScanSites* s, const char** why)
 constexpr size_t kPrepStubMax = 128;
 size_t BuildPrepStub(uint8_t* m, const void* prep, const void* original, const void* post)
 {
-    const auto Put = [&m](std::initializer_list<uint8_t> b) { for (uint8_t x : b) *m++ = x; };
-    const auto Ptr = [&m](const void* p) { memcpy(m, &p, 8); m += 8; };
-    uint8_t* const start = m;
-    Put({0x48, 0x83, 0xEC, 0x58});                    // sub rsp,58h
-    Put({0x48, 0x89, 0x4C, 0x24, 0x30});              // mov [rsp+30h],rcx
-    Put({0x48, 0x89, 0x54, 0x24, 0x38});              // mov [rsp+38h],rdx
-    Put({0x4C, 0x89, 0x44, 0x24, 0x40});              // mov [rsp+40h],r8
-    Put({0x4C, 0x89, 0x4C, 0x24, 0x48});              // mov [rsp+48h],r9
-    Put({0xF2, 0x0F, 0x11, 0x54, 0x24, 0x50});        // movsd [rsp+50h],xmm2
-    Put({0xF2, 0x0F, 0x11, 0x5C, 0x24, 0x28});        // movsd [rsp+28h],xmm3 (above the callee's 20h home area)
-    Put({0x48, 0xB8}); Ptr(prep);                     // mov rax,Prep
-    Put({0xFF, 0xD0});                                // call rax (rcx = LumenSceneData)
-    Put({0x48, 0x8B, 0x4C, 0x24, 0x30});              // mov rcx,[rsp+30h]
-    Put({0x48, 0x8B, 0x54, 0x24, 0x38});              // mov rdx,[rsp+38h]
-    Put({0x4C, 0x8B, 0x44, 0x24, 0x40});              // mov r8,[rsp+40h]
-    Put({0x4C, 0x8B, 0x4C, 0x24, 0x48});              // mov r9,[rsp+48h]
-    Put({0xF2, 0x0F, 0x10, 0x54, 0x24, 0x50});        // movsd xmm2,[rsp+50h]
-    Put({0xF2, 0x0F, 0x10, 0x5C, 0x24, 0x28});        // movsd xmm3,[rsp+28h]
-    Put({0x48, 0x8B, 0x84, 0x24, 0x80, 0, 0, 0});     // mov rax,[rsp+80h]  the caller's fifth argument
-    Put({0x48, 0x89, 0x44, 0x24, 0x20});              // mov [rsp+20h],rax
-    Put({0x48, 0xB8}); Ptr(original);                 // mov rax,UpdateSurfaceCachePrimitives
-    Put({0xFF, 0xD0});                                // call rax
-    Put({0x48, 0xB8}); Ptr(post);                     // mov rax,Post
-    Put({0xFF, 0xD0});                                // call rax
-    Put({0x48, 0x83, 0xC4, 0x58});                    // add rsp,58h
-    Put({0xC3});                                      // ret
-    return static_cast<size_t>(m - start);
+    x64::Emitter em(m, kPrepStubMax);
+    em.bytes({0x48, 0x83, 0xEC, 0x58, 0x48, 0x89, 0x4C, 0x24, 0x30, 0x48, 0x89, 0x54, 0x24, 0x38,
+              0x4C, 0x89, 0x44, 0x24, 0x40, 0x4C, 0x89, 0x4C, 0x24, 0x48,
+              0xF2, 0x0F, 0x11, 0x54, 0x24, 0x50, 0xF2, 0x0F, 0x11, 0x5C, 0x24, 0x28})
+      .movRax(reinterpret_cast<uintptr_t>(prep)).bytes({0xFF, 0xD0})
+      .bytes({0x48, 0x8B, 0x4C, 0x24, 0x30, 0x48, 0x8B, 0x54, 0x24, 0x38,
+              0x4C, 0x8B, 0x44, 0x24, 0x40, 0x4C, 0x8B, 0x4C, 0x24, 0x48,
+              0xF2, 0x0F, 0x10, 0x54, 0x24, 0x50, 0xF2, 0x0F, 0x10, 0x5C, 0x24, 0x28,
+              0x48, 0x8B, 0x84, 0x24, 0x80, 0, 0, 0, 0x48, 0x89, 0x44, 0x24, 0x20})
+      .movRax(reinterpret_cast<uintptr_t>(original)).bytes({0xFF, 0xD0})
+      .movRax(reinterpret_cast<uintptr_t>(post)).bytes({0xFF, 0xD0})
+      .bytes({0x48, 0x83, 0xC4, 0x58, 0xC3});
+    return em.ok() ? em.size() : kPrepStubMax + 1;
 }
 // Its unwind data: version 1, prolog 4 bytes, one code: at 4, UWOP_ALLOC_SMALL (58h - 8) / 8 = 10.
 constexpr uint8_t kPrepUnwind[8] = {0x01, 0x04, 0x01, 0x00, 0x04, 0xA2, 0x00, 0x00};
-
-void WriteJmpAbs(uint8_t* m, const void* target)
-{
-    const uint8_t jmpAbs[6] = {0xFF, 0x25, 0, 0, 0, 0};
-    memcpy(m, jmpAbs, 6);
-    memcpy(m + 6, &target, 8);
-}
 
 bool AllocState()
 {
@@ -775,25 +758,24 @@ bool AllocState()
 
 void CalibrateTsc()
 {
-    LARGE_INTEGER f, q0, q1;
-    QueryPerformanceFrequency(&f);
-    QueryPerformanceCounter(&q0);
+    const uint64_t waitTicks = util::QpcFreq() / 50u;
+    const uint64_t q0 = util::NowTicks();
     const uint64_t t0 = __rdtsc();
-    do QueryPerformanceCounter(&q1); while (q1.QuadPart - q0.QuadPart < f.QuadPart / 50);
+    uint64_t q1 = q0;
+    do { q1 = util::NowTicks(); } while (q1 - q0 < waitTicks);
     const uint64_t t1 = __rdtsc();
-    const double ms = static_cast<double>(q1.QuadPart - q0.QuadPart) * 1000.0 / static_cast<double>(f.QuadPart);
-    g_tscToMs = ms / static_cast<double>(t1 - t0);
+    g_tscToMs = util::TicksToMs(q1 - q0) / static_cast<double>(t1 - t0);
 }
 
 struct Snap { uint64_t v[48]; };
 Snap g_last[2]{};          // [0] the release line, [1] the lab's detailed lines
-LARGE_INTEGER g_lastQ[2]{};
 
-// Every change of the mode leaves every block dirty: nothing is tracked while off, and a value change is the only moment the
-// cull can't account for. needAll first, then the mode (a Prep that sees the new mode also sees needAll).
 void ChangeMode(int v)
 {
-    if (!g_testLegacyGap) g_needAll.store(true, std::memory_order_seq_cst);
+#ifdef OPF_SELFTEST
+    if (!g_testLegacyGap)
+#endif
+    g_needAll.store(true, std::memory_order_seq_cst);
     g_mode.store(v, std::memory_order_seq_cst);
 }
 
@@ -832,10 +814,8 @@ void LogLumenScanCullStats(bool detailed)
     n.v[33] = L(g_prep.resetsOff);
     n.v[34] = L(g_prep.resetsNoPrep);
     n.v[35] = L(g_prep.verifyFallback);
-    LARGE_INTEGER q;
-    QueryPerformanceCounter(&q);
     const auto D = [&](int k) { return static_cast<unsigned long long>(n.v[k] - g_last[li].v[k]); };
-    if (D(0) == 0 && D(22) == 0) { g_last[li] = n; g_lastQ[li] = q; return; }
+    if (D(0) == 0 && D(22) == 0) { g_last[li] = n; return; }
     const double frames = D(22) ? static_cast<double>(D(22)) : 1.0;
     const double groups = static_cast<double>(D(10) + D(11));
     const int mm = g_mmCount.load(std::memory_order_relaxed);
@@ -852,12 +832,8 @@ void LogLumenScanCullStats(bool detailed)
             g_mode.load(), D(22), groups / frames, groups > 0 ? 100.0 * static_cast<double>(D(10)) / groups : 0.0,
             static_cast<double>(D(21)) * g_tscToMs / frames, D(19), D(20),
             static_cast<unsigned long long>(gRes), static_cast<unsigned long long>(gSav), static_cast<unsigned long long>(gAdd));
-        g_last[li] = n;
-        g_lastQ[li] = q;
-        return;
     }
     g_last[li] = n;
-    g_lastQ[li] = q;
 }
 
 // Start-up only (version.dll). key = LumenScanCull at start-up; 0 = not installed.
@@ -903,7 +879,7 @@ bool InstallLumenScanCull(bool beforeGameCode, int key)
                      kOffGather = (kOffTable + sizeof(RUNTIME_FUNCTION) + 15) & ~size_t{15}, kSize = kOffGather + 32;
     uint8_t* const mem = AllocNearGame(kSize);
     if (!mem) { Log("[lumenscan] LumenScanCull: no memory near the game's code: not installed"); return false; }
-    WriteJmpAbs(mem, reinterpret_cast<const void*>(&LumenScanCullTask));
+    render::WriteJmpAbs(mem, reinterpret_cast<const void*>(&LumenScanCullTask));
     const size_t len = BuildPrepStub(mem + kOffPrep, reinterpret_cast<const void*>(&LumenScanCullPrep), s.dispatch, reinterpret_cast<const void*>(&LumenScanCullPost));
     if (len > kPrepStubMax) {
         FreeOwnCode(mem);
@@ -912,26 +888,16 @@ bool InstallLumenScanCull(bool beforeGameCode, int key)
     }
     memcpy(mem + kOffUnwind, kPrepUnwind, sizeof kPrepUnwind);
     auto* const table = reinterpret_cast<RUNTIME_FUNCTION*>(mem + kOffTable);
-    table[0].BeginAddress = static_cast<DWORD>(kOffPrep);
-    table[0].EndAddress = static_cast<DWORD>(kOffPrep + len);
-    table[0].UnwindData = static_cast<DWORD>(kOffUnwind);
-    auto calcRel32 = [](const uint8_t* insn, const uint8_t* target, int32_t* out) -> bool {
-        const int64_t d = target - (insn + 5);
-        const int32_t rel = static_cast<int32_t>(d);
-        if (d != rel) return false;
-        *out = rel;
-        return true;
-    };
-    int32_t relThunk = 0, relCall = 0, relGather = 0;
-    if (!calcRel32(s.thunkJmp, mem, &relThunk) || !calcRel32(s.call, mem + kOffPrep, &relCall)) {
+    table[0] = RUNTIME_FUNCTION{static_cast<DWORD>(kOffPrep), static_cast<DWORD>(kOffPrep + len), static_cast<DWORD>(kOffUnwind)};
+    if (!util::FitsRel32(s.thunkJmp + 5, mem) || !util::FitsRel32(s.call + 5, mem + kOffPrep)) {
         FreeOwnCode(mem);
         Log("[lumenscan] LumenScanCull: stub out of reach: not installed");
         return false;
     }
-    const bool useGather = (gatherCall && gatherResize && calcRel32(gatherCall, mem + kOffGather, &relGather));
+    const bool useGather = (gatherCall && gatherResize && util::FitsRel32(gatherCall + 5, mem + kOffGather));
     if (useGather) {
         mem[kOffGather + 0] = 0x4C; mem[kOffGather + 1] = 0x8B; mem[kOffGather + 2] = 0xC5;  // mov r8, rbp
-        WriteJmpAbs(mem + kOffGather + 3, reinterpret_cast<const void*>(&LumenGatherReserveHook));
+        render::WriteJmpAbs(mem + kOffGather + 3, reinterpret_cast<const void*>(&LumenGatherReserveHook));
     }
     if (!rollback::SealExecMemoryOrFree(mem, kSize, "lumenscan")) return false;
     if (!rollback::RegisterUnwindOrFree(mem, table, 1, "lumenscan")) return false;
@@ -951,9 +917,9 @@ bool InstallLumenScanCull(bool beforeGameCode, int key)
     g_ready = true;
     rollback::PatchSite patchSites[3]{};
     size_t siteCount = 0;
-    patchSites[siteCount++] = rollback::PatchSite::MakeCode(s.thunkJmp + 1, &relThunk, 4);
-    patchSites[siteCount++] = rollback::PatchSite::MakeCode(s.call + 1, &relCall, 4);
-    if (useGather) patchSites[siteCount++] = rollback::PatchSite::MakeCode(gatherCall + 1, &relGather, 4);
+    patchSites[siteCount++] = render::MakeRel32DispSite(s.thunkJmp, mem);
+    patchSites[siteCount++] = render::MakeRel32DispSite(s.call, mem + kOffPrep);
+    if (useGather) patchSites[siteCount++] = render::MakeRel32DispSite(gatherCall, mem + kOffGather);
     const rollback::RollbackOutcome outcome = rollback::ApplyPatchTransaction(
         std::span<const rollback::PatchSite>(patchSites, siteCount), mem, unwind, /*liveExposed=*/false, "lumenscan");
     if (!outcome.applied) {
@@ -979,6 +945,7 @@ bool InstallLumenScanCull(bool beforeGameCode, int key)
 }
 
 // ---- Self-test entry points ----
+#ifdef OPF_SELFTEST
 
 int LumenScanCullTestDiscover(const GameModule& game, uint32_t rva[4], uint32_t* pgOff, uint32_t* viewSpecOff)
 {
@@ -1052,81 +1019,6 @@ void LumenScanCullTestFreeStub(uint8_t* mem)
     }
 }
 
-namespace {
-struct ScanRbState {
-    bool failProtect = false;
-    bool failFlush = false;
-    bool failAddFn = false;
-    bool failDelFn = false;
-    int failWriteAt = 0;
-    bool failRestore = false;
-    int writeCalls = 0;
-    int addFnCalls = 0;
-    int delFnCalls = 0;
-    int freeCalls = 0;
-    int tornCalls = 0;
-};
-ScanRbState* g_scanRb = nullptr;
-void ScanRbOnTorn(const char*, const void*, size_t, void*)
-{
-    if (g_scanRb) ++g_scanRb->tornCalls;
-}
-BOOL ScanRbProtect(void* a, size_t n, DWORD p, DWORD* o)
-{
-    if (g_scanRb && g_scanRb->failProtect) return FALSE;
-    return VirtualProtect(a, n, p, o);
-}
-BOOL ScanRbFlush(HANDLE h, const void* a, size_t n)
-{
-    if (g_scanRb && g_scanRb->failFlush) return FALSE;
-    return FlushInstructionCache(h, a, n);
-}
-BOOLEAN ScanRbAddFn(PRUNTIME_FUNCTION rf, DWORD cnt, DWORD64 base)
-{
-    if (g_scanRb) {
-        ++g_scanRb->addFnCalls;
-        if (g_scanRb->failAddFn) return FALSE;
-    }
-    return RtlAddFunctionTable(rf, cnt, base);
-}
-BOOLEAN ScanRbDelFn(PRUNTIME_FUNCTION rf)
-{
-    if (g_scanRb) {
-        ++g_scanRb->delFnCalls;
-        if (g_scanRb->failDelFn) return FALSE;
-    }
-    return RtlDeleteFunctionTable(rf);
-}
-BOOL ScanRbFree(void* base)
-{
-    if (g_scanRb) ++g_scanRb->freeCalls;
-    return FreeOwnCode(base);
-}
-bool ScanRbWrite(void* at, std::span<const uint8_t> bytes)
-{
-    if (!g_scanRb) return WriteCode(at, bytes);
-    const int call = ++g_scanRb->writeCalls;
-    if (g_scanRb->failWriteAt > 0 && call == g_scanRb->failWriteAt) {
-        // Leave partial 2-byte tear on failing site before returning false
-        if (bytes.size() >= 2) {
-            DWORD old = 0;
-            if (VirtualProtect(at, bytes.size(), PAGE_EXECUTE_READWRITE, &old) != FALSE) {
-                memcpy(at, bytes.data(), 2);
-                VirtualProtect(at, bytes.size(), old, &old);
-            }
-        }
-        return false;
-    }
-    if (g_scanRb->failWriteAt > 0 && call > g_scanRb->failWriteAt && g_scanRb->failRestore) return false;
-    DWORD old = 0;
-    if (VirtualProtect(at, bytes.size(), PAGE_EXECUTE_READWRITE, &old) == FALSE) return false;
-    memcpy(at, bytes.data(), bytes.size());
-    VirtualProtect(at, bytes.size(), old, &old);
-    FlushInstructionCache(GetCurrentProcess(), at, bytes.size());
-    return true;
-}
-}  // namespace
-
 // Self-test (rollback): exercises LumenScanCull's RX seal, fail-closed unwind registration, reset-observer failure cleanup,
 // and 3-site transaction rollback/retention on private memory with injectable RollbackOps. Returns nullptr on pass.
 const char* LumenScanCullTestRollback()
@@ -1154,16 +1046,14 @@ const char* LumenScanCullTestRollback()
     auto runStage = [&](const rollback::RollbackOps& ops, bool failResetObserve, rollback::RollbackOutcome* txOut) -> bool {
         uint8_t* const mem = AllocNearGame(kSize);
         if (!mem) return false;
-        WriteJmpAbs(mem, reinterpret_cast<const void*>(&LumenScanCullTask));
+        render::WriteJmpAbs(mem, reinterpret_cast<const void*>(&LumenScanCullTask));
         const size_t len = BuildPrepStub(mem + kOffPrep, reinterpret_cast<const void*>(&LumenScanCullPrep), fakeExe + 0x100,
                                          reinterpret_cast<const void*>(&LumenScanCullPost));
         memcpy(mem + kOffUnwind, kPrepUnwind, sizeof kPrepUnwind);
         auto* const table = reinterpret_cast<RUNTIME_FUNCTION*>(mem + kOffTable);
-        table[0].BeginAddress = static_cast<DWORD>(kOffPrep);
-        table[0].EndAddress = static_cast<DWORD>(kOffPrep + len);
-        table[0].UnwindData = static_cast<DWORD>(kOffUnwind);
+        table[0] = RUNTIME_FUNCTION{static_cast<DWORD>(kOffPrep), static_cast<DWORD>(kOffPrep + len), static_cast<DWORD>(kOffUnwind)};
         mem[kOffGather + 0] = 0x4C; mem[kOffGather + 1] = 0x8B; mem[kOffGather + 2] = 0xC5;
-        WriteJmpAbs(mem + kOffGather + 3, reinterpret_cast<const void*>(&LumenGatherReserveHook));
+        render::WriteJmpAbs(mem + kOffGather + 3, reinterpret_cast<const void*>(&LumenGatherReserveHook));
         if (!rollback::SealExecMemoryOrFree(mem, kSize, "lumenscan-test", ops)) return false;
         if (!rollback::RegisterUnwindOrFree(mem, table, 1, "lumenscan-test", ops)) return false;
         const rollback::UnwindReg uw{table, true};
@@ -1173,93 +1063,58 @@ const char* LumenScanCullTestRollback()
             if (txOut) *txOut = cl;
             return false;
         }
-        const int32_t r0 = static_cast<int32_t>(mem - (sThunk + 5));
-        const int32_t r1 = static_cast<int32_t>((mem + kOffPrep) - (sCall + 5));
-        const int32_t r2 = static_cast<int32_t>((mem + kOffGather) - (sGather + 5));
         const rollback::PatchSite sites[3] = {
-            rollback::PatchSite::MakeCode(sThunk + 1, &r0, 4),
-            rollback::PatchSite::MakeCode(sCall + 1, &r1, 4),
-            rollback::PatchSite::MakeCode(sGather + 1, &r2, 4),
+            render::MakeRel32DispSite(sThunk, mem),
+            render::MakeRel32DispSite(sCall, mem + kOffPrep),
+            render::MakeRel32DispSite(sGather, mem + kOffGather),
         };
         const rollback::RollbackOutcome ro = rollback::ApplyPatchTransaction(sites, mem, uw, false, "lumenscan-test", ops);
         if (txOut) *txOut = ro;
         return ro.applied;
     };
 
-    // 1. RX VirtualProtect, FlushInstructionCache, and RtlAddFunctionTable failures abort before any write
     for (int mode = 0; mode < 3 && !fail; ++mode) {
         resetSites();
-        ScanRbState st{};
+        render::RollbackHarness st{};
         st.failProtect = (mode == 0);
         st.failFlush = (mode == 1);
         st.failAddFn = (mode == 2);
-        g_scanRb = &st;
-        rollback::RollbackOps ops{};
-        ops.protectMem = &ScanRbProtect;
-        ops.flushCache = &ScanRbFlush;
-        ops.addFnTable = &ScanRbAddFn;
-        ops.deleteFnTable = &ScanRbDelFn;
-        ops.freeCode = &ScanRbFree;
-        ops.writeCode = &ScanRbWrite;
-        const bool ok = runStage(ops, false, nullptr);
-        g_scanRb = nullptr;
+        render::RollbackHarnessScope scope(st);
+        const bool ok = runStage(st.MakeOps(), false, nullptr);
         if (ok || !sitesStock() || st.writeCalls != 0 || st.freeCalls != 1)
             fail = "lumenscan rollback: RX/flush/unwind failure must abort before EXE write and free mem";
         else if (mode < 2 && st.addFnCalls != 0)
             fail = "lumenscan rollback: RX/flush failure must abort before RtlAddFunctionTable";
     }
-
-    // 2. LumenListsResetObserve failure cleanly deregisters unwind and frees mem
     if (!fail) {
         resetSites();
-        ScanRbState st{};
-        g_scanRb = &st;
-        rollback::RollbackOps ops{};
-        ops.addFnTable = &ScanRbAddFn;
-        ops.deleteFnTable = &ScanRbDelFn;
-        ops.freeCode = &ScanRbFree;
-        ops.writeCode = &ScanRbWrite;
+        render::RollbackHarness st{};
+        render::RollbackHarnessScope scope(st);
         rollback::RollbackOutcome cl{};
-        const bool ok = runStage(ops, true, &cl);
-        g_scanRb = nullptr;
+        const bool ok = runStage(st.MakeOps(false, false, true, false), true, &cl);
         if (ok || !sitesStock() || !cl.unwindDeleted || !cl.codeFreed || st.delFnCalls != 1 || st.freeCalls != 1)
             fail = "lumenscan rollback: failed reset observe must deregister unwind and free mem";
     }
-
-    // 3. 3-site transaction failure at site 3 (gatherCall) rolls back all 3 sites, deletes unwind, and frees mem
     if (!fail) {
         resetSites();
-        ScanRbState st{};
+        render::RollbackHarness st{};
         st.failWriteAt = 3;
-        g_scanRb = &st;
-        rollback::RollbackOps ops{};
-        ops.addFnTable = &ScanRbAddFn;
-        ops.deleteFnTable = &ScanRbDelFn;
-        ops.freeCode = &ScanRbFree;
-        ops.writeCode = &ScanRbWrite;
+        st.partialBytes = 2;
+        render::RollbackHarnessScope scope(st);
         rollback::RollbackOutcome ro{};
-        const bool ok = runStage(ops, false, &ro);
-        g_scanRb = nullptr;
+        const bool ok = runStage(st.MakeOps(false, false, true, false), false, &ro);
         if (ok || !sitesStock() || !ro.allRestored || !ro.unwindDeleted || !ro.codeFreed || !ro.canClearOriginals)
             fail = "lumenscan rollback: 3-site partial failure must roll back all sites, delete unwind, and free mem";
     }
-
-    // 4. 3-site transaction failure with torn bytes and failed restore invokes onTornInstruction and retains mem + unwind
     if (!fail) {
         resetSites();
-        ScanRbState st{};
+        render::RollbackHarness st{};
         st.failWriteAt = 2;
+        st.partialBytes = 2;
         st.failRestore = true;
-        g_scanRb = &st;
-        rollback::RollbackOps ops{};
-        ops.addFnTable = &ScanRbAddFn;
-        ops.deleteFnTable = &ScanRbDelFn;
-        ops.freeCode = &ScanRbFree;
-        ops.writeCode = &ScanRbWrite;
-        ops.onTornInstruction = &ScanRbOnTorn;
+        render::RollbackHarnessScope scope(st);
         rollback::RollbackOutcome ro{};
-        const bool ok = runStage(ops, false, &ro);
-        g_scanRb = nullptr;
+        const bool ok = runStage(st.MakeOps(false, false, true, true), false, &ro);
         if (ok || ro.allRestored || ro.unwindDeleted || ro.codeFreed || ro.canClearOriginals || st.freeCalls != 0 ||
             !ro.tornInstruction || st.tornCalls != 1)
             fail = "lumenscan rollback: unrepairable torn rollback must invoke onTornInstruction and retain mem/unwind";
@@ -1268,5 +1123,6 @@ const char* LumenScanCullTestRollback()
     FreeOwnCode(fakeExe);
     return fail;
 }
+#endif  // OPF_SELFTEST
 
 }  // namespace opf

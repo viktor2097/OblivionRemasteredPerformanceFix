@@ -26,8 +26,7 @@
 // NEW data, and the changed path (exe+0x490B5A0, which repeats the compare, then assigns the whole struct) overwrites the
 // marked int before it broadcasts, all inside one synchronous game-thread call: the marked value is never seen. The
 // changed path's compare is pattern-checked too (kAssignCmp), so a game update that changed it turns the fix off.
-#include "common.h"
-#include "rollback_safe.h"
+#include "guard_common.h"
 
 #include <atomic>
 #include <cmath>
@@ -199,10 +198,7 @@ bool ApplyPersuasionWheelResetFix()
         FreeOwnCode(stub);
         return Fail("stub out of reach");
     }
-    const uint8_t jmp[] = {0xFF, 0x25, 0, 0, 0, 0};
-    void* const hook = reinterpret_cast<void*>(&WheelDataHook);
-    memcpy(stub, jmp, sizeof jmp);
-    memcpy(stub + sizeof jmp, &hook, sizeof hook);
+    x64::Emitter(stub, 16).jmpAbs(reinterpret_cast<void*>(&WheelDataHook));
     if (!rollback::SealExecMemoryOrFree(stub, 16, "perswheel")) {
         return Fail("stub protection");
     }
@@ -244,6 +240,7 @@ void LogPersuasionWheelResetFixStats()
     g_sendsLogged = sends;
 }
 
+#ifdef OPF_SELFTEST
 bool PersuasionWheelResetFixInfo(PersuasionWheelResetInfo* out)
 {
     if (!g_stub) return false;
@@ -272,5 +269,6 @@ void PersuasionWheelResetTestSetup(void* fakeSetter)
     g_sendsLogged = 0;
     g_detailLines = 0;
 }
+#endif  // OPF_SELFTEST
 
 }  // namespace opf

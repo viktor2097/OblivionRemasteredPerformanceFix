@@ -53,7 +53,10 @@
 // [Fixes] UploadPagePreGrow = 0 (default until the release): off; 1: on (needs UploadMemoryKeep). Start-up install, then live.
 // Hidden: UploadPagePreGrowTarget (40, 24..64), UploadPagePreGrowQuietMs (300, 0..2000), UploadPageStats (0/1).
 #include "common.h"
+#include "detour.h"
+#include "pattern.h"
 #include "rollback_safe.h"
+#include "util.h"
 
 #include <windows.h>
 
@@ -122,23 +125,29 @@ struct Sites {
 };
 Sites g;
 bool g_found = false, g_installed = false, g_workInstalled = false;
-RequestFn g_request = nullptr, g_testRequest = nullptr;
-ReturnFn g_return = nullptr, g_testReturn = nullptr;
+RequestFn g_request = nullptr;
+ReturnFn g_return = nullptr;
+#ifdef OPF_SELFTEST
+RequestFn g_testRequest = nullptr;
+ReturnFn g_testReturn = nullptr;
 bool g_testMode = false;
 int g_testKept = 0, g_testMin = 0;  // self-test: UploadMemoryKeep's floor as if set
+int g_testLoading = -2;             // self-test: the loading state as if read (-2 = the real one)
+#else
+constexpr bool g_testMode = false;
+constexpr int g_testKept = 0, g_testMin = 0;
+#endif
 uint8_t* g_stub = nullptr;
 
 std::atomic<bool> g_on{false}, g_stats{false}, g_tight{false}, g_broken{false};
 // LoadStagingRamGiveBack (s126build, S-126): in play while video memory is tight and our system-memory pages are in the list
 std::atomic<bool> g_giveBack{false};
 std::atomic<int> g_giveBackFloor{24};  // UploadPagesToKeep: the floor the game keeps when tight (key off: all video memory)
-int g_testLoading = -2;                // self-test: the loading state as if read (-2 = the real one)
 std::atomic<int> g_target{40};
 std::atomic<uint32_t> g_quietMs{300};
 std::atomic<void*> g_pool{nullptr};       // the device's page pool (the first one seen; one device)
 std::atomic<uint64_t> g_lastCreate{0};    // QPC of the last page the game made on demand
 uint64_t g_lastMade = 0;                  // OPF-PoolAhead only: QPC of our last page
-uint64_t g_qpf = 10000000;
 alignas(16) uint8_t g_private[0x100];     // OPF-PoolAhead only: the header copy with an empty page list (never freed)
 
 std::atomic<uint64_t> s_served{0}, s_created{0}, s_createdUs{0}, s_createdMaxUs{0}, s_other{0};
@@ -160,18 +169,8 @@ Burst g_ring[kRing];
 int g_ringN = 0;
 std::atomic<uint64_t> s_burstsDropped{0};
 
-uint64_t Now()
-{
-    LARGE_INTEGER t;
-    QueryPerformanceCounter(&t);
-    return static_cast<uint64_t>(t.QuadPart);
-}
-uint64_t Us(uint64_t ticks) { return ticks / g_qpf * 1000000 + ticks % g_qpf * 1000000 / g_qpf; }
-void Max(std::atomic<uint64_t>& m, uint64_t v)
-{
-    uint64_t c = m.load(std::memory_order_relaxed);
-    while (v > c && !m.compare_exchange_weak(c, v, std::memory_order_relaxed)) {}
-}
+inline uint64_t Now() noexcept { return util::NowTicks(); }
+inline uint64_t Us(uint64_t ticks) noexcept { return QpcToMicroseconds(ticks, util::QpcFreq()); }
 template <class T> T& F(void* p, uint32_t off) { return *reinterpret_cast<T*>(static_cast<uint8_t*>(p) + off); }
 
 int Num(void* pool) { return reinterpret_cast<volatile int32_t*>(static_cast<uint8_t*>(pool) + kPoolNum)[0]; }
@@ -180,15 +179,17 @@ int Num(void* pool) { return reinterpret_cast<volatile int32_t*>(static_cast<uin
 int SafeNum(void* pool)
 {
     if (!pool || PoolAheadEnding()) return -1;
-    __try {
-        return Num(pool);
-    } __except (EXCEPTION_EXECUTE_HANDLER) {
-        return -1;
-    }
+    int32_t n = -1;
+    return util::SafeReadAt(pool, static_cast<ptrdiff_t>(kPoolNum), n) ? n : -1;
 }
 
+#ifdef OPF_SELFTEST
 RequestFn Request() { return g_testRequest ? g_testRequest : g_request; }
 ReturnFn Return() { return g_testReturn ? g_testReturn : g_return; }
+#else
+RequestFn Request() { return g_request; }
+ReturnFn Return() { return g_return; }
+#endif
 
 // Under the allocator's lock: pages in the list that the game's scan would serve now (by the fence's cached completed value: it
 // may lag the real one by a frame, so this is a lower bound). -1 if unreadable.
@@ -229,8 +230,7 @@ void NoteFree(int free)
     if (free < 0) return;
     int mn = s_freeMin.load(std::memory_order_relaxed);
     while ((mn < 0 || free < mn) && !s_freeMin.compare_exchange_weak(mn, free, std::memory_order_relaxed)) {}
-    int mx = s_freeMax.load(std::memory_order_relaxed);
-    while (free > mx && !s_freeMax.compare_exchange_weak(mx, free, std::memory_order_relaxed)) {}
+    util::AtomicMax(s_freeMax, free);
 }
 
 
@@ -299,6 +299,7 @@ int StagingBack(void** list, int len, const RamSet& set)
     memcpy(list + w, tmp, k * sizeof(void*));
     return k;
 }
+#ifdef OPF_SELFTEST
 bool StagingTestPartition()
 {
     static RamSet set;
@@ -325,16 +326,22 @@ bool StagingTestPartition()
         if (list[i] != back[i]) return false;
     return true;
 }
+#endif
 namespace {
 RamSet g_ram;  // under the fast allocator's lock
 constexpr uint64_t kHiddenFence = 1ull << 62;  // "not done" for the scan; + any frame lag cannot wrap (CleanupPages adds it)
 thread_local int t_stagingDepth = 0;
+#ifdef OPF_SELFTEST
 uint64_t g_testDone = ~0ull;  // self-test: the completed fence when there is no adapter
+int Loading() { return g_testMode && g_testLoading != -2 ? g_testLoading : LoadingScreenNow(); }
+#else
+constexpr uint64_t g_testDone = ~0ull;
+int Loading() { return LoadingScreenNow(); }
+#endif
 struct StagingDepth {
     StagingDepth() { ++t_stagingDepth; }
     ~StagingDepth() { --t_stagingDepth; }
 };
-int Loading() { return g_testMode && g_testLoading != -2 ? g_testLoading : LoadingScreenNow(); }
 // LoadStagingRamGiveBack: the floor pre-grow may fill with video-memory pages while tight (0 = none: the key off or none of ours left)
 int ReplaceUpTo(int ramPages)
 {
@@ -452,7 +459,7 @@ extern "C" void* UploadPageRequestHook(void* pool)
         s_createdPlayUs.fetch_add(us, std::memory_order_relaxed);
     }
     s_createdUs.fetch_add(us, std::memory_order_relaxed);
-    Max(s_createdMaxUs, us);
+    util::AtomicMax(s_createdMaxUs, us);
     if (stats) {
         NoteFree(freeBefore);
         AcquireSRWLockExclusive(&g_burstLock);
@@ -544,7 +551,7 @@ uint32_t Work()
         const uint64_t t2 = Now();
         Return()(pool, page);  // the game's own: fence = the next frame's, appended to the list
         LeaveCriticalSection(cs);
-        Max(s_lockMaxUs, Us(t2 - t1));
+        util::AtomicMax(s_lockMaxUs, Us(t2 - t1));
     }
     PoolAheadLeaveGame();
     if (ok && ending) return 1000;
@@ -559,7 +566,7 @@ uint32_t Work()
     s_made.fetch_add(1, std::memory_order_relaxed);
     if (tight) s_madeTight.fetch_add(1, std::memory_order_relaxed);
     s_madeUs.fetch_add(us, std::memory_order_relaxed);
-    Max(s_madeMaxUs, us);
+    util::AtomicMax(s_madeMaxUs, us);
     return retry;
 }
 }  // namespace
@@ -659,26 +666,21 @@ bool InstallUploadPageAhead(bool beforeGameCode, bool preGrow)
     const GameModule& game = Game();
     if (!FindUploadPageAhead(game, nullptr, nullptr, nullptr, nullptr)) return false;
     if (!beforeGameCode) { Log("[upage] UploadPagePreGrow: only installed while the game starts"); return false; }
-    LARGE_INTEGER f;
-    QueryPerformanceFrequency(&f);
-    g_qpf = static_cast<uint64_t>(f.QuadPart);
+    (void)util::QpcFreq();
     if (preGrow && !InstallPoolAheadHost(true, "UploadPagePreGrow")) {
         Log("[upage] UploadPagePreGrow: no OPF-PoolAhead thread: pages are not made ahead (the floor and the probe still act)");
         preGrow = false;
     }
     uint8_t* const stub = AllocNearGame(16);
     if (!stub) { Log("[upage] UploadPagePreGrow: no memory near the game's code: not installed"); return false; }
-    const int64_t rel = stub - (g.call + 5);
-    if (rel != static_cast<int32_t>(rel)) {
+    if (!util::FitsRel32(g.call + 5, stub)) {
         FreeOwnCode(stub);
         Log("[upage] UploadPagePreGrow: the stub is out of reach: not installed");
         return false;
     }
-    const uint8_t jmpAbs[6] = {0xFF, 0x25, 0, 0, 0, 0};
-    const void* hook = reinterpret_cast<const void*>(&UploadPageRequestHook);
-    memcpy(stub, jmpAbs, 6);
-    memcpy(stub + 6, &hook, 8);
-    if (!rollback::SealExecMemoryOrFree(stub, 16, "upage")) {
+    x64::Emitter em(stub, 16);
+    em.jmpAbs(reinterpret_cast<const void*>(&UploadPageRequestHook));
+    if (!em.ok() || !rollback::SealExecMemoryOrFree(stub, 16, "upage")) {
         Log("[upage] UploadPagePreGrow: stub not executable: not installed");
         return false;
     }
@@ -687,8 +689,7 @@ bool InstallUploadPageAhead(bool beforeGameCode, bool preGrow)
     g_request = reinterpret_cast<RequestFn>(g.request);
     g_return = reinterpret_cast<ReturnFn>(g.ret);
     uint8_t patch[5] = {0xE8, 0, 0, 0, 0};
-    const int32_t rel32 = static_cast<int32_t>(rel);
-    memcpy(patch + 1, &rel32, 4);
+    util::WriteUnaligned<int32_t>(patch + 1, static_cast<int32_t>(stub - (g.call + 5)));
     const rollback::PatchSite site = rollback::PatchSite::MakeCode(g.call, patch, sizeof patch);
     const rollback::RollbackOutcome outcome = rollback::ApplyPatchTransaction(
         std::span<const rollback::PatchSite>(&site, 1), stub, {}, /*liveExposed=*/!beforeGameCode, "upage");
@@ -715,7 +716,9 @@ bool InstallUploadPageAhead(bool beforeGameCode, bool preGrow)
 
 bool UploadPageAheadInstalled() { return g_installed; }
 bool UploadPagePreGrowReady() { return g_installed && g_workInstalled; }  // the work item too (review S3-1)
+#ifdef OPF_SELFTEST
 uint32_t UploadPageAheadTestFenceOff() { return g.fenceOff; }
+#endif
 
 void SetUploadPagePreGrow(bool on, int target, int quietMs, bool stats, bool tight)
 {
@@ -796,11 +799,12 @@ void LogUploadPageStats()
     ReleaseSRWLockExclusive(&g_burstLock);
     for (int i = 0; i < n; ++i)
         Log("[upage] burst: %u pages created on demand in %.0f ms (%.1f ms each) at qpc_ms %.1f, pool before %u free %d, floor %d",
-            out[i].n, Us(out[i].last - out[i].start) / 1000.0, out[i].us / 1000.0 / out[i].n, out[i].start * 1000.0 / g_qpf,
+            out[i].n, Us(out[i].last - out[i].start) / 1000.0, out[i].us / 1000.0 / out[i].n, util::TicksToMs(out[i].start),
             out[i].poolBefore, out[i].freeBefore, out[i].minPages);
     if (const uint64_t d = s_burstsDropped.exchange(0)) Log("[upage] %llu more bursts not listed", static_cast<unsigned long long>(d));
 }
 
+#ifdef OPF_SELFTEST
 // ---- self-test ----
 bool UploadPageAheadTestPatched()
 {
@@ -817,9 +821,7 @@ void UploadPageAheadTestSetup(void* request, void* ret, uint32_t csOff)
     g_lastCreate = 0;
     g_lastMade = 0;
     g_broken = false;
-    LARGE_INTEGER f;
-    QueryPerformanceFrequency(&f);
-    g_qpf = static_cast<uint64_t>(f.QuadPart);
+    (void)util::QpcFreq();
     AcquireSRWLockExclusive(&g_burstLock);
     g_cur = {};
     g_ringN = 0;
@@ -837,7 +839,7 @@ void UploadPageAheadTestCounts(uint64_t* served, uint64_t* created, uint64_t* ma
 }
 void UploadPageAheadTestAge(uint64_t ms)  // as if the last creation / our last page were `ms` ago
 {
-    const uint64_t back = ms * g_qpf / 1000, now = Now();
+    const uint64_t back = ms * util::QpcFreq() / 1000, now = Now();
     if (g_lastCreate.load()) g_lastCreate = now > back ? now - back : 1;
     if (g_lastMade) g_lastMade = now > back ? now - back : 1;
 }
@@ -1120,6 +1122,7 @@ bool StagingTestGiveBack(char* why, size_t whyLen)
     g_pool.store(oldPool);
     return ok;
 }
+#endif  // OPF_SELFTEST
 
 }  // namespace opf
 

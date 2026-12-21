@@ -44,7 +44,9 @@
 // AddToWorld detour is installed by BodyAddProbe (both on), its hook calls StreamGranBeforeAdd instead.)
 // The monitor thread only passes the key (SetStreamRegisterGranularity); all reads and writes are on the game thread.
 #include "common.h"
+#include "detour.h"
 #include "rollback_safe.h"
+#include "util.h"
 
 #include <algorithm>
 #include <atomic>
@@ -249,12 +251,11 @@ uint64_t AddHook(uint64_t world, uint64_t level, uint64_t xform, uint64_t a4, ui
     const bool gc = GcPassAfterBusyWatching(), water = WaterCrossingWatching();
     if (!gc && !water) return g_add(world, level, xform, a4, a5, a6, a7, a8);
     // GcPassAfterBusy / WaterInfoAfterCrossing: a cell is being added to the world when this call did work (its own time)
-    LARGE_INTEGER t0, t1;
-    QueryPerformanceCounter(&t0);
+    const uint64_t t0 = util::NowTicks();
     const uint64_t r = g_add(world, level, xform, a4, a5, a6, a7, a8);
-    QueryPerformanceCounter(&t1);
-    if (gc) GcPassAfterBusyNoteAdd(t1.QuadPart - t0.QuadPart);
-    if (water) WaterCrossingNoteAdd(t1.QuadPart - t0.QuadPart);
+    const int64_t dt = static_cast<int64_t>(util::NowTicks() - t0);
+    if (gc) GcPassAfterBusyNoteAdd(dt);
+    if (water) WaterCrossingNoteAdd(dt);
     return r;
 }
 
@@ -267,22 +268,15 @@ bool InstallAddToWorldDetour(uint8_t* fn, const rollback::RollbackOps& ops, roll
         Log("[streamgran] no memory near the game's code: not installed");
         return false;
     }
-    const int64_t rel = (slot + 64) - (fn + 5);
-    if (rel != static_cast<int32_t>(rel)) {
+    if (!util::FitsRel32(fn + 5, slot + 64)) {
         const auto freeFn = ops.freeCode ? ops.freeCode : &FreeOwnCode;
         (void)freeFn(slot);
         Log("[streamgran] the hook is out of reach: not installed");
         return false;
     }
     // Trampoline: first n leaf bytes (mov rax,rsp; mov [rax+10h],rbx — zero RSP change), then jump back; at +64 jump to hook.
-    const uint8_t jmpAbs[6] = {0xFF, 0x25, 0, 0, 0, 0};
-    uint8_t* const resume = fn + n;
-    void* const hook = reinterpret_cast<void*>(&AddHook);
-    memcpy(slot, fn, n);
-    memcpy(slot + n, jmpAbs, 6);
-    memcpy(slot + n + 6, &resume, 8);
-    memcpy(slot + 64, jmpAbs, 6);
-    memcpy(slot + 64 + 6, &hook, 8);
+    x64::Emitter(slot, 64).bytes(fn, n).jmpAbs(fn + n);
+    x64::Emitter(slot + 64, 32).jmpAbs(reinterpret_cast<void*>(&AddHook));
     if (!rollback::SealExecMemoryOrFree(slot, 96, "streamgran", ops)) {
         return false;
     }
@@ -291,8 +285,7 @@ bool InstallAddToWorldDetour(uint8_t* fn, const rollback::RollbackOps& ops, roll
     uint8_t code[8];
     memset(code, 0x90, sizeof code);
     code[0] = 0xE9;
-    const int32_t rel32 = static_cast<int32_t>(rel);
-    memcpy(code + 1, &rel32, 4);
+    util::WriteUnaligned<int32_t>(code + 1, static_cast<int32_t>((slot + 64) - (fn + 5)));
     const rollback::PatchSite site = rollback::PatchSite::MakeCode(fn, code, n);
     const rollback::RollbackOutcome ro = rollback::ApplyPatchTransaction(
         std::span<const rollback::PatchSite>(&site, 1), slot, {}, /*liveExposed=*/false, "streamgran", ops);
@@ -503,6 +496,7 @@ void SetStreamInBudget(int value)
     }
 }
 
+#ifdef OPF_SELFTEST
 void StreamBudgetTestSetup(void* slice, void* async)
 {
     g_slice = slice;
@@ -513,6 +507,7 @@ void StreamBudgetTestSetup(void* slice, void* async)
     g_budgetGaveUp = false;
     g_budgetFindTries = 0;
 }
+#endif
 
 // StreamInHeavySkipMs (worker heavyskip 2026-11-23, design: option B of the ismdesign study; review fixes S1/S2/N1-N8
 // the same day; S-028; [Fixes] StreamInHeavySkipMs, public default 0, live; hidden
@@ -586,6 +581,7 @@ HsStats hst;
 std::atomic<int> g_hsKey{0}, g_hsMax{8};
 StreamHeavySkipFields g_hsf;  // found at install (InstallStreamRegisterGranularity)
 
+#ifdef OPF_SELFTEST
 void HsStatsReset()
 {
     for (std::atomic<unsigned>* a : {&hst.skipFrames, &hst.declinedInRow, &hst.declinedCap, &hst.declinedRepeat, &hst.fromMedian,
@@ -594,6 +590,7 @@ void HsStatsReset()
     hst.maxPerLevel.store(0, std::memory_order_relaxed);
     hst.elapsedSumUs.store(0, std::memory_order_relaxed);
 }
+#endif
 
 void HsAdd(std::atomic<unsigned>& a) { a.store(a.load(std::memory_order_relaxed) + 1, std::memory_order_relaxed); }  // one writer
 
@@ -680,8 +677,6 @@ void StreamHeavySkipLogStats()
     lastMedian = median;
 }
 
-uint32_t Disp32(const uint8_t* p) { uint32_t v; memcpy(&v, p, 4); return v; }
-
 // The call's world as AddToWorld reads it at its entry: the pending level, and bConsiderTimeLimit's "&= bMatchStarted &&
 // bIsGameWorld" (World.cpp 3121; IsGameWorld = WorldType Game, PIE, GamePreview or GameRPC, AddToWorld's own bit mask 0x6A).
 // false = the read faulted (no skip).
@@ -716,7 +711,8 @@ bool StreamHeavySkipFindFields(const uint8_t* addToWorld, size_t searchBytes, St
     };
     const uint8_t *pend = nullptr, *type = nullptr, *match = nullptr;
     if (!once(kHsPending, &pend) || !once(kHsType, &type) || !once(kHsMatch, &match)) return false;
-    const uint32_t pending = Disp32(pend + 3), worldType = Disp32(type + 4), matchByte = Disp32(match + 3);
+    const uint32_t pending = util::ReadUnaligned<uint32_t>(pend + 3), worldType = util::ReadUnaligned<uint32_t>(type + 4),
+                   matchByte = util::ReadUnaligned<uint32_t>(match + 3);
     const uint8_t mask = match[7];
     if (pending < 0x28 || pending > 0x1000 || worldType > 0x2000 || matchByte > 0x2000 || !mask || (mask & (mask - 1))) return false;
     // the begin block's reads and write of the same field
@@ -808,6 +804,7 @@ bool StreamHeavySkipBeforeAdd(const void* world, const void* level, bool conside
     return true;
 }
 
+#ifdef OPF_SELFTEST
 void StreamHeavySkipTestReset(int ms, int maxPerLevel)
 {
     hs = HsState{};
@@ -834,6 +831,7 @@ StreamHeavySkipTestStats StreamHeavySkipTestRead()
     return {hst.skipFrames.load(), hst.declinedInRow.load(), hst.declinedCap.load(), hst.declinedRepeat.load(), hs.noClockLogs,
             hst.fromMedian.load(), static_cast<unsigned>(hst.maxPerLevel.load()), static_cast<unsigned>(hs.pendingSkips)};
 }
+#endif
 
 void StreamGranLogStats()
 {
@@ -861,6 +859,7 @@ void StreamGranLogStats()
         g_addsLoading, g_sets, g_key.load(std::memory_order_relaxed));
 }
 
+#ifdef OPF_SELFTEST
 // Self-test: fake console variables instead of the console manager's, the hook marked active.
 void StreamGranTestSetup(void* gran, void* limit)
 {
@@ -984,5 +983,6 @@ const char* StreamGranularityTestRollback()
     g_add = savedAdd;
     return fail;
 }
+#endif
 
 }  // namespace opf

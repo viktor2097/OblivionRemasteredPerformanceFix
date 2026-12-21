@@ -28,7 +28,9 @@
 // Ini [Fixes] StringTableMemo: 0 = off (not installed), 1 = on; lab 2 = verify (every remembered answer is also asked
 // the game's way and compared; the game's answer is used; mismatches counted). Installed at start-up, then live.
 #include "common.h"
+#include "detour.h"
 #include "rollback_safe.h"
+#include "util.h"
 
 #include <atomic>
 #include <cstring>
@@ -112,13 +114,6 @@ void Insert(uint64_t key, uint64_t package, uint64_t asset)
     ReleaseSRWLockExclusive(&g_insertLock);
 }
 
-uint64_t Ticks()
-{
-    LARGE_INTEGER t;
-    QueryPerformanceCounter(&t);
-    return static_cast<uint64_t>(t.QuadPart);
-}
-
 // The detour's target.
 void* Hook(void* out, uint64_t tableId)
 {
@@ -130,9 +125,9 @@ void* Hook(void* out, uint64_t tableId)
         g_hits.fetch_add(1, std::memory_order_relaxed);
         return out;
     }
-    const uint64_t t0 = Ticks();
+    const uint64_t t0 = util::NowTicks();
     g_original(out, tableId);
-    const uint64_t dt = Ticks() - t0;
+    const uint64_t dt = util::NowTicks() - t0;
     g_stock.fetch_add(1, std::memory_order_relaxed);
     g_stockTicks.fetch_add(dt, std::memory_order_relaxed);
     if (!mode || !tableId) return out;
@@ -159,26 +154,15 @@ bool Fail(const char* why)
 bool Detour(uint8_t* fn, void* hook, uint8_t* region, bool beforeGameCode, bool* canClearOrig)
 {
     if (canClearOrig) *canClearOrig = true;
-    if (memcmp(fn, kPrologue, sizeof kPrologue) != 0) {
+    if (memcmp(fn, kPrologue, sizeof kPrologue) != 0 || !util::FitsRel32(fn + 5, region + 32)) {
         FreeOwnCode(region);
         return false;
     }
-    const int64_t rel = (region + 32) - (fn + 5);
-    if (rel != static_cast<int32_t>(rel)) {
-        FreeOwnCode(region);
-        return false;
-    }
-    const uint8_t jmpAbs[6] = {0xFF, 0x25, 0, 0, 0, 0};
-    uint8_t* const resume = fn + sizeof kPrologue;
-    memcpy(region, kPrologue, sizeof kPrologue);
-    memcpy(region + 5, jmpAbs, sizeof jmpAbs);
-    memcpy(region + 11, &resume, sizeof resume);
-    memcpy(region + 32, jmpAbs, sizeof jmpAbs);
-    memcpy(region + 38, &hook, sizeof hook);
-    if (!rollback::SealExecMemoryOrFree(region, 64, "stmemo")) return false;
-    uint8_t jmp[5] = {0xE9, 0, 0, 0, 0};
-    const int32_t rel32 = static_cast<int32_t>(rel);
-    memcpy(jmp + 1, &rel32, sizeof rel32);
+    x64::Emitter em(region, 64);
+    em.bytes(kPrologue, sizeof kPrologue).jmpAbs(fn + sizeof kPrologue).alignCC(32).jmpAbs(hook);
+    if (!em.ok() || !rollback::SealExecMemoryOrFree(region, 64, "stmemo")) return false;
+    uint8_t jmp[5] = {0xE9};
+    util::WriteUnaligned<int32_t>(jmp + 1, static_cast<int32_t>((region + 32) - (fn + 5)));
     const rollback::RollbackOutcome outcome =
         rollback::CommitSingleSiteAtomic(fn, kPrologue, jmp, sizeof jmp, beforeGameCode, region, {}, "stmemo");
     if (!outcome.applied && canClearOrig) *canClearOrig = outcome.canClearOriginals;
@@ -232,12 +216,9 @@ void LogStringTableMemoStats()
     const uint64_t sum = hits + stock + g_verified.load();
     if (sum == g_logged) return;
     g_logged = sum;
-    LARGE_INTEGER f;
-    QueryPerformanceFrequency(&f);
-    const double us = 1e6 / static_cast<double>(f.QuadPart);
     const uint64_t pos = g_posStock.load();
-    const double posUs = pos ? us * static_cast<double>(g_posTicks.load()) / static_cast<double>(pos) : 0.0;
-    const double stockUs = stock ? us * static_cast<double>(g_stockTicks.load()) / static_cast<double>(stock) : 0.0;
+    const double posUs = pos ? util::TicksToUs(g_posTicks.load()) / static_cast<double>(pos) : 0.0;
+    const double stockUs = stock ? util::TicksToUs(g_stockTicks.load()) / static_cast<double>(stock) : 0.0;
     AcquireSRWLockShared(&g_insertLock);
     const uint32_t used = g_used;
     ReleaseSRWLockShared(&g_insertLock);
@@ -250,6 +231,7 @@ void LogStringTableMemoStats()
         static_cast<unsigned long long>(g_mismatch.load()));
 }
 
+#ifdef OPF_SELFTEST
 // ---- self-test: the table and the hook with a fake GetAssetReference (nothing installed) ----
 namespace {
 int g_fakeCalls = 0;
@@ -312,5 +294,6 @@ int StringTableMemoTestLogic()
     g_original = nullptr;
     return fail;
 }
+#endif
 
 }  // namespace opf

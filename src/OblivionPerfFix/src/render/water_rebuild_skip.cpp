@@ -58,7 +58,7 @@
 // causes is compared with the zone's previous one: the masked tree hash; differences counted). Installed at start-up, then
 // live; a change of the value forgets every zone's recorded inputs.
 #include "common.h"
-#include "rollback_safe.h"
+#include "render_common.h"
 
 #include <atomic>
 #include <cstdio>
@@ -221,9 +221,7 @@ uint64_t Fnv(uint64_t h, const void* p, size_t n)
 }
 bool ReadBytes(const uint8_t* p, size_t off, void* dst, size_t n)
 {
-    if (!p) return false;
-    __try { memcpy(dst, p + off, n); } __except (EXCEPTION_EXECUTE_HANDLER) { return false; }
-    return true;
+    return p && util::SafeCopyRead(dst, p + off, n);
 }
 template <typename T> bool Read(const uint8_t* p, size_t off, T* v) { return ReadBytes(p, off, v, sizeof *v); }
 uint8_t* Weak(const uint8_t* weakAt)
@@ -240,18 +238,6 @@ bool BodyType(const uint8_t* body, int* out)
         *out = vt[kTypeSlot / sizeof(void*)](body);
     } __except (EXCEPTION_EXECUTE_HANDLER) { return false; }
     return true;
-}
-uint64_t Ticks()
-{
-    LARGE_INTEGER t;
-    QueryPerformanceCounter(&t);
-    return static_cast<uint64_t>(t.QuadPart);
-}
-double TicksToMs(uint64_t t)
-{
-    LARGE_INTEGER f;
-    QueryPerformanceFrequency(&f);
-    return 1000.0 * static_cast<double>(t) / static_cast<double>(f.QuadPart);
 }
 
 // The zone of a mesh component (its owner), checked both ways; nullptr when the layout does not hold.
@@ -362,9 +348,9 @@ void HookRebuild(uint8_t* mesh, float tile, const int32_t* extent)
     uint8_t* const zone = ZoneOf(mesh);
     uint64_t inputs = 0;
     const bool haveInputs = zone && Inputs(mesh, zone, &inputs);
-    const uint64_t t0 = Ticks();
+    const uint64_t t0 = util::NowTicks();
     g_oRebuild(mesh, tile, extent);
-    const uint64_t dt = Ticks() - t0;
+    const uint64_t dt = util::NowTicks() - t0;
     g_rebuilds.fetch_add(1, std::memory_order_relaxed);
     g_rebuildTicks.fetch_add(dt, std::memory_order_relaxed);
     uint64_t tree = 0;
@@ -374,7 +360,7 @@ void HookRebuild(uint8_t* mesh, float tile, const int32_t* extent)
     e->zone = haveInputs && haveTree ? zone : nullptr;  // nullptr: no record, the next callback mark stays
     e->inputs = inputs;
     e->tree = tree;
-    e->lastMs = TicksToMs(dt);
+    e->lastMs = util::TicksToMs(dt);
     e->takenBack = false;
     e->used = ++g_useClock;
     ReleaseSRWLockExclusive(&g_lock);
@@ -488,26 +474,16 @@ bool Fail(const char* why)
 // jmp [rip] to the hook; fn's first 5 bytes become a jmp to region+32 (one aligned qword, compare-exchange).
 bool Detour(uint8_t* fn, const uint8_t* prologue, size_t len, void* hook, uint8_t* region, bool beforeGameCode)
 {
-    if (len < 5 || len > 16 || memcmp(fn, prologue, len) != 0) {
+    uint8_t jmp[5]{};
+    if (len < 5 || len > 16 || memcmp(fn, prologue, len) != 0 ||
+        !render::BuildRelJmpBytes(fn, sizeof jmp, region + 32, jmp)) {
         FreeOwnCode(region);
         return false;
     }
-    const int64_t rel = (region + 32) - (fn + 5);
-    if (rel != static_cast<int32_t>(rel)) {
-        FreeOwnCode(region);
-        return false;
-    }
-    const uint8_t jmpAbs[6] = {0xFF, 0x25, 0, 0, 0, 0};
-    uint8_t* const resume = fn + len;
     memcpy(region, prologue, len);
-    memcpy(region + len, jmpAbs, sizeof jmpAbs);
-    memcpy(region + len + 6, &resume, sizeof resume);
-    memcpy(region + 32, jmpAbs, sizeof jmpAbs);
-    memcpy(region + 38, &hook, sizeof hook);
+    render::WriteJmpAbs(region + len, fn + len);
+    render::WriteJmpAbs(region + 32, hook);
     if (!rollback::SealExecMemoryOrFree(region, 64, "waterskip")) return false;
-    uint8_t jmp[5] = {0xE9, 0, 0, 0, 0};
-    const int32_t rel32 = static_cast<int32_t>(rel);
-    memcpy(jmp + 1, &rel32, sizeof rel32);
     const rollback::RollbackOutcome outcome = rollback::CommitSingleSiteAtomic(
         fn, prologue, jmp, sizeof jmp, beforeGameCode, region, {}, "waterskip");
     if (!outcome.applied) return false;
@@ -515,28 +491,21 @@ bool Detour(uint8_t* fn, const uint8_t* prologue, size_t len, void* hook, uint8_
     return true;
 }
 
-uint8_t* One(const Section& s, const char* pattern)
-{
-    const auto hits = FindAll(s, ParsePattern(pattern));
-    return hits.size() == 1 ? hits[0] : nullptr;
-}
-
 }  // namespace
 
 bool WaterRebuildSkipFind(const GameModule& game, WaterRebuildSkipSites* out)
 {
     *out = WaterRebuildSkipSites{};
-    out->notify = One(game.text, kNotify);
-    out->ucv = One(game.text, kUcv);
-    out->rebuild = One(game.text, kRebuild);
-    out->tickPin = One(game.text, kTickPin);
-    out->addPin = One(game.text, kAddPin);
-    const auto weak = FindAllCallable(game.text, ParsePattern(kWeakGet), "waterskip");
-    out->weakGet = weak.size() == 1 ? weak[0] : nullptr;
-    out->lambda = One(game.text, kLambda);
-    out->shouldRender = One(game.text, kShouldRender);
-    out->riverMids = One(game.text, kRiverMids);
-    out->viewExtPin = One(game.text, kViewExtAnchor);
+    out->notify = pat::FindUnique(game.text, kNotify);
+    out->ucv = pat::FindUnique(game.text, kUcv);
+    out->rebuild = pat::FindUnique(game.text, kRebuild);
+    out->tickPin = pat::FindUnique(game.text, kTickPin);
+    out->addPin = pat::FindUnique(game.text, kAddPin);
+    out->weakGet = pat::FindUniqueCallable(game.text, kWeakGet, "waterskip");
+    out->lambda = pat::FindUnique(game.text, kLambda);
+    out->shouldRender = pat::FindUnique(game.text, kShouldRender);
+    out->riverMids = pat::FindUnique(game.text, kRiverMids);
+    out->viewExtPin = pat::FindUnique(game.text, kViewExtAnchor);
     out->sceneProxyOff = 0;
     if (out->viewExtPin) {
         uint8_t* const a = out->viewExtPin;
@@ -551,7 +520,7 @@ bool WaterRebuildSkipFind(const GameModule& game, WaterRebuildSkipSites* out)
                 }
         }
     }
-    out->createProxy = One(game.text, kCreateProxy);
+    out->createProxy = pat::FindUnique(game.text, kCreateProxy);
     out->lambdaCallsShouldRender = out->lambda && out->shouldRender &&
                                    RipTarget(out->lambda + kLambdaShouldRenderCall, 1, 5) == out->shouldRender;
     if (out->tickPin) out->tickCallsRebuild = out->rebuild && RipTarget(out->tickPin + kTickPinRebuildCall, 1, 5) == out->rebuild;
@@ -639,7 +608,7 @@ void LogWaterRebuildSkipStats()
     const uint64_t sum = loops + rebuilds + verified;
     if (sum == g_logged) return;
     g_logged = sum;
-    const double avg = rebuilds ? TicksToMs(g_rebuildTicks.load()) / static_cast<double>(rebuilds) : 0.0;
+    const double avg = rebuilds ? util::TicksToMs(g_rebuildTicks.load()) / static_cast<double>(rebuilds) : 0.0;
     Log("[waterskip] stats: %llu visibility callbacks, %llu zone marks made by them: %llu taken back (inputs as at the zone's last "
         "rebuild), %llu kept (%llu inputs changed, %llu no record yet, %llu no scene proxy); %llu real rebuilds (%.2f ms each); "
         "about %.1f ms of rebuilds saved; %llu marks given back (proxy lost), %llu enabled meshes seen without mark or proxy; "
@@ -655,6 +624,7 @@ void LogWaterRebuildSkipStats()
 }
 
 // ---- self-test: the decision logic on fake objects (nothing installed) ----
+#ifdef OPF_SELFTEST
 namespace {
 struct FakeWorld {
     alignas(16) uint8_t subsys[0x60];
@@ -849,5 +819,6 @@ int WaterRebuildSkipTestLogic()
     g_fw = nullptr;
     return fail;
 }
+#endif  // OPF_SELFTEST
 
 }  // namespace opf

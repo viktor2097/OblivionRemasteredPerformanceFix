@@ -37,7 +37,7 @@
 //
 // 100% bit-identical to stock, zero visual/LOD/Lumen compromises, zero INI knobs, universal across CPUs/GPUs.
 #include "common.h"
-#include "rollback_safe.h"
+#include "render_common.h"
 
 #include <emmintrin.h>
 #include <immintrin.h>
@@ -130,31 +130,14 @@ ChangedGrowFn g_changedGrowFn = nullptr;
 ConsolidateFn g_consolidateFn = nullptr;
 SpanAllocateFn g_origSpanAllocate = nullptr;
 bool g_installed = false;
+#ifdef OPF_SELFTEST
 std::atomic<bool> g_forceSse2ForTest{false};
+#endif
 
 // ---- Telemetry ----
 std::atomic<uint64_t> s_ismCalls{0}, s_ismInstances{0}, s_ismParallel{0}, s_ismFallback{0};
 std::atomic<uint64_t> s_ismMaxBatch{0};
 std::atomic<uint64_t> s_spanAllocFast{0}, s_spanAllocConsol{0}, s_spanAllocTail{0}, s_spanAllocFallback{0};
-
-inline void UpdateMax(std::atomic<uint64_t>& dst, uint64_t val)
-{
-    uint64_t cur = dst.load(std::memory_order_relaxed);
-    while (val > cur && !dst.compare_exchange_weak(cur, val, std::memory_order_relaxed)) {}
-}
-
-inline int MaxParallelWorkers()
-{
-    static const int cached = [] {
-        SYSTEM_INFO si{};
-        GetSystemInfo(&si);
-        int w = static_cast<int>(si.dwNumberOfProcessors / 2u);
-        if (w < 2) w = 1;
-        if (w > kMaxAddParWorkers) w = kMaxAddParWorkers;
-        return w;
-    }();
-    return cached;
-}
 
 bool HasAvxSupport()
 {
@@ -172,50 +155,8 @@ bool HasAvxSupport()
 
 inline bool DoubleIsFinite(double d)
 {
-    uint64_t bits = 0;
-    memcpy(&bits, &d, 8);
+    const uint64_t bits = util::ReadUnaligned<uint64_t>(&d);
     return (bits & 0x7FF0000000000000ull) != 0x7FF0000000000000ull;
-}
-
-struct ParDispatch {
-    void (*fn)(int worker, void* ctx) noexcept;
-    void* ctx;
-    std::atomic<int> nextWorker;
-};
-
-void CALLBACK ParTpCallback(PTP_CALLBACK_INSTANCE, PVOID context, PTP_WORK) noexcept
-{
-    auto* const d = static_cast<ParDispatch*>(context);
-    const int w = d->nextWorker.fetch_add(1, std::memory_order_relaxed);
-    d->fn(w, d->ctx);
-}
-
-struct TpWorkJoinGuard {
-    PTP_WORK work = nullptr;
-    ~TpWorkJoinGuard() noexcept
-    {
-        if (work) {
-            WaitForThreadpoolWorkCallbacks(work, FALSE);
-            CloseThreadpoolWork(work);
-        }
-    }
-};
-
-void RunParallelWork(int workers, void (*fn)(int, void*) noexcept, void* ctx) noexcept
-{
-    if (workers <= 1) {
-        fn(0, ctx);
-        return;
-    }
-    ParDispatch d{fn, ctx, {1}};
-    PTP_WORK work = CreateThreadpoolWork(ParTpCallback, &d, nullptr);
-    if (!work) {
-        for (int w = 0; w < workers; ++w) fn(w, ctx);
-        return;
-    }
-    TpWorkJoinGuard joinGuard{work};
-    for (int w = 1; w < workers; ++w) SubmitThreadpoolWork(work);
-    fn(0, ctx);
 }
 
 // Default-construct FLumenPrimitiveGroup[first..last) identically to stock exe+0x1F97925..0x1F9797F
@@ -764,9 +705,13 @@ uint8_t FastAddUnmergedIsmImpl(
                          (1ull << 32) |
                          (static_cast<uint64_t>(bFarField) << 40) |
                          (static_cast<uint64_t>(bEmissive) << 56);
-    const bool useAvx = HasAvxSupport() && !g_forceSse2ForTest.load(std::memory_order_relaxed);
+    const bool useAvx = HasAvxSupport()
+#ifdef OPF_SELFTEST
+                        && !g_forceSse2ForTest.load(std::memory_order_relaxed)
+#endif
+        ;
 
-    const int maxW = MaxParallelWorkers();
+    const int maxW = render::MaxRenderParWorkers(kMaxAddParWorkers);
     int parWorkers = 1;
     if (numInstances >= kAddParMinInstances && maxW > 1) {
         parWorkers = numInstances / kAddParChunkTarget;
@@ -811,7 +756,7 @@ uint8_t FastAddUnmergedIsmImpl(
             pctx.endIdx[w] = static_cast<int32_t>((static_cast<int64_t>(w + 1) * numInstances) / parWorkers);
             pctx.secCount[w] = 0;
         }
-        RunParallelWork(parWorkers, [](int w, void* rawCtx) noexcept {
+        render::RunParallelWork(parWorkers, [](int w, void* rawCtx) noexcept {
             auto* const c = static_cast<AddParCtx*>(rawCtx);
             const uint32_t prevMxcsr = _mm_getcsr();
             if (prevMxcsr != c->callerMxcsr) _mm_setcsr(c->callerMxcsr);
@@ -852,7 +797,7 @@ uint8_t FastAddUnmergedIsmImpl(
 
     s_ismCalls.fetch_add(1, std::memory_order_relaxed);
     s_ismInstances.fetch_add(static_cast<uint64_t>(numInstances), std::memory_order_relaxed);
-    UpdateMax(s_ismMaxBatch, static_cast<uint64_t>(numInstances));
+    util::AtomicMax(s_ismMaxBatch, static_cast<uint64_t>(numInstances));
     return 1;
 }
 
@@ -925,76 +870,31 @@ int32_t FastSpanAllocateHook(uint8_t* alloc, int32_t num)
     return FastSpanAllocateImpl(alloc, num, g_consolidateFn, g_origSpanAllocate);
 }
 
-// ============================================================================
-// Machine-code builders (genuine x64 call adapter with UNWIND_INFO)
-// ============================================================================
-
-void WriteJmpAbs(uint8_t* m, const void* target)
-{
-    const uint8_t jmp[6] = {0xFF, 0x25, 0, 0, 0, 0};
-    memcpy(m, jmp, 6);
-    memcpy(m + 6, &target, 8);
-}
-
-void WriteAllocSmallUnwind(uint8_t out[8], uint8_t allocBytes)
-{
-    memset(out, 0, 8);
-    out[0] = 0x01;  // Version=1, Flags=0
-    out[1] = 4;     // SizeOfProlog = 4 (sub rsp, imm8)
-    out[2] = 1;     // CountOfCodes = 1
-    out[3] = 0;     // FrameRegister = 0
-    out[4] = 4;     // CodeOffset = 4
-    out[5] = static_cast<uint8_t>(2u | (((allocBytes / 8u) - 1u) << 4));  // UWOP_ALLOC_SMALL
-}
-
 // AddIsmAdapter: called from exe+0x1F9782C (replaces 17 bytes:
 //   movsxd rdi,[rsp+40h]; mov rbx,[rsp+78h]; add rbx,118h).
 // At entry: rsp = orig_rsp - 8. After sub rsp, 38h: rsp = orig_rsp - 40h -> [orig_rsp+X] == [rsp+X+40h].
-//   sub rsp, 38h                      ; 4 bytes (PrologSize=4, UWOP_ALLOC_SMALL 0x38)
-//   mov rcx, [rsp+88h]                ; scene ([orig_rsp+48h])
-//   mov rdx, [rsp+0B8h]               ; primInfo ([orig_rsp+78h])
-//   mov r8, r14                       ; proxy
-//   mov r9d, [rsp+80h]                ; numInstances ([orig_rsp+40h])
-//   mov rax, [rbp-80h]                ; instDataPlus8
-//   mov [rsp+20h], rax                ; 5th arg
-//   mov rax, target; call rax         ; -> al = 1 (handled) or 0 (fallback)
-//   test al, al
-//   jne done
-//   movsxd rdi, dword ptr [rsp+80h]   ; displaced insn 1
-//   mov rbx, qword ptr [rsp+0B8h]     ; displaced insn 2
-//   add rbx, 118h                     ; displaced insn 3
-//   xor eax, eax                      ; al = 0 -> resume at 0x1F9783D
-// done:
-//   add rsp, 38h
-//   ret
 size_t BuildAddIsmAdapter(uint8_t* base, const void* target)
 {
-    uint8_t* m = base;
-    const auto Put = [&m](std::initializer_list<uint8_t> b) { for (uint8_t x : b) *m++ = x; };
-    const auto Ptr = [&m](const void* p) { memcpy(m, &p, 8); m += 8; };
-
-    Put({0x48, 0x83, 0xEC, 0x38});                                // sub rsp, 38h
-    Put({0x48, 0x8B, 0x8C, 0x24, 0x88, 0x00, 0x00, 0x00});        // mov rcx, [rsp+88h]
-    Put({0x48, 0x8B, 0x94, 0x24, 0xB8, 0x00, 0x00, 0x00});        // mov rdx, [rsp+0B8h]
-    Put({0x4D, 0x8B, 0xC6});                                      // mov r8, r14
-    Put({0x44, 0x8B, 0x8C, 0x24, 0x80, 0x00, 0x00, 0x00});        // mov r9d, [rsp+80h]
-    Put({0x48, 0x8B, 0x45, 0x80});                                // mov rax, [rbp-80h]
-    Put({0x48, 0x89, 0x44, 0x24, 0x20});                          // mov [rsp+20h], rax
-    Put({0x48, 0xB8}); Ptr(target);                               // mov rax, target
-    Put({0xFF, 0xD0});                                            // call rax
-    Put({0x84, 0xC0});                                            // test al, al
-    uint8_t* const jneOp = m;
-    Put({0x75, 0x00});                                            // jne done
-    Put({0x48, 0x63, 0xBC, 0x24, 0x80, 0x00, 0x00, 0x00});        // movsxd rdi, dword ptr [rsp+80h]
-    Put({0x48, 0x8B, 0x9C, 0x24, 0xB8, 0x00, 0x00, 0x00});        // mov rbx, qword ptr [rsp+0B8h]
-    Put({0x48, 0x81, 0xC3, 0x18, 0x01, 0x00, 0x00});              // add rbx, 118h
-    Put({0x31, 0xC0});                                            // xor eax, eax
-    uint8_t* const doneLbl = m;
-    Put({0x48, 0x83, 0xC4, 0x38});                                // add rsp, 38h
-    Put({0xC3});                                                  // ret
-
-    jneOp[1] = static_cast<uint8_t>(doneLbl - (jneOp + 2));
-    return static_cast<size_t>(m - base);
+    x64::Emitter em(base, 0x80);
+    em.bytes({0x48, 0x83, 0xEC, 0x38,                                // sub rsp, 38h
+              0x48, 0x8B, 0x8C, 0x24, 0x88, 0x00, 0x00, 0x00,        // mov rcx, [rsp+88h]
+              0x48, 0x8B, 0x94, 0x24, 0xB8, 0x00, 0x00, 0x00,        // mov rdx, [rsp+0B8h]
+              0x4D, 0x8B, 0xC6,                                      // mov r8, r14
+              0x44, 0x8B, 0x8C, 0x24, 0x80, 0x00, 0x00, 0x00,        // mov r9d, [rsp+80h]
+              0x48, 0x8B, 0x45, 0x80,                                // mov rax, [rbp-80h]
+              0x48, 0x89, 0x44, 0x24, 0x20})                         // mov [rsp+20h], rax
+      .movRax(reinterpret_cast<uintptr_t>(target))
+      .bytes({0xFF, 0xD0, 0x84, 0xC0});                              // call rax; test al, al
+    uint8_t* const jneOp = em.cursor();
+    em.bytes({0x75, 0x00,                                            // jne done
+              0x48, 0x63, 0xBC, 0x24, 0x80, 0x00, 0x00, 0x00,        // movsxd rdi, [rsp+80h]
+              0x48, 0x8B, 0x9C, 0x24, 0xB8, 0x00, 0x00, 0x00,        // mov rbx, [rsp+0B8h]
+              0x48, 0x81, 0xC3, 0x18, 0x01, 0x00, 0x00,              // add rbx, 118h
+              0x31, 0xC0});                                          // xor eax, eax
+    uint8_t* const doneLbl = em.cursor();
+    em.bytes({0x48, 0x83, 0xC4, 0x38, 0xC3});                        // add rsp, 38h; ret
+    if (em.ok()) jneOp[1] = static_cast<uint8_t>(doneLbl - (jneOp + 2));
+    return em.ok() ? em.size() : 0x81;
 }
 
 struct DiscoveredSites {
@@ -1135,11 +1035,11 @@ bool InstallLumenAddFast(bool beforeGameCode)
         return false;
     }
 
-    WriteJmpAbs(mem + kOffSpanHookStub, reinterpret_cast<const void*>(&FastSpanAllocateHook));
+    render::WriteJmpAbs(mem + kOffSpanHookStub, reinterpret_cast<const void*>(&FastSpanAllocateHook));
     memcpy(mem + kOffSpanOrigTramp, s.spanAllocEntry, kSpanAllocEntryPrologLen);
-    WriteJmpAbs(mem + kOffSpanOrigTramp + kSpanAllocEntryPrologLen, s.spanAllocEntry + kSpanAllocEntryPrologLen);
+    render::WriteJmpAbs(mem + kOffSpanOrigTramp + kSpanAllocEntryPrologLen, s.spanAllocEntry + kSpanAllocEntryPrologLen);
 
-    WriteAllocSmallUnwind(mem + kOffUnwindAdd, 0x38);
+    render::WriteAllocSmallUnwind(mem + kOffUnwindAdd, 0x38);
     // Displaced prologue of 0x1DF8960: +0 mov [rsp+10h],rbx; +5 push rdi; +6 sub rsp,20h (prolog size 10).
     // After prolog ends: RSP moved -0x28 -> [rsp_entry+0x10] == [rsp_end+0x38] (slot 7).
     const uint8_t spanUnwind[12] = {
@@ -1151,20 +1051,12 @@ bool InstallLumenAddFast(bool beforeGameCode)
     memcpy(mem + kOffUnwindSpan, spanUnwind, sizeof spanUnwind);
 
     auto* const table = reinterpret_cast<RUNTIME_FUNCTION*>(mem + kOffFuncTable);
-    table[0].BeginAddress = static_cast<DWORD>(kOffAddAdapter);
-    table[0].EndAddress = static_cast<DWORD>(kOffAddAdapter + adapterLen);
-    table[0].UnwindData = static_cast<DWORD>(kOffUnwindAdd);
-    table[1].BeginAddress = static_cast<DWORD>(kOffSpanOrigTramp);
-    table[1].EndAddress = static_cast<DWORD>(kOffSpanOrigTramp + kSpanAllocEntryPrologLen + 14);
-    table[1].UnwindData = static_cast<DWORD>(kOffUnwindSpan);
+    table[0] = RUNTIME_FUNCTION{static_cast<DWORD>(kOffAddAdapter), static_cast<DWORD>(kOffAddAdapter + adapterLen), static_cast<DWORD>(kOffUnwindAdd)};
+    table[1] = RUNTIME_FUNCTION{static_cast<DWORD>(kOffSpanOrigTramp), static_cast<DWORD>(kOffSpanOrigTramp + kSpanAllocEntryPrologLen + 14), static_cast<DWORD>(kOffUnwindSpan)};
 
-    const auto fits = [](const uint8_t* from, const uint8_t* to) {
-        const int64_t d = to - from;
-        return d == static_cast<int32_t>(d);
-    };
-    if (!fits(s.addIsmEntry + 5, mem + kOffAddAdapter) ||
-        !fits(s.addIsmEntry + 13, s.addIsmExit) ||
-        !fits(s.spanAllocEntry + 5, mem + kOffSpanHookStub)) {
+    if (!util::FitsRel32(s.addIsmEntry + 5, mem + kOffAddAdapter) ||
+        !util::FitsRel32(s.addIsmEntry + 13, s.addIsmExit) ||
+        !util::FitsRel32(s.spanAllocEntry + 5, mem + kOffSpanHookStub)) {
         Log("[lumenadd] stub out of rel32 range: not installed");
         FreeOwnCode(mem);
         return false;
@@ -1236,7 +1128,7 @@ bool InstallLumenAddFast(bool beforeGameCode)
     const auto rva = [&](const uint8_t* p) -> unsigned { return p ? static_cast<unsigned>(p - game.base) : 0u; };
     Log("[lumenadd] LumenAddFast installed (%s, maxPar=%d): addIsm exe+0x%X (exit 0x%X, elemGrow 0x%X), "
         "spanAlloc exe+0x%X (consolidate 0x%X)",
-        HasAvxSupport() ? "AVX" : "SSE2", MaxParallelWorkers(),
+        HasAvxSupport() ? "AVX" : "SSE2", render::MaxRenderParWorkers(kMaxAddParWorkers),
         rva(s.addIsmEntry), rva(s.addIsmExit), rva(s.elemGrowCall),
         rva(s.spanAllocEntry), rva(s.consolidateFn));
     return true;
@@ -1267,6 +1159,7 @@ void LogLumenAddFastStats()
 // ============================================================================
 // Self-test entry points
 // ============================================================================
+#ifdef OPF_SELFTEST
 
 bool LumenAddFastTestDiscover(const GameModule& game, uint32_t rvas[10], const char** why)
 {
@@ -1333,7 +1226,7 @@ int LumenAddFastTestAdapter()
     const size_t adLen = BuildAddIsmAdapter(mem + 0x00, reinterpret_cast<const void*>(fakeTarget));
     if (adLen > 0x80) fail |= 2;
 
-    WriteAllocSmallUnwind(mem + 0xA0, 0x38);
+    render::WriteAllocSmallUnwind(mem + 0xA0, 0x38);
     auto* const table = reinterpret_cast<RUNTIME_FUNCTION*>(mem + 0xB0);
     table[0] = RUNTIME_FUNCTION{0x00u, static_cast<DWORD>(adLen), 0xA0u};
     if (!RtlAddFunctionTable(table, 1, reinterpret_cast<DWORD64>(mem))) fail |= 4;
@@ -1431,5 +1324,6 @@ rollback::RollbackOutcome LumenAddFastTestRollback(uint8_t* addIsmEntry, const u
     g_consolidateFn = prevConsol;
     return out;
 }
+#endif  // OPF_SELFTEST
 
 }  // namespace opf

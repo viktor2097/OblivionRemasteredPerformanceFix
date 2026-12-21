@@ -55,6 +55,7 @@
 // lookup readers, ResolveObject, ToString and LoadPackageAsync (it must be installed and on), RowPreload installed. Any
 // mismatch: not installed, one log line.
 #include "common.h"
+#include "util.h"
 
 #include <windows.h>
 
@@ -135,12 +136,6 @@ struct State {
     std::atomic<uint64_t> relCells{0}, relQueued{0}, relDrop{0}, relPendSkip{0}, relLooks{0}, relReqs{0}, relResident{0}, relUsSum{0},
         relUsMax{0}, relShifts{0};
 } g;
-
-void MaxTo(std::atomic<uint64_t>& m, uint64_t v)
-{
-    uint64_t c = m.load(std::memory_order_relaxed);
-    while (v > c && !m.compare_exchange_weak(c, v, std::memory_order_relaxed)) {}
-}
 
 // The cell's references without a UE actor yet: their base form ids, each once (SEH: no C++ objects here).
 int Walk(const uint8_t* cell, uint32_t* bases, int cap, uint32_t* refsOut, uint32_t* statOut)
@@ -369,8 +364,7 @@ void CellObjectPreloadShift(uint8_t* const* grid, uint32_t n)
     if (!na || !grid || !g.installed.load(std::memory_order_relaxed) || !g.mode.load(std::memory_order_relaxed) ||
         !g.relook.load(std::memory_order_relaxed))
         return;
-    LARGE_INTEGER a, b, f;
-    QueryPerformanceCounter(&a);
+    const uint64_t t0 = util::NowTicks();
     static Item items[kRelookBases];      // old-engine thread only
     static uint32_t seen[kRelookBases * 2];  // ids + 1 of the items (open addressing; at most half full)
     memset(seen, 0, sizeof seen);
@@ -406,15 +400,13 @@ void CellObjectPreloadShift(uint8_t* const* grid, uint32_t n)
             ++queuedNow;
         }
     }
-    QueryPerformanceCounter(&b);
-    QueryPerformanceFrequency(&f);
-    const uint64_t us = static_cast<uint64_t>((b.QuadPart - a.QuadPart) * 1000000 / (f.QuadPart ? f.QuadPart : 1));
+    const uint64_t us = QpcToMicroseconds(util::NowTicks() - t0, util::QpcFreq());
     g.relShifts.fetch_add(1, std::memory_order_relaxed);
     g.relCells.fetch_add(static_cast<uint64_t>(cells), std::memory_order_relaxed);
     g.relQueued.fetch_add(static_cast<uint64_t>(queuedNow), std::memory_order_relaxed);
     g.relDrop.fetch_add(dropped, std::memory_order_relaxed);
     g.relUsSum.fetch_add(us, std::memory_order_relaxed);
-    MaxTo(g.relUsMax, us);
+    util::AtomicMax(g.relUsMax, us);
 }
 
 // npcs/npc_pacing.cpp's frame-end hook, game thread. A menu or loading screen holding the game, or a pending fast travel
@@ -445,8 +437,7 @@ void CellObjectPreloadFrame(bool travel)
     }
     ++g.frame;
     if (!g.todoN && !g.nPend) return;
-    LARGE_INTEGER a, f;
-    QueryPerformanceCounter(&a);
+    const uint64_t t0 = util::NowTicks();
     const uint64_t now = g.now();
     int reqs = 0, looks = 0;
     // form assets in flight (requested once, never again): their class once they have loaded; kLookNew look-ups stay for
@@ -495,14 +486,11 @@ void CellObjectPreloadFrame(bool travel)
         else if (st == 1) g.pend[g.nPend++] = {base, now, g.frame + kLookFrames, it.cell};
         // st == 2: the class is requested (or already loading); nothing more to do
     }
-    MaxTo(g.pendMax, static_cast<uint64_t>(g.nPend));
-    LARGE_INTEGER b;
-    QueryPerformanceCounter(&b);
-    QueryPerformanceFrequency(&f);
-    const uint64_t us = static_cast<uint64_t>((b.QuadPart - a.QuadPart) * 1000000 / (f.QuadPart ? f.QuadPart : 1));
+    util::AtomicMax(g.pendMax, static_cast<uint64_t>(g.nPend));
+    const uint64_t us = QpcToMicroseconds(util::NowTicks() - t0, util::QpcFreq());
     g.frames.fetch_add(1, std::memory_order_relaxed);
     g.workUs.fetch_add(us, std::memory_order_relaxed);
-    MaxTo(g.workMaxUs, us);
+    util::AtomicMax(g.workMaxUs, us);
 }
 
 void LogCellObjectPreloadStats()
@@ -534,6 +522,7 @@ void LogCellObjectPreloadStats()
         g.relUsMax.load() / 1000.0);
 }
 
+#ifdef OPF_SELFTEST
 // ---- self-test ----
 void CellObjectPreloadTestSetup(int (*step)(uint32_t, uint32_t, uint32_t*), uint64_t (*now)())
 {
@@ -578,5 +567,6 @@ CellObjectPreloadTestCounts CellObjectPreloadTestRead()
     c.cells = static_cast<int>(g.cells.load());
     return c;
 }
+#endif
 
 }  // namespace opf

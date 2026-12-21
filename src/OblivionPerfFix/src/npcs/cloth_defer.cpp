@@ -1,70 +1,15 @@
-// ClothBuildDefer ([Fixes] ClothBuildDefer=1; a timing change of NpcCreationPacing's kind): a far, unseen NPC's first
-// cloth simulation build waits a few frames, and the Blueprint's repeated requests meanwhile become one build.
-//
-// Found (2026-10-19/20, stack samples at Peryite's Shrine, npcburst): most of a robed NPC's creation unit is
-// UChaosClothComponent::RecreateClothSimulationProxy building a whole FClothSimulationProxy (Chaos solver, particles,
-// constraints, graph colouring), a few ms per robe, and the character Blueprints ask for it several times: per robe an
-// OnRegister build, a script rebuild ~5 ms later and another 40-90 ms later after the proxy ran 1-3 ticks, each inside
-// the NPC's creation unit. Every rebuild starts from
-// nothing (RecreateClothSimulationProxy first resets the proxy), so only the last build's proxy survives.
-//
-// The rule: a request is deferred when it comes on the game thread inside a NpcCreationPacing unit whose actor may wait
-// (far, not rendered recently, a frame that defers) and the component is registered and has no proxy (its first build,
-// or all its builds so far deferred). A robe is built inside an equipment unit, whose owner is the character's body
-// pairing component: pacing's own walk ends there and runs the unit as near, so this question walks on past it to the
-// character (npc_pacing.cpp, ActorLocationGuarded). Later requests from such units merge into the waiting build; a
-// request from anywhere else builds at once, as the game would. The waiting build runs, with the game's own function
-// and the component's state at that moment, at NpcCreationPacing's frame start:
-//   - when no request came for ClothDeferQuietFrames frames (or kForceFrames after the first), inside the pacing budget:
-//     as the frame's first unit or when it fits (the budget grows with the wait as pacing's does); it then counts as a
-//     unit of that frame, so pacing's later units of the frame wait for the budget too;
-//   - at once when the actor is near or rendered, the frame does not defer (switched off, travel, menu, loading
-//     screen), or 2 x kForceFrames frames after the first request;
-//   - at once before a Blueprint reads the simulation state (IsSimulationSuspended / IsSimulationEnabled: both answer
-//     from the proxy), so script logic sees the stock answer.
-// Until then the component has no proxy: TickComponent skips the proxy tick (null check), the render data falls back to
-// plain skinning, OnUnregister resets nothing. OnUnregister (vtable slot) drops a waiting build, so a destroyed component
-// is never built. The cloth starts simulating a few frames later, off-screen.
-//
-// Bounds (OblivionPerfFix's addition to the PR, 2026-10-30): the registration's render state creation reads the
-// component's local bounds (FScene::AddPrimitive -> GetLocalBounds() = CalcBounds(Identity), exe+0x53C7500), which
-// computes them from the proxy (FClothSimulationProxy::CalculateBounds_AnyThread: the solver's particle bounds; no
-// simulation task exists yet right after a build) and caches them (a.CacheLocalSpaceBounds: local +0x800 bit 7, world
-// +0x801 bit 0, the box at +0x840). In stock that is the first build's proxy. With that build held there is no proxy:
-// the cache holds an empty box and the renderer (GPUScene instance bounds, virtual shadow map culling) got it, and
-// RecreateClothSimulationProxy invalidates nothing. So right after a held build is made (here, or asked for elsewhere),
-// RefreshBounds does what the registration did after its build: InvalidateCachedBounds' two flags cleared, then
-// GetLocalBounds (the game's CalcBounds with the identity transform: fills the cache from the new proxy), then
-// MarkRenderTransformDirty (exe+0x2FE7B70): at the frame's end SendRenderTransform runs UpdateBounds and gives the
-// renderer GetLocalBounds (FScene::UpdatePrimitiveTransform), the same values AddPrimitive took in stock. The box comes
-// from the same function and the same kind of proxy (the start pose of the build, a few frames later than stock's).
-//
-// With ClothRegisterLite (npcs/cloth_register.cpp, installed first; this file's hooks then run inside its own): a build
-// this file holds leaves no proxy, so ClothRegisterLite has nothing to complete at its EquipBodyPart call's end, and the
-// build made later runs outside any such call: a full one. ClothRegisterLite's OnUnregister hook sits in the vtable
-// slot: this file's goes in front of it (ClothRegisterUnregisterSlot).
-//
-// Sites (build 19115871; each found by pattern and checked; anything unexpected: not installed, one log line):
-//   RecreateClothSimulationProxy exe+0x53CD090: push rdi; sub rsp,40h; test byte [rcx+8Ch],1 (IsRegistered); ...
-//     lea r14,[rcx+940h] (ClothSimulationProxy). Entry detour: the 6 prologue bytes move to a trampoline.
-//   OnUnregister exe+0x53CCF80 (vtable slot exe+0x803EF20): call Super::OnUnregister; lea rcx,[rbp+940h]; reset.
-//   execIsSimulationSuspended exe+0x53D00B0: P_FINISH; call IsSimulationSuspended exe+0x53CCDB0 (test byte
-//     [rbx+918h],8; jne; cmp qword [rbx+940h],0; je ...: suspended or no proxy); that call is redirected.
-//   execIsSimulationEnabled exe+0x53CFFC0: P_FINISH; ... test byte [rbx+918h],4; cmp qword [rbx+940h],0 (inline).
-//     Entry detour (5 prologue bytes).
-//   CalcBounds exe+0x53C7500 (the class vtable's slot +0x568, OnUnregister's +0x350; ClothRegisterLite's hook may hold
-//     it, then its original): test byte [rcx+801h],1; jne; cmp byte [rcx+800h],r15b; jl; ... mov rcx,[rbx+940h];
-//     movups [rbx+840h],xmm0. Called, not patched.
-//   MarkRenderTransformDirty exe+0x2FE7B70: bRegistered and bRenderStateCreated (+0x8C & 3); or byte [rcx+8Dh],1
-//     (bRenderTransformDirty); jmp MarkForNeededEndOfFrameUpdate (exe+0x2FE78A0: bNeverNeedsRenderUpdate test first).
-//     Called, not patched.
+// ClothBuildDefer ([Fixes] ClothBuildDefer=1): defers a far, unseen NPC's first UChaosClothComponent proxy build a few
+// frames so repeated Blueprint rebuilds merge into one, then refreshes local bounds via CalcBounds + MarkRenderTransformDirty.
 #include "common.h"
+#include "detour.h"
+#include "npc_common.h"
+#include "pattern.h"
 #include "rollback_safe.h"
+#include "util.h"
 
 #include <algorithm>
 #include <atomic>
 #include <cstring>
-#include <intrin.h>
 #include <unordered_map>
 #include <vector>
 
@@ -76,23 +21,18 @@ constexpr uint8_t kRecreatePrologue[6] = {0x40, 0x57, 0x48, 0x83, 0xEC, 0x40};
 constexpr char kRecreateProxyField[] = "4C 8D B1 40 09 00 00";
 constexpr char kUnregister[] =
     "48 89 5C 24 08 48 89 6C 24 10 48 89 74 24 18 57 48 83 EC 30 48 8B E9 E8 ?? ?? ?? ?? 48 8D 8D 40 09 00 00 0F 57 C0";
-// a UFUNCTION thunk returning a bool member call: P_FINISH, then the member call's result stored to the result slot
 constexpr char kBoolThunk[] =
     "40 53 48 83 EC 20 48 8B 42 20 45 33 C9 48 85 C0 49 8B D8 41 0F 95 C1 4C 03 C8 4C 89 4A 20 E8 ?? ?? ?? ?? 88 03 48 83 C4 20 5B C3";
 constexpr size_t kBoolThunkCall = 30;
-constexpr char kSuspendedBody[] = "F6 83 18 09 00 00 08 75 ?? 48 83 BB 40 09 00 00 00 74";   // bSuspendSimulation; proxy
+constexpr char kSuspendedBody[] = "F6 83 18 09 00 00 08 75 ?? 48 83 BB 40 09 00 00 00 74";
 constexpr char kEnabledThunk[] =
     "48 89 5C 24 08 57 48 83 EC 20 48 8B 42 20 45 33 C9 48 85 C0 48 8B D9 B9 ?? ?? ?? ?? 49 8B F8 41 0F 95 C1 4C 03 C8 "
     "65 48 8B 04 25 58 00 00 00 4C 89 4A 20 8B 15 ?? ?? ?? ?? 48 8B 14 D0 8B 04 11 39 05 ?? ?? ?? ?? 7F ?? "
     "F6 83 18 09 00 00 04 74 ?? 48 83 BB 40 09 00 00 00 74";
 constexpr uint8_t kEnabledPrologue[5] = {0x48, 0x89, 0x5C, 0x24, 0x08};
-constexpr size_t kProxyField = 0x940;
-constexpr size_t kRegisteredByte = 0x8C;   // bRegistered (bit 0), RecreateClothSimulationProxy's own first check
-constexpr uint64_t kForceFrames = 30;      // a waiting build is due this many frames after its first request (budget
-                                           // permitting), and runs whatever the budget after twice as many
-constexpr uint64_t kScaleFrom = 8;         // from this wait on the budget grows (x2 at 12 frames, x3 at 16, ...)
-// the bounds refresh after a held build (CalcBounds: the function in the class vtable's slot is checked against these, the
-// short ones searched only inside it; MarkRenderTransformDirty: searched, its tail jump checked)
+constexpr size_t kProxyField = 0x940, kRegisteredByte = 0x8C;
+constexpr uint64_t kForceFrames = 30, kScaleFrom = 8;
+
 constexpr char kCalcBoundsStart[] = "48 8B C4 48 89 58 20 55 56 57 41 56 41 57";
 constexpr char kCalcBoundsCache[] = "F6 81 01 08 00 00 01 0F 85 ?? ?? ?? ?? 44 38 B9 00 08 00 00 0F 8C";
 constexpr char kCalcBoundsProxy[] = "48 8B 8B 40 09 00 00";
@@ -100,11 +40,10 @@ constexpr char kCalcBoundsStore[] = "0F 11 83 40 08 00 00";
 constexpr size_t kCalcBoundsSearch = 0x200;
 constexpr char kMarkTransformDirty[] = "0F B6 81 8C 00 00 00 24 03 3C 03 75 ?? 80 89 8D 00 00 00 01 E9 ?? ?? ?? ?? C3";
 constexpr char kMarkEndOfFrame[] = "40 53 48 83 EC 20 80 B9 8D 00 00 00 00 48 8B D9 7C";
-constexpr size_t kMarkJmp = 20;                          // the tail jump to MarkForNeededEndOfFrameUpdate
-constexpr ptrdiff_t kVtableUnregister = 0x350 / 8;       // the class vtable: OnUnregister's slot
-constexpr ptrdiff_t kVtableCalcBounds = 0x568 / 8;       // and CalcBounds'
-constexpr size_t kCacheLocalByte = 0x800, kCacheWorldByte = 0x801, kCacheBox = 0x840;
-alignas(16) constexpr double kIdentity[12] = {0, 0, 0, 1, 0, 0, 0, 0, 1, 1, 1, 0};   // FTransform::Identity (rotation, translation, scale)
+constexpr size_t kMarkJmp = 20;
+constexpr ptrdiff_t kVtableUnregister = 0x350 / 8, kVtableCalcBounds = 0x568 / 8;
+constexpr size_t kCacheLocalByte = 0x800, kCacheWorldByte = 0x801;
+alignas(16) constexpr double kIdentity[12] = {0, 0, 0, 1, 0, 0, 0, 0, 1, 1, 1, 0};
 
 using RecreateFn = void (*)(uint8_t* component);
 using CalcBoundsFn = void* (*)(uint8_t* component, void* out, const void* localToWorld);
@@ -119,28 +58,27 @@ SuspendedFn g_suspendedFn = nullptr;
 ThunkFn g_enabledOrig = nullptr;
 uint8_t* g_region = nullptr;
 bool g_installed = false;
-uint8_t* g_recreateSite = nullptr;   // the detoured entry (self-test)
+uint8_t* g_recreateSite = nullptr;
 void** g_unregSlot = nullptr;
 uint8_t* g_suspendedCall = nullptr;
 uint8_t* g_enabledThunk = nullptr;
 std::atomic<bool> g_on{false};
 std::atomic<int> g_quietFrames{6};
-uint64_t g_freq = 0;
 DWORD g_gtId = 0;
-int g_testDistant = -1;   // self-test: -1 = NpcCreationPacing decides, 0/1 forced
+#ifdef OPF_SELFTEST
+int g_testDistant = -1;
 uint64_t g_testFrame = 0;
-CalcBoundsFn g_calcBounds = nullptr;   // the game's CalcBounds (not ClothRegisterLite's hook of it)
+#endif
+CalcBoundsFn g_calcBounds = nullptr;
 MarkFn g_markTransform = nullptr;
-void* g_clothVtable = nullptr;         // the cloth component class's vtable (the one holding OnUnregister's slot)
-std::atomic<bool> g_boundsOn{true};    // lab ClothDeferBounds=0: left out (as PR #31's f0e7fdb), to show what it fixes
+void* g_clothVtable = nullptr;
+std::atomic<bool> g_boundsOn{true};
 std::atomic<uint64_t> g_boundsSet{0}, g_boundsOther{0};
 
-// The builds that wait (game thread; OnUnregister may come from elsewhere, hence the lock)
 struct Pend {
-    uint64_t owner = 0;             // the pacing unit's owner (weak object pointer)
-    uint64_t first = 0, last = 0;   // pacing frames of the first and the latest request
+    uint64_t owner = 0, first = 0, last = 0;
     uint32_t requests = 0;
-    uint8_t head[16] = {};          // vtable, flags, object index at the first request (vtable and index checked before building)
+    uint8_t head[16] = {};
 };
 SRWLOCK g_pendLock = SRWLOCK_INIT;
 std::unordered_map<const uint8_t*, Pend> g_pend;
@@ -148,31 +86,15 @@ std::atomic<size_t> g_pendCount{0};
 enum Why { kQuiet, kSeen, kLag, kFlush, kReader, kNumWhy };
 std::atomic<uint64_t> g_deferred{0}, g_merged{0}, g_cancelled{0}, g_asked{0}, g_odd{0}, g_builtUs{0}, g_maxFrameUs{0};
 std::atomic<uint64_t> g_by[kNumWhy]{};
-double g_estUs = 6000;   // running average of a deferred build's time
+double g_estUs = 6000;
 
-uint64_t NowUs()
+uint8_t* ReadProxy(const uint8_t* c) { return util::SafeReadPtr(c, static_cast<ptrdiff_t>(kProxyField)); }
+bool Registered(const uint8_t* c)
 {
-    LARGE_INTEGER t;
-    QueryPerformanceCounter(&t);
-    return static_cast<uint64_t>(t.QuadPart) * 1000000ull / g_freq;
+    uint8_t b = 0;
+    return util::SafeReadAt(c, static_cast<ptrdiff_t>(kRegisteredByte), b) && (b & 1) != 0;
 }
 
-bool Copy(const uint8_t* from, uint8_t* to, size_t n)
-{
-    __try { memcpy(to, from, n); return true; } __except (EXCEPTION_EXECUTE_HANDLER) { return false; }
-}
-
-uint8_t* ReadProxy(const uint8_t* component)
-{
-    __try { return *reinterpret_cast<uint8_t* const*>(component + kProxyField); } __except (EXCEPTION_EXECUTE_HANDLER) { return nullptr; }
-}
-
-bool Registered(const uint8_t* component)
-{
-    __try { return (component[kRegisteredByte] & 1) != 0; } __except (EXCEPTION_EXECUTE_HANDLER) { return false; }
-}
-
-// The game thread is the one Unreal names "GameThread" (remembered at its first call here).
 bool OnGameThread()
 {
     if (g_gtId) return GetCurrentThreadId() == g_gtId;
@@ -188,15 +110,19 @@ bool OnGameThread()
 
 bool DistantUnit(uint64_t* owner, uint64_t* frame)
 {
-    if (g_testDistant >= 0) {
-        *owner = 1;
-        *frame = g_testFrame;
-        return g_testDistant != 0;
-    }
+#ifdef OPF_SELFTEST
+    if (g_testDistant >= 0) { *owner = 1; *frame = g_testFrame; return g_testDistant != 0; }
+#endif
     return NpcPacingDistantUnit(owner, frame);
 }
 
-bool StillDistant(uint64_t owner) { return g_testDistant >= 0 ? g_testDistant != 0 : NpcPacingStillDistant(owner); }
+bool StillDistant(uint64_t owner)
+{
+#ifdef OPF_SELFTEST
+    if (g_testDistant >= 0) return g_testDistant != 0;
+#endif
+    return NpcPacingStillDistant(owner);
+}
 
 bool IsPending(const uint8_t* component)
 {
@@ -207,7 +133,6 @@ bool IsPending(const uint8_t* component)
     return p;
 }
 
-// Removes a waiting build; true if there was one (*out: what it was).
 bool Take(const uint8_t* component, Pend* out)
 {
     if (!g_pendCount.load(std::memory_order_relaxed)) return false;
@@ -229,7 +154,7 @@ void Defer(const uint8_t* component, uint64_t owner, uint64_t frame)
     p.owner = owner;
     p.first = p.last = frame;
     p.requests = 1;
-    Copy(component, p.head, sizeof p.head);
+    util::SafeCopyRead(p.head, component, sizeof p.head);
     AcquireSRWLockExclusive(&g_pendLock);
     g_pend[component] = p;
     g_pendCount = g_pend.size();
@@ -239,61 +164,52 @@ void Defer(const uint8_t* component, uint64_t owner, uint64_t frame)
 void Merge(const uint8_t* component, uint64_t frame)
 {
     AcquireSRWLockExclusive(&g_pendLock);
-    auto it = g_pend.find(component);
-    if (it != g_pend.end()) {
+    if (auto it = g_pend.find(component); it != g_pend.end()) {
         it->second.last = frame;
         ++it->second.requests;
     }
     ReleaseSRWLockExclusive(&g_pendLock);
 }
 
-// Whether a taken waiting build may run: the component is still the registered object it was (same vtable and object
-// index; its flags may change), with no proxy. Otherwise the game's state already differs: nothing to build for it.
 bool StillAsDeferred(const uint8_t* component, const Pend& p)
 {
     uint8_t head[16];
-    if (!Copy(component, head, sizeof head) || memcmp(head, p.head, 8) != 0 || memcmp(head + 12, p.head + 12, 4) != 0 ||
-        !Registered(component) || ReadProxy(component)) {
+    if (!util::SafeCopyRead(head, component, sizeof head) || memcmp(head, p.head, 8) != 0 ||
+        memcmp(head + 12, p.head + 12, 4) != 0 || !Registered(component) || ReadProxy(component)) {
         ++g_odd;
         return false;
     }
     return true;
 }
 
-
-// After a held build was made (by BuildTaken, or asked for from elsewhere): the bounds as the registration leaves them in
-// stock after its build (see "Bounds" at the top). Game thread, right after the build: the new proxy has no simulation
-// task yet, so CalcBounds reads the solver's particle bounds, as the registration's read does in stock.
 void RefreshBounds(uint8_t* c)
 {
-    if (!g_boundsOn.load(std::memory_order_relaxed) || !g_calcBounds || !ReadProxy(c)) return;   // no proxy: as at registration
+    if (!g_boundsOn.load(std::memory_order_relaxed) || !g_calcBounds || !ReadProxy(c)) return;
     void* vt = nullptr;
-    if (!Copy(c, reinterpret_cast<uint8_t*>(&vt), sizeof vt) || vt != g_clothVtable) {
-        ++g_boundsOther;   // not the cloth component class whose CalcBounds and cache layout were checked: left as it is
+    if (!util::SafeRead(c, vt) || vt != g_clothVtable) {
+        ++g_boundsOther;
         return;
     }
-    c[kCacheLocalByte] &= 0x7F;   // USkinnedMeshComponent::InvalidateCachedBounds: bCachedLocalBoundsUpToDate
-    c[kCacheWorldByte] &= 0xFE;   // and bCachedWorldSpaceBoundsUpToDate
+    c[kCacheLocalByte] &= 0x7F;
+    c[kCacheWorldByte] &= 0xFE;
     alignas(16) uint8_t out[64];
-    g_calcBounds(c, out, kIdentity);   // GetLocalBounds(): caches the new proxy's bounds
-    g_markTransform(c);                // the renderer takes them at the frame's end (UpdateBounds, UpdatePrimitiveTransform)
+    g_calcBounds(c, out, kIdentity);
+    g_markTransform(c);
     ++g_boundsSet;
 }
 
-// The game's build of a taken waiting build, then its bounds; returns its time in us.
 uint64_t BuildTaken(uint8_t* component, int why)
 {
-    const uint64_t t0 = NowUs();
+    const uint64_t t0 = util::NowUs();
     g_recreateOrig(component);
     RefreshBounds(component);
-    const uint64_t us = NowUs() - t0;
+    const uint64_t us = util::NowUs() - t0;
     ++g_by[why];
     g_builtUs += us;
     if (why == kQuiet) g_estUs = g_estUs * 0.75 + static_cast<double>(us) * 0.25;
     return us;
 }
 
-// A Blueprint asking whether the simulation runs gets the stock answer: a waiting build is made first.
 void BuildNowIfPending(uint8_t* component)
 {
     if (!g_pendCount.load(std::memory_order_relaxed) || !OnGameThread()) return;
@@ -327,15 +243,11 @@ void RecreateHook(uint8_t* component)
     uint64_t owner = 0, frame = 0;
     const bool farUnit = on && DistantUnit(&owner, &frame);
     if (IsPending(component)) {
-        if (farUnit) {   // one more request from a far unit: merges into the waiting build
-            Merge(component, frame);
-            ++g_merged;
-            return;
-        }
-        Take(component, nullptr);   // asked for from anywhere else: built now, as the game would
+        if (farUnit) { Merge(component, frame); ++g_merged; return; }
+        Take(component, nullptr);
         ++g_asked;
         g_recreateOrig(component);
-        RefreshBounds(component);   // the first build of this component: its bounds as stock's registration leaves them
+        RefreshBounds(component);
         return;
     } else if (farUnit && Registered(component) && !ReadProxy(component)) {
         Defer(component, owner, frame);
@@ -343,19 +255,6 @@ void RecreateHook(uint8_t* component)
         return;
     }
     g_recreateOrig(component);
-}
-
-// The only 8-byte-aligned .rdata slot holding this address (a vtable slot), or nullptr.
-void** OnlySlot(const GameModule& game, const void* target)
-{
-    void** found = nullptr;
-    uint8_t* p = game.rdata.begin + ((8 - reinterpret_cast<uintptr_t>(game.rdata.begin) % 8) % 8);
-    for (; p + 8 <= game.rdata.end; p += 8) {
-        if (*reinterpret_cast<void**>(p) != target) continue;
-        if (found) return nullptr;
-        found = reinterpret_cast<void**>(p);
-    }
-    return found;
 }
 
 bool Fail(const char* why)
@@ -370,37 +269,32 @@ bool InstallClothBuildDefer(bool beforeGameCode)
 {
     if (g_installed) return true;
     if (!beforeGameCode) return Fail("only installed when the game starts (loaded late here)");
-    LARGE_INTEGER f;
-    QueryPerformanceFrequency(&f);
-    g_freq = static_cast<uint64_t>(f.QuadPart);
     const auto& game = Game();
 
-    const auto rec = FindAll(game.text, ParsePattern(kRecreate));
-    if (rec.size() != 1) return Fail("RecreateClothSimulationProxy not found exactly once");
-    uint8_t* recreate = rec[0];
+    uint8_t* const recreate = pat::FindUnique(game.text, kRecreate);
+    if (!recreate) return Fail("RecreateClothSimulationProxy not found exactly once");
     if (memcmp(recreate, kRecreatePrologue, sizeof kRecreatePrologue) != 0) return Fail("unexpected prologue");
-    if (FindAll({recreate, recreate + 0x40}, ParsePattern(kRecreateProxyField)).size() != 1) return Fail("proxy field +0x940 unconfirmed");
+    if (!npc::FindNearPattern(recreate, 0x40, kRecreateProxyField)) return Fail("proxy field +0x940 unconfirmed");
 
-    const auto unreg = FindAll(game.text, ParsePattern(kUnregister));
-    if (unreg.size() != 1) return Fail("OnUnregister not found exactly once");
-    g_unregSlot = OnlySlot(game, unreg[0]);
-    if (!g_unregSlot) g_unregSlot = ClothRegisterUnregisterSlot();   // ClothRegisterLite's hook holds it: ours goes in front
+    uint8_t* const unreg = pat::FindUnique(game.text, kUnregister);
+    if (!unreg) return Fail("OnUnregister not found exactly once");
+    g_unregSlot = npc::FindUniqueRdataSlot(game, unreg);
+    if (!g_unregSlot) g_unregSlot = ClothRegisterUnregisterSlot();
     if (!g_unregSlot) return Fail("OnUnregister's vtable slot not found exactly once");
     for (uint8_t* t : FindAll(game.text, ParsePattern(kBoolThunk))) {
-        uint8_t* call = t + kBoolThunkCall;
-        uint8_t* fn = RipTarget(call, 1, 5);
-        if (!game.text.Contains(fn) || FindAll({fn, fn + 0x40}, ParsePattern(kSuspendedBody)).size() != 1) continue;
+        uint8_t* const call = t + kBoolThunkCall;
+        uint8_t* const fn = pat::FollowCall(call);
+        if (!fn || !game.text.Contains(fn) || !npc::FindNearPattern(fn, 0x40, kSuspendedBody)) continue;
         if (g_suspendedCall) return Fail("execIsSimulationSuspended found twice");
         g_suspendedCall = call;
         g_suspendedFn = reinterpret_cast<SuspendedFn>(fn);
     }
     if (!g_suspendedCall) return Fail("execIsSimulationSuspended not found");
-    const auto en = FindAll(game.text, ParsePattern(kEnabledThunk));
-    if (en.size() != 1 || memcmp(en[0], kEnabledPrologue, sizeof kEnabledPrologue) != 0)
+    uint8_t* const en = pat::FindUnique(game.text, kEnabledThunk);
+    if (!en || memcmp(en, kEnabledPrologue, sizeof kEnabledPrologue) != 0)
         return Fail("execIsSimulationEnabled not found exactly once");
-    g_enabledThunk = en[0];
-    // The bounds refresh: the class vtable around OnUnregister's slot, its CalcBounds (or the original behind
-    // ClothRegisterLite's hook), MarkRenderTransformDirty. Without them the deferral would leave empty bounds: not installed.
+    g_enabledThunk = en;
+
     void** const vtable = g_unregSlot - kVtableUnregister;
     void* calc = vtable[kVtableCalcBounds];
     ClothRegisterInfoOut cri{};
@@ -409,72 +303,51 @@ bool InstallClothBuildDefer(bool beforeGameCode)
         calc = cri.calcBoundsOrig;
     auto* const cb = static_cast<uint8_t*>(calc);
     if (!game.text.Contains(cb) || !MatchesAt(cb, ParsePattern(kCalcBoundsStart)) ||
-        FindAll({cb, cb + kCalcBoundsSearch}, ParsePattern(kCalcBoundsCache)).size() != 1 ||
-        FindAll({cb, cb + kCalcBoundsSearch}, ParsePattern(kCalcBoundsProxy)).size() != 1 ||
-        FindAll({cb, cb + kCalcBoundsSearch}, ParsePattern(kCalcBoundsStore)).size() != 1)
+        !npc::FindNearPattern(cb, kCalcBoundsSearch, kCalcBoundsCache) ||
+        !npc::FindNearPattern(cb, kCalcBoundsSearch, kCalcBoundsProxy) ||
+        !npc::FindNearPattern(cb, kCalcBoundsSearch, kCalcBoundsStore))
         return Fail("CalcBounds (vtable slot +0x568) not as expected");
-    const auto mark = FindAll(game.text, ParsePattern(kMarkTransformDirty));
-    if (mark.size() != 1) return Fail("MarkRenderTransformDirty not found exactly once");
-    uint8_t* const endOfFrame = RipTarget(mark[0] + kMarkJmp, 1, 5);
-    if (!game.text.Contains(endOfFrame) || !MatchesAt(endOfFrame, ParsePattern(kMarkEndOfFrame)))
+    uint8_t* const mark = pat::FindUnique(game.text, kMarkTransformDirty);
+    if (!mark) return Fail("MarkRenderTransformDirty not found exactly once");
+    uint8_t* const endOfFrame = pat::FollowRelJmp(mark + kMarkJmp);
+    if (!endOfFrame || !game.text.Contains(endOfFrame) || !MatchesAt(endOfFrame, ParsePattern(kMarkEndOfFrame)))
         return Fail("MarkRenderTransformDirty's MarkForNeededEndOfFrameUpdate not as expected");
     g_calcBounds = reinterpret_cast<CalcBoundsFn>(cb);
-    g_markTransform = reinterpret_cast<MarkFn>(mark[0]);
+    g_markTransform = reinterpret_cast<MarkFn>(mark);
     g_clothVtable = vtable;
 
     g_region = AllocNearGame(256);
     if (!g_region) return Fail("no memory near the game for the trampolines");
-    auto failUnpublished = [&](const char* why) {
+    x64::Emitter em(g_region, 256);
+    uint8_t* recTramp = nullptr;
+    uint8_t* enTramp = nullptr;
+    uint8_t* const recRelay = npc::EmitDetourSlot(em, reinterpret_cast<void*>(&RecreateHook), recreate, sizeof kRecreatePrologue, &recTramp);
+    uint8_t* const enRelay = npc::EmitDetourSlot(em, reinterpret_cast<void*>(&EnabledHook), g_enabledThunk, sizeof kEnabledPrologue, &enTramp);
+    em.alignCC(16);
+    uint8_t* const suspRelay = em.cursor();
+    em.jmpAbs(reinterpret_cast<void*>(&SuspendedHook));
+
+    rollback::PatchSite sites[4]{};
+    const bool ok = recRelay && enRelay && em.ok() &&
+                    npc::MakeRel5Patch(g_suspendedCall, 0xE8, suspRelay, &sites[0]) &&
+                    npc::MakeRel5Patch(g_enabledThunk, 0xE9, enRelay, &sites[1]) &&
+                    npc::MakeRel5Patch(recreate, 0xE9, recRelay, &sites[3]);
+    sites[2] = rollback::PatchSite::MakePointer(g_unregSlot, reinterpret_cast<void*>(&UnregisterHook));
+    if (!ok) {
         FreeOwnCode(g_region);
         g_region = nullptr;
-        return Fail(why);
-    };
-    auto rel = [](const uint8_t* to, const uint8_t* insn) { return static_cast<int64_t>(to - (insn + 5)); };
-    const int64_t relEntry = rel(g_region + 32, recreate), relSusp = rel(g_region + 96, g_suspendedCall),
-                  relEn = rel(g_region + 160, g_enabledThunk);
-    if (relEntry != static_cast<int32_t>(relEntry) || relSusp != static_cast<int32_t>(relSusp) ||
-        relEn != static_cast<int32_t>(relEn))
-        return failUnpublished("trampolines out of reach");
-    // [0] trampoline: the 6 prologue bytes + jmp [rip] -> recreate+6; [32] jmp [rip] -> RecreateHook; [96] -> SuspendedHook;
-    // [128] trampoline: execIsSimulationEnabled's 5 prologue bytes + jmp [rip] -> +5; [160] -> EnabledHook
-    const uint8_t jmpAbs[6] = {0xFF, 0x25, 0, 0, 0, 0};
-    uint8_t* resume = recreate + sizeof kRecreatePrologue;
-    uint8_t* enabledResume = g_enabledThunk + sizeof kEnabledPrologue;
-    void* const hooks[3] = {reinterpret_cast<void*>(&RecreateHook), reinterpret_cast<void*>(&SuspendedHook),
-                            reinterpret_cast<void*>(&EnabledHook)};
-    memcpy(g_region, kRecreatePrologue, sizeof kRecreatePrologue);
-    memcpy(g_region + 6, jmpAbs, 6);
-    memcpy(g_region + 12, &resume, 8);
-    memcpy(g_region + 128, kEnabledPrologue, sizeof kEnabledPrologue);
-    memcpy(g_region + 128 + 5, jmpAbs, 6);
-    memcpy(g_region + 128 + 11, &enabledResume, 8);
-    const size_t hookAt[3] = {32, 96, 160};
-    for (int i = 0; i < 3; ++i) {
-        memcpy(g_region + hookAt[i], jmpAbs, 6);
-        memcpy(g_region + hookAt[i] + 6, &hooks[i], 8);
+        return Fail("trampolines out of reach");
     }
     if (!rollback::SealExecMemoryOrFree(g_region, 256, "clothdefer")) {
         g_region = nullptr;
         return Fail("trampoline protection");
     }
-    g_recreateOrig = reinterpret_cast<RecreateFn>(g_region);
-    g_enabledOrig = reinterpret_cast<ThunkFn>(g_region + 128);
-    g_unregOrig = reinterpret_cast<UnregisterFn>(*g_unregSlot);   // the game's OnUnregister, or ClothRegisterLite's hook of it
-    auto makeRel5 = [](uint8_t* at, uint8_t op, int64_t r) {
-        uint8_t b[5]{op};
-        const int32_t r32 = static_cast<int32_t>(r);
-        memcpy(b + 1, &r32, 4);
-        return rollback::PatchSite::MakeCode(at, b, 5);
-    };
-    // the readers and OnUnregister first: a waiting build can only exist once the entry detour is in
-    const rollback::PatchSite sites[4] = {
-        makeRel5(g_suspendedCall, 0xE8, relSusp),
-        makeRel5(g_enabledThunk, 0xE9, relEn),
-        rollback::PatchSite::MakePointer(g_unregSlot, reinterpret_cast<void*>(&UnregisterHook)),
-        makeRel5(recreate, 0xE9, relEntry),
-    };
-    const rollback::RollbackOutcome outcome = rollback::ApplyPatchTransaction(
-        sites, g_region, {}, /*liveExposed=*/!beforeGameCode, "clothdefer");
+    g_recreateOrig = reinterpret_cast<RecreateFn>(recTramp);
+    g_enabledOrig = reinterpret_cast<ThunkFn>(enTramp);
+    g_unregOrig = reinterpret_cast<UnregisterFn>(*g_unregSlot);
+
+    const rollback::RollbackOutcome outcome =
+        rollback::ApplyPatchTransaction(sites, g_region, {}, /*liveExposed=*/!beforeGameCode, "clothdefer");
     if (!outcome.applied) {
         if (outcome.canClearOriginals) {
             g_recreateOrig = nullptr;
@@ -495,10 +368,10 @@ bool InstallClothBuildDefer(bool beforeGameCode)
     Log("[clothdefer] RecreateClothSimulationProxy exe+0x%X, OnUnregister slot exe+0x%X%s, execIsSimulationSuspended's call "
         "exe+0x%X, execIsSimulationEnabled exe+0x%X; bounds after a held build: CalcBounds exe+0x%X, MarkRenderTransformDirty "
         "exe+0x%X: installed",
-        static_cast<unsigned>(recreate - game.base), static_cast<unsigned>(reinterpret_cast<uint8_t*>(g_unregSlot) - game.base),
-        g_unregOrig == reinterpret_cast<UnregisterFn>(unreg[0]) ? "" : " (in front of ClothRegisterLite's hook)",
-        static_cast<unsigned>(g_suspendedCall - game.base), static_cast<unsigned>(g_enabledThunk - game.base),
-        static_cast<unsigned>(cb - game.base), static_cast<unsigned>(mark[0] - game.base));
+        static_cast<unsigned>(npc::RvaOf(game, recreate)), static_cast<unsigned>(npc::RvaOf(game, g_unregSlot)),
+        g_unregOrig == reinterpret_cast<UnregisterFn>(unreg) ? "" : " (in front of ClothRegisterLite's hook)",
+        static_cast<unsigned>(npc::RvaOf(game, g_suspendedCall)), static_cast<unsigned>(npc::RvaOf(game, g_enabledThunk)),
+        static_cast<unsigned>(npc::RvaOf(game, cb)), static_cast<unsigned>(npc::RvaOf(game, mark)));
     return true;
 }
 
@@ -516,7 +389,7 @@ uint64_t ClothDeferFrame(uint64_t frame, bool flushAll, uint64_t spentUs, uint64
     if (built) *built = 0;
     if (!g_installed || !g_pendCount.load(std::memory_order_relaxed) || !OnGameThread()) return 0;
     flushAll = flushAll || !g_on.load(std::memory_order_relaxed);
-    std::vector<std::pair<uint64_t, const uint8_t*>> order;   // oldest request first
+    std::vector<std::pair<uint64_t, const uint8_t*>> order;
     AcquireSRWLockShared(&g_pendLock);
     for (const auto& [c, p] : g_pend) order.emplace_back(p.first, c);
     ReleaseSRWLockShared(&g_pendLock);
@@ -529,21 +402,15 @@ uint64_t ClothDeferFrame(uint64_t frame, bool flushAll, uint64_t spentUs, uint64
         AcquireSRWLockShared(&g_pendLock);
         auto it = g_pend.find(c);
         const bool there = it != g_pend.end();
-        if (there) {
-            owner = it->second.owner;
-            last = it->second.last;
-        }
+        if (there) { owner = it->second.owner; last = it->second.last; }
         ReleaseSRWLockShared(&g_pendLock);
         if (!there) continue;
         const uint64_t age = frame - first;
         int why = -1;
         if (flushAll) why = kFlush;
         else if (!StillDistant(owner)) why = kSeen;
-        else if (age >= 2 * kForceFrames) why = kLag;   // the hard bound: whatever the frame holds
+        else if (age >= 2 * kForceFrames) why = kLag;
         else if (frame - last >= quiet || age >= kForceFrames) {
-            // due: before kForceFrames, never stack onto a frame that already ran an NPC unit, cloth build, or burned
-            // its budget in pair_ms; wait 1-2 frames for a calm frame. At age >= kForceFrames, grow the budget with
-            // wait time so queued builds still drain cleanly well before the 2*kForceFrames hard bound.
             const uint64_t spent = spentUs + used;
             if (age < kForceFrames) {
                 if (!unitsRan && ran == 0 && spent < budgetUs) why = kQuiet;
@@ -560,25 +427,45 @@ uint64_t ClothDeferFrame(uint64_t frame, bool flushAll, uint64_t spentUs, uint64
         used += BuildTaken(comp, why);
         ++ran;
     }
-    if (used > g_maxFrameUs.load(std::memory_order_relaxed)) g_maxFrameUs = used;
+    util::AtomicMax(g_maxFrameUs, used);
     if (built) *built = ran;
     return used;
 }
 
-// self-test only: the detoured entry, fakes for the game's functions, direct calls
+void SetClothDeferBoundsLab(bool on)
+{
+    if (g_boundsOn.exchange(on) != on) Log("[clothdefer] bounds refresh after a held build %s (lab ClothDeferBounds)", on ? "on" : "OFF");
+}
+
+void LogClothBuildDeferStats()
+{
+    const uint64_t d = g_deferred.exchange(0), m = g_merged.exchange(0), c = g_cancelled.exchange(0), a = g_asked.exchange(0),
+                   o = g_odd.exchange(0), us = g_builtUs.exchange(0), mx = g_maxFrameUs.exchange(0),
+                   bs = g_boundsSet.exchange(0), bo = g_boundsOther.exchange(0);
+    uint64_t by[kNumWhy];
+    for (int i = 0; i < kNumWhy; ++i) by[i] = g_by[i].exchange(0);
+    if (d || m || c || a || o || by[kQuiet] || by[kSeen] || by[kLag] || by[kFlush] || by[kReader] || bs || bo)
+        Log("[clothdefer] %llu builds deferred, %llu requests merged into them, %llu dropped at unregister, %llu asked for "
+            "again outside a far unit (built then), %llu changed while waiting (left to the game); built later: %llu quiet, "
+            "%llu near/seen, %llu lag bound, %llu not deferring, %llu before a Blueprint read, %.1f ms (most in one frame "
+            "%.1f ms); %zu waiting; bounds refreshed %llu (%llu of another class left)",
+            static_cast<unsigned long long>(d), static_cast<unsigned long long>(m), static_cast<unsigned long long>(c),
+            static_cast<unsigned long long>(a), static_cast<unsigned long long>(o), static_cast<unsigned long long>(by[kQuiet]),
+            static_cast<unsigned long long>(by[kSeen]), static_cast<unsigned long long>(by[kLag]),
+            static_cast<unsigned long long>(by[kFlush]), static_cast<unsigned long long>(by[kReader]), us / 1000.0, mx / 1000.0,
+            g_pendCount.load(), static_cast<unsigned long long>(bs), static_cast<unsigned long long>(bo));
+}
+
+#ifdef OPF_SELFTEST
 void* ClothDeferTestRecreate() { return g_recreateSite; }
 void ClothDeferTestSetFakes(void* recreate, void* unregister, void* suspended)
 {
     g_recreateOrig = reinterpret_cast<RecreateFn>(recreate);
     g_unregOrig = reinterpret_cast<UnregisterFn>(unregister);
     g_suspendedFn = reinterpret_cast<SuspendedFn>(suspended);
-    g_gtId = GetCurrentThreadId();   // the test's thread plays the game thread
+    g_gtId = GetCurrentThreadId();
 }
-void ClothDeferTestSetDistant(int mode, uint64_t frame)
-{
-    g_testDistant = mode;
-    g_testFrame = frame;
-}
+void ClothDeferTestSetDistant(int mode, uint64_t frame) { g_testDistant = mode; g_testFrame = frame; }
 bool ClothDeferTestSites(void*** unregisterSlot, void** suspendedCall, void** enabledThunk)
 {
     *unregisterSlot = g_unregSlot;
@@ -603,28 +490,6 @@ void ClothDeferTestSetBoundsFakes(void* calcBounds, void* markTransform)
     g_calcBounds = reinterpret_cast<CalcBoundsFn>(calcBounds);
     g_markTransform = reinterpret_cast<MarkFn>(markTransform);
 }
-void SetClothDeferBoundsLab(bool on)
-{
-    if (g_boundsOn.exchange(on) != on) Log("[clothdefer] bounds refresh after a held build %s (lab ClothDeferBounds)", on ? "on" : "OFF");
-}
-
-void LogClothBuildDeferStats()
-{
-    const uint64_t d = g_deferred.exchange(0), m = g_merged.exchange(0), c = g_cancelled.exchange(0), a = g_asked.exchange(0),
-                   o = g_odd.exchange(0), us = g_builtUs.exchange(0), mx = g_maxFrameUs.exchange(0),
-                   bs = g_boundsSet.exchange(0), bo = g_boundsOther.exchange(0);
-    uint64_t by[kNumWhy];
-    for (int i = 0; i < kNumWhy; ++i) by[i] = g_by[i].exchange(0);
-    if (d || m || c || a || o || by[kQuiet] || by[kSeen] || by[kLag] || by[kFlush] || by[kReader] || bs || bo)
-        Log("[clothdefer] %llu builds deferred, %llu requests merged into them, %llu dropped at unregister, %llu asked for "
-            "again outside a far unit (built then), %llu changed while waiting (left to the game); built later: %llu quiet, "
-            "%llu near/seen, %llu lag bound, %llu not deferring, %llu before a Blueprint read, %.1f ms (most in one frame "
-            "%.1f ms); %zu waiting; bounds refreshed %llu (%llu of another class left)",
-            static_cast<unsigned long long>(d), static_cast<unsigned long long>(m), static_cast<unsigned long long>(c),
-            static_cast<unsigned long long>(a), static_cast<unsigned long long>(o), static_cast<unsigned long long>(by[kQuiet]),
-            static_cast<unsigned long long>(by[kSeen]), static_cast<unsigned long long>(by[kLag]),
-            static_cast<unsigned long long>(by[kFlush]), static_cast<unsigned long long>(by[kReader]), us / 1000.0, mx / 1000.0,
-            g_pendCount.load(), static_cast<unsigned long long>(bs), static_cast<unsigned long long>(bo));
-}
+#endif
 
 }  // namespace opf

@@ -24,8 +24,7 @@
 // Anything else (melee, spells, the player, an arrow that is gone or not an arrow) gets the game's calls unchanged.
 // Each redirect is a 5-byte call to a small stub that hands the hook two of the caller's saved registers in the arguments
 // whose values the pattern fixes (r8 = 1, r9 = the game's constant), which the hook passes on as they were.
-#include "common.h"
-#include "rollback_safe.h"
+#include "guard_common.h"
 
 #include <atomic>
 #include <cmath>
@@ -134,9 +133,7 @@ constexpr int kLines = 20;
 template <class T>
 T Field(const void* p, uint32_t off)
 {
-    T v;
-    memcpy(&v, static_cast<const uint8_t*>(p) + off, sizeof v);
-    return v;
+    return util::ReadUnaligned<T>(static_cast<const uint8_t*>(p) + off);
 }
 
 bool Usable(const void* obj) { return obj && (Field<uint32_t>(obj, kObjFlags) & kDying) == 0; }
@@ -339,13 +336,11 @@ bool ApplyArrowHitSoundFix()
     }
     const uint8_t bowMov[6] = {0x49, 0x89, 0xF8, 0x49, 0x89, 0xD9};
     const uint8_t arrowMov[6] = {0x49, 0x89, 0xE8, 0x49, 0x89, 0xF9};
-    const uint8_t jmp[6] = {0xFF, 0x25, 0, 0, 0, 0};
     void* hooks[2] = {reinterpret_cast<void*>(&BowPostHook), reinterpret_cast<void*>(&ArrowPostHook)};
     const uint8_t* movs[2] = {bowMov, arrowMov};
     for (int i = 0; i < 2; ++i) {
-        memcpy(stub + 32 * i, movs[i], 6);
-        memcpy(stub + 32 * i + 6, jmp, sizeof jmp);
-        memcpy(stub + 32 * i + 12, &hooks[i], sizeof(void*));
+        x64::Emitter em(stub + 32 * i, 32);
+        em.bytes(movs[i], 6).jmpAbs(hooks[i]);
     }
     if (!rollback::SealExecMemoryOrFree(stub, 64, "arrowhit")) {
         return Fail("stub protection");
@@ -416,6 +411,7 @@ void LogArrowHitSoundFixStats()
     g_arrowSkippedLogged = arrowSkipped;
 }
 
+#ifdef OPF_SELFTEST
 bool ArrowHitSoundFixInfo(ArrowHitSoundInfo* out)
 {
     if (!g_stub) return false;
@@ -467,5 +463,6 @@ void ArrowHitSoundFixTestSetup(void* fakePost, void* fakeSwitches, void* fakeWea
     g_next = 0;
     ReleaseSRWLockExclusive(&g_lock);
 }
+#endif  // OPF_SELFTEST
 
 }  // namespace opf

@@ -39,8 +39,7 @@
 // (its own pattern; three of its calls go to the same functions as the adoption's start), the flow command's string copy
 // and cancel test are checked. Without the handler or the copy only mode 2 is installed; any other mismatch: not
 // installed, one log line.
-#include "common.h"
-#include "../core/rollback_safe.h"
+#include "guard_common.h"
 
 #include <atomic>
 #include <cstring>
@@ -272,26 +271,13 @@ bool Discover(const GameModule& game, PrePlacedRecordGuardInfo* d, const char** 
 // adoption still needs is callee-saved (rbx, rsi, rdi, rbp, r12-r15) or rewritten before use (rax, rcx, rdx, r8-r11, xmm0-5).
 size_t BuildStub(uint8_t* code, void* fn, const uint8_t* recheck, const uint8_t* exitRestore)
 {
-    size_t n = 0;
-    const auto put = [&](std::initializer_list<uint8_t> b) { for (uint8_t v : b) code[n++] = v; };
-    const auto put64 = [&](const void* v) { memcpy(code + n, &v, 8); n += 8; };
-    put({0x48, 0x83, 0xEC, 0x20});        // sub rsp,20h
-    put({0x4C, 0x89, 0xE1});              // mov rcx,r12
-    put({0x4C, 0x89, 0xF2});              // mov rdx,r14
-    put({0x4C, 0x8D, 0x45, 0xAF});        // lea r8,[rbp-51h]
-    put({0x49, 0x89, 0xD9});              // mov r9,rbx
-    put({0x48, 0xB8});                    // mov rax,fn
-    put64(fn);
-    put({0xFF, 0xD0});                    // call rax
-    put({0x48, 0x83, 0xC4, 0x20});        // add rsp,20h
-    put({0x48, 0x85, 0xC0});              // test rax,rax
-    put({0x74, 0x11});                    // jz exit
-    put({0x49, 0x89, 0xC7});              // mov r15,rax
-    put({0xFF, 0x25, 0, 0, 0, 0});        // jmp [rip] -> the record checks
-    put64(recheck);
-    put({0xFF, 0x25, 0, 0, 0, 0});        // exit: jmp [rip] -> the exit's restores
-    put64(exitRestore);
-    return n;
+    x64::Emitter em(code, 80);
+    em.bytes({0x48, 0x83, 0xEC, 0x20, 0x4C, 0x89, 0xE1, 0x4C, 0x89, 0xF2, 0x4C, 0x8D, 0x45, 0xAF, 0x49, 0x89, 0xD9})
+        .movRax(reinterpret_cast<uint64_t>(fn))
+        .bytes({0xFF, 0xD0, 0x48, 0x83, 0xC4, 0x20, 0x48, 0x85, 0xC0, 0x74, 0x11, 0x49, 0x89, 0xC7})
+        .jmpAbs(recheck)
+        .jmpAbs(exitRestore);
+    return em.size();
 }
 
 rollback::PatchSite MakeJzSite(uint8_t* site, int64_t rel)
@@ -305,11 +291,13 @@ rollback::PatchSite MakeJzSite(uint8_t* site, int64_t rel)
 
 }  // namespace
 
+#ifdef OPF_SELFTEST
 bool PrePlacedRecordGuardDiscover(const GameModule& game, PrePlacedRecordGuardInfo* out)
 {
     const char* why = "";
     return Discover(game, out, &why);
 }
+#endif
 
 bool InstallPrePlacedRecordGuard(bool beforeGameCode, int mode, int labDrop)
 {
@@ -421,6 +409,7 @@ void LogPrePlacedRecordGuardStats()
         q[2], q[3]);
 }
 
+#ifdef OPF_SELFTEST
 bool PrePlacedRecordGuardState(PrePlacedRecordGuardInfo* out)
 {
     if (!g_installed) return false;
@@ -454,6 +443,7 @@ void** PrePlacedRecordGuardTestRecreate(const PrePlacedRecordGuardFakes* f, cons
     g_mode = mode;
     return r;
 }
+#endif  // OPF_SELFTEST
 
 
 }  // namespace opf

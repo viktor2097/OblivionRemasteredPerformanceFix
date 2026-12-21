@@ -22,8 +22,7 @@
 // update can never remove it), the Unreal look is not started and "remove sent" is set: the state the same record has in
 // play after its flash (no look, nothing pending, the record kept as the game keeps it). Every other effect gets the
 // game's call unchanged; a running shader (inside its timeline) starts and ends as in play. Off (live): the game's call.
-#include "common.h"
-#include "rollback_safe.h"
+#include "guard_common.h"
 
 #include <algorithm>
 #include <atomic>
@@ -113,12 +112,7 @@ bool Fail(const char* why)
     return false;
 }
 
-float F(const uint8_t* p, uint32_t off)
-{
-    float v;
-    memcpy(&v, p + off, 4);
-    return v;
-}
+float F(const uint8_t* p, uint32_t off) { return util::ReadUnaligned<float>(p + off); }
 
 }  // namespace
 
@@ -263,10 +257,7 @@ bool InstallEffectShaderAfterLoadFix(bool beforeGameCode)
         FreeOwnCode(stub);
         return Fail("stub out of reach");
     }
-    const uint8_t jmp[6] = {0xFF, 0x25, 0, 0, 0, 0};
-    void* hook = reinterpret_cast<void*>(&TriggerHook);
-    memcpy(stub, jmp, sizeof jmp);
-    memcpy(stub + 6, &hook, sizeof hook);
+    x64::Emitter(stub, 16).jmpAbs(reinterpret_cast<void*>(&TriggerHook));
     if (!rollback::SealExecMemoryOrFree(stub, 16, "fxload")) {
         return Fail("stub protection");
     }
@@ -317,6 +308,7 @@ void LogEffectShaderAfterLoadStats()
         static_cast<unsigned long long>(g_started.load()));
 }
 
+#ifdef OPF_SELFTEST
 bool EffectShaderAfterLoadState(EffectShaderAfterLoadInfo* out, uint64_t* kept, uint64_t* started)
 {
     if (!s.installed) return false;
@@ -361,5 +353,6 @@ void EffectShaderAfterLoadTestSetup(void* fakeTrigger)
 }
 
 void EffectShaderAfterLoadTestCall(uint8_t* effect) { TriggerHook(effect); }
+#endif  // OPF_SELFTEST
 
 }  // namespace opf

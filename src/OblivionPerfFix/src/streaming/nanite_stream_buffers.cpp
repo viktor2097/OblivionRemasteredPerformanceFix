@@ -51,7 +51,6 @@ constexpr size_t kCallSearch = 0x60;  // the call after each name's lea r9 (0x4A
 enum Kind { kHierarchy = 0, kClusterPages, kImposters, kKinds };
 const wchar_t* const kNames[kKinds] = {L"Nanite.StreamingManager.Hierarchy", L"Nanite.StreamingManager.ClusterPageData",
                                        L"Nanite.StreamingManager.ImposterData"};
-const char* const kShort[kKinds] = {"Hierarchy", "ClusterPageData", "ImposterData"};
 
 
 struct Sites {

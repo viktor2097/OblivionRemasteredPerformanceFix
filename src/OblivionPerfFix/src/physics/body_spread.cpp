@@ -1,96 +1,9 @@
-// BodyRemovalSpread (worker bodyspread, 2026-11-07; review fixes worker spreadfix; public since 1.3.0, worker port130a,
-// 2026-11-07). [Fixes] BodyRemovalSpread, default 1: installed at start-up when != 0 and NpcCreationPacing's frame hooks
-// are in (it drains at their post-actor tick), then switched live (0 = the game's way). Every site is found by byte
-// pattern and checked; any mismatch installs nothing, with a log line. User decision 2026-11-07: equivalent, not
-// identical, is accepted here (a level the player has left keeps its far bodies a few frames longer); spread the work,
-// never just hold it. Not in the shipped ini: BodyRemovalSpreadPerFrame (500), BodyRemovalSpreadMaxFrames (30; public
-// 2..120), BodyRemovalSpreadMin (1), BodyRemovalSpreadNearM (50).
-//
-// The problem (findings 2026-11-07 "physjump", "play1107b"; 2026-10-22 "physwait"): when World Partition removes a streamed
-// level from the world (UWorld::RemoveFromWorld, incremental: Level->IncrementalUnregisterComponents(n) in a loop until
-// s.LevelStreamingUnregisterComponentsTimeLimit, World.cpp), each instanced-mesh component's unregistration runs
-// UInstancedStaticMeshComponent::OnDestroyPhysicsState -> ClearAllInstanceBodies (for every instance body TermBody(false)
-// and the body's deleting destructor, then InstanceBodies.Empty()). One component with thousands of bodies is one unit for
-// the time limit, so 1,000-2,500 bodies go per frame for 6-10 frames (7-16k per place on the Bravil road). Each body costs
-// the game thread its TermBody (component maps, the game thread's acceleration structure, UnregisterObject) and the
-// physics step ~5.5 us (the push's unregister command and the rest of the push 3.85 us, DestroyPendingProxies 1.68 us
-// with PhysicsDestroyBatch=3): TG_EndPhysics 17-24 ms in 4 frames.
-//
-// What it changes (only for components whose bodies are cleared inside the INCREMENTAL level removal, on the game thread,
-// with at least BodyRemovalSpreadMin bodies (default 1), at least BodyRemovalSpreadNearM metres from the player (bounds
-// box; unknown position or bounds = stock), while the per-frame hooks run (NpcCreationPacing's)):
-//  - At the original moment: for every body with a physics actor, FPhysScene_Chaos::RemoveFromComponentMaps(scene, actor)
-//    (the call TermBody itself makes first, with the scene TermBody computes: the component's world's PhysicsScene). Then
-//    the component's InstanceBodies entries are moved into a queue (the array slots set to null) and the game's own
-//    ClearAllInstanceBodies runs on the component: it skips the null slots and empties the array as stock.
-//  - Each frame at the post-actor tick (game thread, after TG_EndPhysics; NpcCreationPacing's OnWorldPostActorTick call):
-//    the queued bodies are terminated exactly as ClearAllInstanceBodies does it (TermBody(body, false), then the body's
-//    deleting destructor; the body's OwnerComponent weak pointer cleared first, see TermQueued), batches whose component
-//    was garbage-collected first, then the oldest, at most max(BodyRemovalSpreadPerFrame, ceil(pending / (MaxFrames - age
-//    of the oldest batch in FRAMES))) bodies per frame, so no body waits more than BodyRemovalSpreadMaxFrames frames
-//    (spread, never held). Nothing is terminated inside the level removal's own time-limited loop (it ran in the
-//    async-trace window and used the removal's 1 ms). TermBody's own RemoveFromComponentMaps call then has nothing to do,
-//    the rest of TermBody (ReleaseActor: the game thread's acceleration structure, UnregisterObject -> the next push's
-//    command and that step's destroy) runs as stock, only in a later frame. A frame without a post-actor tick (world
-//    paused: UE 5.3 LevelTick.cpp broadcasts it only with actor ticks) drains its quota at the next frame start, so the
-//    bound holds. (Lab mode 64: always at the frame start; ~4x the game-thread cost per body, run r5.)
-//    Why the frame start is ~4x dearer (offline, UE 5.3 LevelTick.cpp / WorldCollisionAsync.cpp; not measured): the
-//    world's async traces are dispatched by FinishAsyncTrace right after OnWorldPostActorTick and run on workers into the
-//    next frame until its ResetAsyncTrace, which comes after our frame-start hook; each query holds the scene's read lock
-//    (SceneQuery.cpp FScopedSceneReadLock) and TermBody's acceleration-structure removal needs its write lock.
-//  - Removals behind a loading screen (doors, fast travel, loads) stay stock: the frame hook is not "alive" there (no
-//    frame start for 500 ms), so nothing is spread where only loading time is spent.
-// Measured (findings 2026-11-07 "bodyspread"): at the Bravil road's places ~85 % of the removed bodies are in ~1,500
-// small instanced components of ~10 bodies each, inside ONE actor's UnregisterAllComponents per frame (the unit no stock
-// cvar splits); the rest in a few components of 300-960.
-// Why it is equivalent (UE 5.3 BodyInstance.cpp TermBody, InstancedStaticMesh.cpp ClearAllInstanceBodies, PhysScene_Chaos.cpp,
-// ChaosEngineInterface.cpp ReleaseActor, PBDRigidsSolver.cpp UnregisterObject): a queued body stays a complete, consistent
-// static body of the physics scene (both acceleration structures, the solver) until it is terminated: physics-thread
-// collisions far from the player can still meet it for those frames (that is the accepted difference). World scene
-// queries cannot from the next release on (after 1.3.0-beta): it is hidden from them, on game-thread and on physics-thread
-// data, from the moment it is queued (see "Query hiding" below). In 1.3.0-beta game-thread queries could meet it, and an
-// overlap that met a body whose component had been garbage-collected crashed the game's VPhysicsController code (our
-// bug, findings "eastcrash"). Its FBodyInstance
-// is owned by the queue (the component no longer points to it). What TermBody needs from the component is only the
-// component-map removal (done at the original moment, in stock order) and the collision-event unregistration (components
-// with a notifying body are left to stock). So the component may be unregistered, re-registered (new bodies; the queued
-// old ones go on their own) or garbage-collected while its bodies wait: TermBody's weak OwnerComponent then reads null and
-// skips the maps (already done); TermBody reads nothing else of the component (BodySetup / ExternalCollisionProfileBodySetup
-// are only cleared; ISM instance bodies have no DOFConstraint); the shapes' geometry is refcounted by the particle. No
-// world query can hit such a body (query hiding; 1.3.0-beta argued "a hit reports Component = null, as any hit's weak
-// Component can", which missed consumers that do not check it: the crash). The physics scene: the
-// FPhysScene_Chaos deleting destructor's vtable slot (UWorld::FinishDestroy's ReleasePhysicsScene, after
-// OnPreWorldFinishDestroy and WaitForAllAsyncTraceTasks: no trace runs, the scene is whole) is wrapped: that scene's queued
-// bodies are terminated there first (PhysicsSolverBase.cpp DestroySolver then flushes the pending unregister commands, its
-// designed path). As a fallback (slot not found / another scene class) FPhysicsSolverBase::DestroySolver's one call (from
-// ~FChaosScene) is wrapped too: queued bodies of that solver are then dropped untouched (their memory leaks; never
-// released into a destroyed scene) and logged. Only the deletes' order and frame differ otherwise.
-// The weak-pointer clear (TermQueued) is one 8-byte store outside the scene lock; the body is still hidden from queries
-// then (shown again only after TermBody has removed it), so no trace sees the cleared owner.
-// The near rule reads the component's bounds (USceneComponent::Bounds, UE 5.3's class layout, kBoundsOff); values that
-// don't look like a box (not finite, negative or under 1 cm, origin out of the world) count as unknown = stock.
-//
-// Mode (live): 1 spread, 0 the game's way (installed). The public build reads any value != 0 as 1. Lab bits: 2 log (one
-// line per cleared component >= Min inside a level removal: bodies, ms; per-frame drain lines); 4 installed but off; 8
-// measure split (stock behaviour: the component maps removed first, timed, then the game's clear, timed; bit-identical to
-// stock); 16 fast map order (the maps' removals in the order e0, eN-1, ..., e1: each proxy then sits at the front of the
-// component's proxy array, O(N) instead of RemoveSingleSwap's O(N^2/2) scan; same end state, other internal order of the
-// proxy->component TMap's free list); 32 frame summary (one line per frame with clears inside a level removal or drains:
-// components / bodies cleared, queued, drained, ms, pending, oldest age, the longest single termination and how many took
-// > 0.05 ms, the nearest queued component's distance and kind); 64 drain the frame's quota at the frame start instead of
-// the post-actor tick (the first design; slower: run r5); 128 one line per queued or near-excluded component: its distance
-// from the player, bounds, class, owner and level package (World Partition cell / HLOD / data layer); 256 the 1.3.0-beta
-// behaviour (queued bodies NOT hidden from queries: for the crash repro only); 512 proof counts (PreFilter calls on each
-// data path; shapes of queued bodies rejected, in queries of every kind, and how many of those bodies had their owner
-// component gone already, the first 20 logged; only an overlap among them would have been the 1.3.0-beta crash; the hook
-// cannot tell the query kind). Lab only also:
-// BodyRemovalSpreadFile (a text file "<mode> [perFrame]" read every second that overrides the two keys), the 5 s stats and
-// MaxFrames up to 20000 (S2 tests: bodies still queued at a world change).
-// Defaults: BodyRemovalSpreadMin 1 (run r2 found ~85 % of a place's removed bodies in ~1,500 small instanced components of
-// ~10 bodies each, the rest in 4-6 of 300-960); BodyRemovalSpreadNearM kNearDefaultM (components whose bounds box comes
-// nearer the player are left to stock).
-// The log tag is [bodyspread].
+// BodyRemovalSpread: defers World Partition incremental level-removal ClearAllInstanceBodies terminations
+// across frames (at post-actor tick) while immediately removing component maps, hiding queued bodies from
+// GT/PT scene queries via FCollisionQueryFilterCallback::PreFilter hooks, and draining on scene deletion.
 #include "common.h"
+#include "util.h"
+#include "detour.h"
 #include "rollback_safe.h"
 
 #include <algorithm>
@@ -231,7 +144,6 @@ Found g_found;
 
 std::atomic<int> g_mode{0};
 std::atomic<int> g_perFrame{500}, g_maxFrames{30}, g_min{1}, g_nearM{kNearDefaultM};
-double g_qpcMs = 0;
 
 thread_local int t_inRemoval = 0;
 uint8_t* g_unregStub = nullptr;  // the stub RemoveFromWorld's unregister call jumps to once patched (nullptr: not patched)
@@ -263,26 +175,17 @@ double g_fDrainMs = 0, g_fMaxCallMs = 0;
 double g_fMinDistM = -1;  // game thread: the nearest queued component this frame (m; -1 none)
 const uint8_t* g_fNearComp = nullptr;  // ... and that component (named at the next frame start: no GC in between)
 std::atomic<DWORD> g_gtId{0};
-std::atomic<int64_t> g_lastFrameQpc{0};
+std::atomic<uint64_t> g_lastFrameQpc{0};
 
 struct Stat {
     std::atomic<uint64_t> v{0};
     void add(uint64_t x) { v.fetch_add(x, std::memory_order_relaxed); }
-    void max(uint64_t x)
-    {
-        uint64_t c = v.load(std::memory_order_relaxed);
-        while (x > c && !v.compare_exchange_weak(c, x, std::memory_order_relaxed)) {}
-    }
+    void max(uint64_t x) { util::AtomicMax(v, x); }
     uint64_t take() { return v.exchange(0, std::memory_order_relaxed); }
 };
 struct MinStat {  // a minimum in decimetres; UINT64_MAX = none
     std::atomic<uint64_t> v{UINT64_MAX};
-    void min(double m)
-    {
-        const uint64_t x = static_cast<uint64_t>(std::max(0.0, m) * 10.0);
-        uint64_t c = v.load(std::memory_order_relaxed);
-        while (x < c && !v.compare_exchange_weak(c, x, std::memory_order_relaxed)) {}
-    }
+    void min(double m) { util::AtomicMin(v, static_cast<uint64_t>(std::max(0.0, m) * 10.0)); }
     double takeM() { const uint64_t x = v.exchange(UINT64_MAX, std::memory_order_relaxed); return x == UINT64_MAX ? -1.0 : x / 10.0; }
 };
 struct Stats {
@@ -295,29 +198,12 @@ struct Stats {
 Stats s;
 double g_minEverM = -1;  // game thread: the nearest queued component since start
 
-double NowMs()
-{
-    LARGE_INTEGER t;
-    QueryPerformanceCounter(&t);
-    return static_cast<double>(t.QuadPart) * g_qpcMs;
-}
-int64_t NowQpc()
-{
-    LARGE_INTEGER t;
-    QueryPerformanceCounter(&t);
-    return t.QuadPart;
-}
-
 // ---- S3: where the removed components are ----
 // The component's bounds box (UE units) if its bounds look valid.
 bool BoxOf(const uint8_t* comp, double box[6])
 {
     double v[7];
-    __try {
-        memcpy(v, comp + kBoundsOff, sizeof v);
-    } __except (EXCEPTION_EXECUTE_HANDLER) {
-        return false;
-    }
+    if (!util::SafeCopyRead(v, comp + kBoundsOff, sizeof v)) return false;
     for (double d : v)
         if (!std::isfinite(d)) return false;
     const double ext = std::sqrt(v[3] * v[3] + v[4] * v[4] + v[5] * v[5]);
@@ -344,55 +230,8 @@ double DistM(const double box[6])
     return std::sqrt(d2) / 100.0;
 }
 
-// ---- Query hiding (fix for OUR crash in 1.3.0-beta, exe+0x487CBE1; design worker bodyfix 2026-11-10, wired by worker
-// bodyfix2 2026-11-11, physics-thread data path and two-table set worker bodyfix3 2026-11-11; ships in the next release) ----
-// A queued body stays in the physics scene's query structures until its deferred TermBody, while its owner component
-// may be garbage-collected: an overlap then returns an element with a null component (UE 5.3 CollisionConversions.cpp
-// ConvertQueryOverlap / ConvertOverlapResultsImp add it anyway) and the game's VPhysicsController overlap tracker
-// dereferences it. Stock never meets such a body (TermBody removes it before its component can die).
-// What is covered: every world query built by UE 5.3 SceneQuery.cpp (UWorld line traces, sweeps and overlaps, sync and
-// async; in this exe the callback's one constructor is called only from there, and no other query-callback class is
-// found: no RTTI name, no visitor built elsewhere) asks the callback's
-// PreFilter about each candidate shape (SQVisitor.h; SceneQuery.cpp always sets the pre-filter flag), on either data
-// path: game-thread data (the normal case; visitor payload +0, the game-thread particle, vtable slot 4) or physics-thread
-// data (SceneQuery.cpp GetThreadQueryContext: only for a query made on the game thread while it is frozen inside the
-// physics step, i.e. from a frozen-game-thread sim callback such as the engine's async physics tick; payload +8, the
-// physics-thread handle, slot 3; its results are converted back to game objects, CollisionConversions.cpp GetGTActor).
-// Both slots are wrapped with the same check, and every queued body is in the hidden set (g_tab) under both keys (its game-thread
-// particle and its physics-thread handle) from the moment it is queued until TermBody has run: PreFilter answers None,
-// so no hit is formed, a ray is not shortened, the real body behind it is found, and the query returns what stock
-// returns once the body is gone. The overload order (which slot gets which key) does not matter for this.
-// Not covered (the accepted difference, unchanged): the physics simulation's own collision detection can still meet a
-// queued (static, far) body until its TermBody; notifying bodies are never queued, so no collision event reaches game code.
-// What the exe shows: the callback class has one out-of-line constructor (the only reference to its vtable); vtable
-// slots [1]=[2] PostFilter, [3]=[4] PreFilter (GT and PT bodies are one folded function); the 125 visitor PreFilter
-// calls go through [vtable+0x20] (84, payload +0) or [vtable+0x18] (41, payload +8), a real virtual call.
-// Keys: the game-thread particle is the one FChaosScene::RemoveActorFromAccelerationStructure removes (proxy +
-// g_particleOff, read from ReleaseActor's code); the physics-thread handle is FSingleParticlePhysicsProxy::Handle, read
-// at the offset the proxy's own GetHandleUnsafe() uses (IPhysicsProxyBase's first virtual, `mov rax,[rcx+off]; ret`,
-// checked once per proxy vtable; it must be the member right after the particle, as in UE 5.3). A body whose handle is
-// still null (registered on the physics thread this frame) or whose proxy class does not check out sends its component
-// to stock: a run-time, per-component fallback, not part of the all-or-nothing install below.
-// All or nothing (at start-up): the spread is not installed without the filter (that spread was the 1.3.0-beta bug).
-// The physics-thread path (slot 3) has never run in the game (every solver's frozen flag 0 so far): the self-test checks
-// its logic on a fake layout only; the handle's place rests on UE 5.3 and on GetHandleUnsafe's bytes read at run time.
-// The set: two open-addressing tables (linear probing). Slot values: 0 empty (ends a probe), 1 tombstone, else a key.
-// Writers (queue, drain, scene delete, solver drop) are serialized by g_lock; readers (any query thread) take no lock.
-// Readers may see an insert or erase a moment early or late: the same race a query in flight has with stock's removal
-// under the scene lock (a query that starts while a component is being queued may still see its bodies, whose component
-// is alive then). Entries never move; a table is only cleared when it holds no live key (a reader probing it meanwhile
-// can miss nothing). Inserts go to one table; once it has kSwitchAt used slots (live + tombstones) they go to the other
-// table if that one holds no live key (it is cleared first), so a continuous unload stream never fills a table with
-// tombstones: the old table empties as its bodies are terminated (within BodyRemovalSpreadMaxFrames frames) and is
-// cleared when the inserts come back to it (the insert table also when it empties with kTombClear used). A table is full
-// at g_hiddenLimit used slots (load 50 %): the component then goes to stock (counted, logged in the stats line).
-// HiddenTable::body (lab, same index) holds each key's body, read only by the lab's proof counter (bit 512).
-// Capacity: each table takes inserts up to g_hiddenLimit = 65,536 used slots (half of kHiddenCap), so at most 2 x 65,536
-// keys at once (two keys per body); beyond that (the insert table full while the other still holds live keys) components
-// go to stock. Seen at most: 30,586 keys (bf3-lab1); a worst case of 2.5k bodies a frame for 30 frames (150k keys) would
-// pass it, and the rest of that stream would go to stock. Cost: readers ~1-4 ns per PreFilter call; writers insert /
-// erase under g_lock, and a ClearTable (131,072 stores) takes 29-50 us (bodyrev3), at a table switch or when the insert
-// table empties with kTombClear used.
+// ---- Query hiding: two lock-free open-addressing tables (GT particle + PT handle) checked by PreFilter slots 3 & 4 ----
+// Writers are serialized by g_lock; readers take no lock. Tables alternate at g_switchAt once the inactive table has 0 live keys.
 constexpr size_t kHiddenCap = size_t(1) << 17;  // slots per table: 1 MB of keys
 constexpr size_t kTombClear = 4096;             // the insert table is cleared when it empties with at least this many used
 struct HiddenTable {
@@ -413,7 +252,6 @@ const void* g_proxyVtBad[kProxyVts] = {};  // ... and ones that did not check ou
 using PreFilterFn = uint8_t (*)(void* self, const void* filter, const void* shape, const void* particle);
 PreFilterFn g_origPreFilter = nullptr;    // slot 4 (game-thread particle)
 PreFilterFn g_origPreFilterPT = nullptr;  // slot 3 (physics-thread handle)
-std::atomic<int> g_proofLogged{0};  // lab bit 512: rejections logged so far (first 20)
 constexpr size_t kNotHidden = 2 * kHiddenCap;
 
 size_t HashSlot(uintptr_t p) { return static_cast<size_t>((p >> 4) * 0x9E3779B97F4A7C15ull >> 47) & (kHiddenCap - 1); }
@@ -608,11 +446,8 @@ Watched g_watch[kWatch] = {};  // under g_lock
 void* g_lastSolver = nullptr;  // game thread: the last solver checked by WatchSolver
 int ReadFlag(const void* solver)
 {
-    __try {
-        return *(static_cast<const volatile uint8_t*>(solver) + g_frozenOff);
-    } __except (EXCEPTION_EXECUTE_HANDLER) {
-        return -1;
-    }
+    uint8_t v = 0;
+    return util::SafeRead(static_cast<const uint8_t*>(solver) + g_frozenOff, v) ? static_cast<int>(v) : -1;
 }
 void WatchSolver(void* solver)  // game thread
 {
@@ -696,17 +531,17 @@ void BatchDone(const Batch& b)
 size_t DrainLocked(size_t n)
 {
     size_t done = 0;
-    int64_t slow = 0, maxCall = 0;
-    const int64_t t0 = NowQpc();
-    int64_t last = t0;
+    uint64_t slow = 0, maxCall = 0;
+    const uint64_t t0 = util::NowTicks();
+    uint64_t last = t0;
     while (done < n && !g_q.empty()) {
         Batch& b = g_q.front();
         while (done < n && b.next < b.bodies.size()) {
             TermQueued(b.bodies[b.next++]);
             ++done;
-            const int64_t now = NowQpc();
+            const uint64_t now = util::NowTicks();
             maxCall = std::max(maxCall, now - last);
-            if ((now - last) * g_qpcMs > 0.05) ++slow;
+            if (util::TicksToMs(now - last) > 0.05) ++slow;
             last = now;
         }
         if (b.next >= b.bodies.size()) {
@@ -716,9 +551,9 @@ size_t DrainLocked(size_t n)
     }
     g_pending -= done;
     g_fDrained += done;
-    g_fDrainMs += (last - t0) * g_qpcMs;
-    g_fMaxCallMs = std::max(g_fMaxCallMs, maxCall * g_qpcMs);
-    g_fSlow += static_cast<uint64_t>(slow);
+    g_fDrainMs += util::TicksToMs(last - t0);
+    g_fMaxCallMs = std::max(g_fMaxCallMs, util::TicksToMs(maxCall));
+    g_fSlow += slow;
     return done;
 }
 
@@ -814,8 +649,9 @@ void ClearHook(uint8_t* comp)
         g_clear(comp);
         return;
     }
+    const uint64_t lastFrame = g_lastFrameQpc.load(std::memory_order_relaxed);
     const bool alive = GetCurrentThreadId() == g_gtId.load(std::memory_order_relaxed) &&
-                       (NowQpc() - g_lastFrameQpc.load(std::memory_order_relaxed)) * g_qpcMs < 500.0;
+                       lastFrame != 0 && util::TicksToMs(util::NowTicks() - lastFrame) < 500.0;
     uint8_t* scene = nullptr;
     void* solver = nullptr;
     bool eligible = (mode & 1) && alive && Eligible(comp, data, num, &scene, &solver);
@@ -843,9 +679,9 @@ void ClearHook(uint8_t* comp)
     }
     if (eligible) {
         CheckSceneVtable(scene);
-        const double t0 = NowMs();
+        const double t0 = util::NowMs();
         RemoveMaps(scene, data, num, (mode & 16) != 0);
-        const double t1 = NowMs();
+        const double t1 = util::NowMs();
         Batch b;
         b.comp = comp;
         b.solver = solver;
@@ -861,7 +697,7 @@ void ClearHook(uint8_t* comp)
             }
         const size_t n = b.bodies.size();
         g_clear(comp);  // the null slots are skipped; the array is emptied as stock
-        const double t2 = NowMs();
+        const double t2 = util::NowMs();
         size_t pending;
         AcquireSRWLockExclusive(&g_lock);
         if (n) g_q.push_back(std::move(b));
@@ -883,17 +719,17 @@ void ClearHook(uint8_t* comp)
     }
     // stock (measured when asked)
     if ((mode & 1) && alive) s.ineligible.add(1);
-    double t0 = NowMs(), t1 = t0;
+    double t0 = util::NowMs(), t1 = t0;
     if ((mode & 8) && GetCurrentThreadId() == g_gtId.load(std::memory_order_relaxed)) {
         if (uint8_t* sc = SceneOf(comp)) {
             bool notify = false;
             for (int32_t i = 0; i < num && !notify; ++i) notify = data[i] && (data[i][g_notifyOff] & 4);
             if (!notify) RemoveMaps(sc, data, num, false);  // the same calls TermBody makes first, in its order
         }
-        t1 = NowMs();
+        t1 = util::NowMs();
     }
     g_clear(comp);
-    const double t2 = NowMs();
+    const double t2 = util::NowMs();
     s.stockComps.add(1);
     s.stockBodies.add(static_cast<uint64_t>(num));
     s.measured.add(1);
@@ -949,7 +785,7 @@ void* SceneDeleteHook(void* scene, uint32_t flags)
     size_t n = 0;
     double ms = 0;
     AcquireSRWLockExclusive(&g_lock);
-    const double t0 = NowMs();
+    const double t0 = util::NowMs();
     for (auto it = g_q.begin(); it != g_q.end();) {
         if (it->scene == scene) {
             while (it->next < it->bodies.size()) {
@@ -962,7 +798,7 @@ void* SceneDeleteHook(void* scene, uint32_t flags)
         }
     }
     g_pending -= n;
-    ms = NowMs() - t0;
+    ms = util::NowMs() - t0;
     ReleaseSRWLockExclusive(&g_lock);
     if (n) {
         s.sceneTerm.add(n);
@@ -1277,16 +1113,15 @@ bool CommitInstall(const Found& f, bool liveExposed, const char** why, const rol
     uint8_t* const mem = AllocNearGame(3 * kStub);
     if (!mem) { *why = "no memory near the game's code"; return false; }
     const auto freeFn = ops.freeCode ? ops.freeCode : &FreeOwnCode;
-    const uint8_t jmpAbs[6] = {0xFF, 0x25, 0, 0, 0, 0};
-    const void* const hooks[3] = {reinterpret_cast<void*>(&ClearHook), reinterpret_cast<void*>(&UnregHook),
-                                  reinterpret_cast<void*>(&DestroySolverHook)};
+    void* const hooks[3] = {reinterpret_cast<void*>(&ClearHook), reinterpret_cast<void*>(&UnregHook),
+                            reinterpret_cast<void*>(&DestroySolverHook)};
     uint8_t* const sites[3] = {f.destroySite, f.unregSite, f.dsSite};
     int32_t rel[3];
     for (int i = 0; i < 3; ++i) {
-        memcpy(mem + i * kStub, jmpAbs, 6);
-        memcpy(mem + i * kStub + 6, &hooks[i], 8);
+        x64::Emitter e(mem + i * kStub, kStub);
+        e.JmpAbs(hooks[i]);
         const int64_t d = (mem + i * kStub) - (sites[i] + 5);
-        if (d != static_cast<int32_t>(d)) {
+        if (!util::FitsRel32(d)) {
             (void)freeFn(mem);
             *why = "stub out of reach";
             return false;
@@ -1382,9 +1217,6 @@ bool InstallBodyRemovalSpread(bool beforeGameCode, int key, int perFrame, int ma
         return false;
     }
     const GameModule& game = Game();
-    LARGE_INTEGER fq;
-    QueryPerformanceFrequency(&fq);
-    g_qpcMs = 1000.0 / static_cast<double>(fq.QuadPart);
     const char* why = "";
     if (!Install(game, /*liveExposed=*/!beforeGameCode, &why)) {
         Log("[bodyspread] BodyRemovalSpread: %s: off", why);
@@ -1421,7 +1253,7 @@ void BodySpreadFrame()
 {
     if (!g_installed) return;
     g_gtId.store(GetCurrentThreadId(), std::memory_order_relaxed);
-    g_lastFrameQpc.store(NowQpc(), std::memory_order_relaxed);
+    g_lastFrameQpc.store(util::NowTicks(), std::memory_order_relaxed);
     ++g_frame;
     const int mode = g_mode.load(std::memory_order_relaxed);
     CheckWatched();  // the frozen-game-thread flag of the solvers met so far: a change is logged
@@ -1559,6 +1391,7 @@ void BodySpreadPostTick()
     if (!(g_mode.load(std::memory_order_relaxed) & 64)) DrainQuota(false);
 }
 
+#ifdef OPF_SELFTEST
 // ---- self-test ----
 int BodySpreadTestDiscover(const GameModule& game, uint32_t* arr, uint32_t* handle, uint32_t* weak)
 {
@@ -1755,11 +1588,6 @@ int BodySpreadTestLogic()
     t_posKnown = true;
     const bool wasInstalled = g_installed;
     g_installed = true;
-    if (g_qpcMs == 0) {
-        LARGE_INTEGER fq;
-        QueryPerformanceFrequency(&fq);
-        g_qpcMs = 1000.0 / static_cast<double>(fq.QuadPart);
-    }
     const int sm = g_mode, sp = g_perFrame, smf = g_maxFrames, smn = g_min, snm = g_nearM;
     g_mode = 1;
     g_perFrame = 100;
@@ -2334,11 +2162,6 @@ int BodySpreadTestDrainQuotaOrder()
     g_filterOn = false;
     g_playerPos = &TestPos;
     g_installed = true;
-    if (g_qpcMs == 0) {
-        LARGE_INTEGER fq;
-        QueryPerformanceFrequency(&fq);
-        g_qpcMs = 1000.0 / static_cast<double>(fq.QuadPart);
-    }
     g_mode = 1;
     g_perFrame = 5;
     g_maxFrames = 30;
@@ -2578,5 +2401,6 @@ const char* BodySpreadTestRollback()
     g_installed = savedInstalled;
     return fail;
 }
+#endif
 
 }  // namespace opf

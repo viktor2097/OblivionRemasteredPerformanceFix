@@ -81,10 +81,14 @@ inline void WriteUnaligned(void* p, const T& v) noexcept
     std::memcpy(p, &v, sizeof(T));
 }
 
+inline bool FitsRel32(int64_t d) noexcept
+{
+    return d >= std::numeric_limits<int32_t>::min() && d <= std::numeric_limits<int32_t>::max();
+}
+
 inline bool FitsRel32(const void* fromAfterInsn, const void* to) noexcept
 {
-    const int64_t d = reinterpret_cast<intptr_t>(to) - reinterpret_cast<intptr_t>(fromAfterInsn);
-    return d >= std::numeric_limits<int32_t>::min() && d <= std::numeric_limits<int32_t>::max();
+    return FitsRel32(static_cast<int64_t>(reinterpret_cast<intptr_t>(to) - reinterpret_cast<intptr_t>(fromAfterInsn)));
 }
 
 inline uint8_t* ReadRel32(const uint8_t* dispAddr, size_t bytesAfterDisp = 4) noexcept

@@ -55,6 +55,7 @@
 //   Render: push rbp; push rbx; push r12; ... mov r12,rdx; mov rbx,rcx; ... (+0x2FF2) mov rdx,r12; mov rcx,rbx; call
 //     the ray-tracing update; its only pointer in .rdata is its vtable slot
 #include "common.h"
+#include "render_common.h"
 #include "rollback_safe.h"
 
 #include <atomic>
@@ -129,12 +130,6 @@ int g_inRender = 0;              // render thread only
 uint64_t g_pending = 0, g_pendingScratch = 0;
 std::atomic<uint64_t> g_queued{0}, g_triangles{0}, g_batches{0}, g_early{0}, g_largest{0}, g_largestScratch{0}, g_largestUs{0},
     g_atOnceThread{0}, g_atOnceRender{0}, g_atOnceUpdatable{0};
-
-void Max(std::atomic<uint64_t>& m, uint64_t v)
-{
-    uint64_t cur = m.load(std::memory_order_relaxed);
-    while (v > cur && !m.compare_exchange_weak(cur, v)) {}
-}
 std::atomic<bool> g_loggedQueued{false}, g_loggedUpdatable{false};
 
 void LogGeometry(const char* what, const uint8_t* geometry)
@@ -181,16 +176,14 @@ void BuildQueued(void* commandList, bool early)
     g_pending = 0;
     g_pendingScratch = 0;
     if (known && n <= 0) return;  // every queued request was dropped meanwhile
-    LARGE_INTEGER a, b, f;
-    QueryPerformanceCounter(&a);
+    const uint64_t t0 = util::NowTicks();
     g_process(g_manager, commandList, true);
-    QueryPerformanceCounter(&b);
-    QueryPerformanceFrequency(&f);
+    const uint64_t dt = util::NowTicks() - t0;
     g_batches.fetch_add(1, std::memory_order_relaxed);
     if (early) g_early.fetch_add(1, std::memory_order_relaxed);
-    Max(g_largest, static_cast<uint64_t>(n));
-    Max(g_largestScratch, scratch);
-    Max(g_largestUs, QpcToMicroseconds(static_cast<uint64_t>(b.QuadPart - a.QuadPart), static_cast<uint64_t>(f.QuadPart)));
+    util::AtomicMax(g_largest, static_cast<uint64_t>(n));
+    util::AtomicMax(g_largestScratch, scratch);
+    util::AtomicMax(g_largestUs, static_cast<uint64_t>(util::TicksToUs(dt)));
 }
 
 int32_t Gate(void* manager, void* geometry, int32_t priority, int32_t mode)
@@ -260,11 +253,7 @@ bool Fail(const char* why)
     return false;
 }
 
-uint8_t* One(const GameModule& game, const char* pattern)
-{
-    const auto all = FindAll(game.text, ParsePattern(pattern));
-    return all.size() == 1 ? all[0] : nullptr;
-}
+uint8_t* One(const GameModule& game, const char* pattern) { return pat::FindUnique(game.text, pattern); }
 
 }  // namespace
 
@@ -312,11 +301,8 @@ bool InstallRayTracingBuildBatch(bool beforeGameCode)
     if (!render || !MatchesAt(render + kRenderWorldUpdateCall, ParsePattern(kRenderCallCode)) ||
         RipTarget(render + kRenderWorldUpdateCall + 6, 1, 5) != update)
         return Fail("the scene renderer's Render not found");
-    void** slot = nullptr;
-    int slots = 0;
-    for (auto** p = reinterpret_cast<void**>(game.rdata.begin); reinterpret_cast<uint8_t*>(p + 1) <= game.rdata.end; ++p)
-        if (*p == render) { slot = p; ++slots; }
-    if (slots != 1) return Fail("Render's vtable slot not found exactly once");
+    void** const slot = render::FindUniqueRdataSlot(game, render);
+    if (!slot) return Fail("Render's vtable slot not found exactly once");
 
     g_region = AllocNearGame(64);
     if (!g_region) return Fail("no memory near the game");
@@ -326,17 +312,11 @@ bool InstallRayTracingBuildBatch(bool beforeGameCode)
         return Fail(why);
     };
     // [0] jmp [rip] -> Gate; [16] the queue path: RequestBuild's prologue and mov rsi,rcx, then jmp [rip] -> +0x1F
-    const uint8_t jmpAbs[6] = {0xFF, 0x25, 0, 0, 0, 0};
-    void* const gate = reinterpret_cast<void*>(&Gate);
-    uint8_t* const resume = request + kRequestQueuePath;
-    memcpy(g_region, jmpAbs, 6);
-    memcpy(g_region + 6, &gate, 8);
+    render::WriteJmpAbs(g_region, reinterpret_cast<const void*>(&Gate));
     memcpy(g_region + 16, kRequestPrologue, sizeof kRequestPrologue);
     memcpy(g_region + 22, kMovRsiRcx, sizeof kMovRsiRcx);
-    memcpy(g_region + 25, jmpAbs, 6);
-    memcpy(g_region + 31, &resume, 8);
-    const int64_t rel = g_region - (call + 5);
-    if (rel != static_cast<int32_t>(rel)) return failFree("out of reach");
+    render::WriteJmpAbs(g_region + 25, request + kRequestQueuePath);
+    if (!util::FitsRel32(call + 5, g_region)) return failFree("out of reach");
     if (!rollback::SealExecMemoryOrFree(g_region, 64, "rtbatch")) {
         g_region = nullptr;
         return Fail("trampoline protection");
@@ -352,8 +332,7 @@ bool InstallRayTracingBuildBatch(bool beforeGameCode)
     g_immediate = immediate;
     // The flush first, so a queued request always has its batch; then the gate.
     uint8_t c[5] = {0xE8};
-    const int32_t r32 = static_cast<int32_t>(rel);
-    memcpy(c + 1, &r32, 4);
+    util::WriteUnaligned<int32_t>(c + 1, static_cast<int32_t>(g_region - (call + 5)));
     const rollback::PatchSite sites[2] = {
         rollback::PatchSite::MakePointer(slot, reinterpret_cast<void*>(&RenderHook)),
         rollback::PatchSite::MakeCode(call, c, 5),
@@ -406,6 +385,12 @@ void LogRayTracingBuildBatchStats()
             static_cast<unsigned long long>(r), static_cast<unsigned long long>(u));
 }
 
+bool RayTracingBuildBatchFlushFirst(uint64_t queuedScratch, int32_t queued, uint64_t scratch)
+{
+    return queued > 0 && queuedScratch + scratch > kFlushScratch;
+}
+
+#ifdef OPF_SELFTEST
 bool RayTracingBuildBatchInfo(RayTracingBuildBatchInfoOut* out)
 {
     if (!g_installed) return false;
@@ -419,14 +404,10 @@ bool RayTracingBuildBatchInfo(RayTracingBuildBatchInfoOut* out)
     return true;
 }
 
-bool RayTracingBuildBatchFlushFirst(uint64_t queuedScratch, int32_t queued, uint64_t scratch)
-{
-    return queued > 0 && queuedScratch + scratch > kFlushScratch;
-}
-
 bool RayTracingBuildBatchQueueForTest(const void* manager, int32_t* count, uint64_t* scratch)
 {
     return QueueState(manager, count, scratch);
 }
+#endif
 
 }  // namespace opf

@@ -63,7 +63,10 @@
 //  - ReleaseCommandAllocator (exe+0x252E2E0): the Reset helper (exe+0x2505EC0: [this+0x10]->Reset, vtable +0x40), then
 //    the same queue/pool arithmetic and the push.
 #include "common.h"
+#include "detour.h"
+#include "pattern.h"
 #include "rollback_safe.h"
+#include "util.h"
 
 #include <d3d12.h>
 
@@ -189,7 +192,7 @@ std::atomic<int> g_pressure{0};   // 1: VRAM over budget (MemoryRelief): short w
 std::atomic<bool> g_tight{false};   // video memory within AllocatorTrimHeadroomMB of the budget (always true when that is 0)
 std::atomic<ULONGLONG> g_lastObtainMs{0};
 std::atomic<int64_t> g_trimPasses{0};
-double g_longestReleaseMs = 0, g_trimmedMB = 0;
+double g_longestReleaseMs = 0;
 std::atomic<int> g_immediateLists{0};
 int g_immediateUses = 0;                 // the thread that finalizes the immediate context (the RHI thread)
 std::atomic<int64_t> g_immediateKept{0}, g_immediateHanded{0};
@@ -203,13 +206,8 @@ void*& D3dOf(void* allocator) { return *reinterpret_cast<void**>(static_cast<uin
 
 void NoteInFlight(QueueStats& s, int64_t now)
 {
-    auto& b = s.bucket[g_bucketIndex.load(std::memory_order_relaxed) % kBuckets];
-    int64_t cur = b.load(std::memory_order_relaxed);
-    while (now > cur && !b.compare_exchange_weak(cur, now, std::memory_order_relaxed)) {
-    }
-    cur = s.peakEver.load(std::memory_order_relaxed);
-    while (now > cur && !s.peakEver.compare_exchange_weak(cur, now, std::memory_order_relaxed)) {
-    }
+    util::AtomicMax(s.bucket[g_bucketIndex.load(std::memory_order_relaxed) % kBuckets], now);
+    util::AtomicMax(s.peakEver, now);
 }
 
 std::atomic<int64_t> g_createUs{0}, g_createMaxUs{0};  // time spent creating allocators (the engine's and refills)
@@ -217,16 +215,11 @@ std::atomic<int64_t> g_createUs{0}, g_createMaxUs{0};  // time spent creating al
 
 void* CtorHook(void* self, void* device, int queueType)
 {
-    LARGE_INTEGER f, t0, t1;
-    QueryPerformanceCounter(&t0);
+    const uint64_t t0 = util::NowTicks();
     void* r = g.ctorOrig(self, device, queueType);
-    QueryPerformanceCounter(&t1);
-    QueryPerformanceFrequency(&f);
-    const int64_t us = static_cast<int64_t>(QpcToMicroseconds(static_cast<uint64_t>(t1.QuadPart - t0.QuadPart), static_cast<uint64_t>(f.QuadPart)));
+    const int64_t us = static_cast<int64_t>(QpcToMicroseconds(util::NowTicks() - t0, util::QpcFreq()));
     g_createUs.fetch_add(us, std::memory_order_relaxed);
-    int64_t cur = g_createMaxUs.load(std::memory_order_relaxed);
-    while (us > cur && !g_createMaxUs.compare_exchange_weak(cur, us, std::memory_order_relaxed)) {
-    }
+    util::AtomicMax(g_createMaxUs, us);
     if (queueType >= 0 && queueType < kQueues) g_q[queueType].created.fetch_add(1, std::memory_order_relaxed);
     return r;
 }
@@ -297,21 +290,14 @@ bool DetourWith(uint8_t* fn, const uint8_t (&prologue)[5], void* hook, int slot,
     if (!fn || !trampolineOut || memcmp(fn, prologue, sizeof prologue) != 0) return false;
     uint8_t* const trampoline = g.region + slot * 64;
     uint8_t* const stub = trampoline + 32;
-    const int64_t rel = stub - (fn + 5);
-    if (rel != static_cast<int32_t>(rel)) return false;
-    const uint8_t jmpAbs[6] = {0xFF, 0x25, 0, 0, 0, 0};
-    uint8_t* const resume = fn + sizeof prologue;
+    if (!util::FitsRel32(fn + 5, stub)) return false;
     DWORD old;
     if (!VirtualProtect(g.region, 0x1000, PAGE_EXECUTE_READWRITE, &old)) return false;
-    memcpy(trampoline, prologue, sizeof prologue);
-    memcpy(trampoline + sizeof prologue, jmpAbs, sizeof jmpAbs);
-    memcpy(trampoline + sizeof prologue + sizeof jmpAbs, &resume, sizeof resume);
-    memcpy(stub, jmpAbs, sizeof jmpAbs);
-    memcpy(stub + sizeof jmpAbs, &hook, sizeof hook);
+    x64::Emitter(trampoline, 32).bytes(prologue, sizeof prologue).jmpAbs(fn + sizeof prologue);
+    x64::Emitter(stub, 32).jmpAbs(hook);
     if (!rollback::SealExecMemory(g.region, 0x1000)) return false;
     uint8_t jmp[5] = {0xE9};
-    const int32_t rel32 = static_cast<int32_t>(rel);
-    memcpy(jmp + 1, &rel32, sizeof rel32);
+    util::WriteUnaligned<int32_t>(jmp + 1, static_cast<int32_t>(stub - (fn + 5)));
     void* const prev = *trampolineOut;
     *trampolineOut = trampoline;  // publish durable callback BEFORE any EXE write
     // codeBase=nullptr: g.region is shared across up to 4 detour slots.
@@ -440,14 +426,11 @@ int TrimQueue(void* device, int q, int64_t keepReal, int maxSwap, void** held, u
         // Released a few at a time with pauses in between: the driver frees an allocator's chunks in the kernel (about
         // 1 ms each, 20 ms for a large direct one), and a long run of frees held up the game's own GPU submissions (418 in
         // one go: frames of 174, 79 and 158 ms at 1440p, 2026-10-12).
-        LARGE_INTEGER f, t0, t1;
-        QueryPerformanceFrequency(&f);
         for (int i = 0; i < swapped; ++i) {
             if (i && i % kReleaseGroup == 0) Sleep(kReleasePauseMs);
-            QueryPerformanceCounter(&t0);
+            const uint64_t t0 = util::NowTicks();
             static_cast<IUnknown*>(toRelease[i])->Release();
-            QueryPerformanceCounter(&t1);
-            const double ms = double(t1.QuadPart - t0.QuadPart) * 1000.0 / f.QuadPart;
+            const double ms = util::TicksToMs(util::NowTicks() - t0);
             r->releaseMs += ms;
             if (ms > r->longestOneMs) r->longestOneMs = ms;
         }
@@ -476,18 +459,16 @@ bool FindAllocatorTrim()
 {
     if (g.found) return true;
     const GameModule& game = Game();
-    const auto obtains = FindAll(game.text, ParsePattern(kObtain));
-    if (obtains.size() != 1) return Fail("ObtainCommandAllocator not found exactly once");
-    const auto releases = FindAll(game.text, ParsePattern(kRelease));
-    if (releases.size() != 1) return Fail("ReleaseCommandAllocator not found exactly once");
-    uint8_t* const o = obtains[0];
-    uint8_t* const r = releases[0];
-    auto u32 = [](const uint8_t* p) { uint32_t v; memcpy(&v, p, 4); return v; };
-    g.queuesData = u32(o + kObtainQueuesData);
-    g.queuesInline = u32(o + kObtainQueuesInline);
-    g.pool = u32(o + kObtainPool);
-    if (u32(r + kReleaseQueuesData) != g.queuesData || u32(r + kReleaseQueuesInline) != g.queuesInline ||
-        u32(r + kReleasePool) != g.pool)
+    uint8_t* const o = pat::FindUnique(game.text, kObtain);
+    if (!o) return Fail("ObtainCommandAllocator not found exactly once");
+    uint8_t* const r = pat::FindUnique(game.text, kRelease);
+    if (!r) return Fail("ReleaseCommandAllocator not found exactly once");
+    g.queuesData = util::ReadUnaligned<uint32_t>(o + kObtainQueuesData);
+    g.queuesInline = util::ReadUnaligned<uint32_t>(o + kObtainQueuesInline);
+    g.pool = util::ReadUnaligned<uint32_t>(o + kObtainPool);
+    if (util::ReadUnaligned<uint32_t>(r + kReleaseQueuesData) != g.queuesData ||
+        util::ReadUnaligned<uint32_t>(r + kReleaseQueuesInline) != g.queuesInline ||
+        util::ReadUnaligned<uint32_t>(r + kReleasePool) != g.pool)
         return Fail("the two functions disagree on the queue layout");
     g.pop = reinterpret_cast<PopFn>(RipTarget(o + kObtainPop, 1, 5));
     g.freeLink = reinterpret_cast<FreeLinkFn>(RipTarget(o + kObtainFreeLink, 1, 5));
@@ -513,7 +494,7 @@ bool FindAllocatorTrim()
         const auto allocs = FindAll(body, ParsePattern(kFinalizeAllocator));
         const auto qt = FindAll(body, ParsePattern(kFinalizeQueueType));
         if (allocs.size() == 1 && qt.size() == 1) {
-            const uint32_t allocOff = u32(allocs[0] + 3);
+            const uint32_t allocOff = util::ReadUnaligned<uint32_t>(allocs[0] + 3);
             // The hand-over must also clear the same member: mov qword [rdi+Allocator],0
             char clear[64];
             snprintf(clear, sizeof clear, "48 C7 87 %02X %02X %02X %02X 00 00 00 00", allocOff & 0xFF, (allocOff >> 8) & 0xFF,
@@ -588,6 +569,7 @@ void SetAllocatorTrimCopyFloor(int floor)
     }
 }
 
+#ifdef OPF_SELFTEST
 namespace {
 // The self-test's fake pool: the push stands for the engine's release (reset + push), and after the first push the
 // "engine" takes the top wrapper out again (another thread's obtain), as in the 19:42 crash of 2026-10-21.
@@ -800,6 +782,7 @@ const char* AllocatorTrimSelfTest()
     g_windowSeconds = wasWindow;
     return fail;
 }
+#endif
 
 
 void SetImmediateAllocatorLists(int lists)
@@ -904,13 +887,10 @@ void AllocatorTrimTick()
         if (r.releaseMs > g_longestReleaseMs) g_longestReleaseMs = r.releaseMs;
         static const char* const names[kQueues] = {"direct", "copy", "compute"};
         if (r.swapped >= 8 || r.releaseMs >= 2.0) {
-            LARGE_INTEGER f, c;
-            QueryPerformanceFrequency(&f);
-            QueryPerformanceCounter(&c);
             Log("[alloc] trim: %s queue: %d of %d free allocators released, %.1f ms in the driver (longest %.1f ms; window peak %lld "
                 "in flight, %lld left in all, floor %d%s; qpc %.1f ms)", names[q], r.swapped, r.real, r.releaseMs, r.longestOneMs,
                 static_cast<long long>(peak), static_cast<long long>(real - r.swapped), pressure ? 0 : floor,
-                pressure ? ", over budget: no floor" : "", c.QuadPart * 1000.0 / f.QuadPart);
+                pressure ? ", over budget: no floor" : "", util::NowMs());
         }
     }
 }
@@ -948,7 +928,7 @@ void LogAllocatorTrimStats()
 
 void* AllocatorTrimTestStub() { return &g_stub; }
 
-
+#ifdef OPF_SELFTEST
 bool AllocatorTrimInfo(AllocatorTrimInfoOut* out)
 {
     if (!g.found) return false;
@@ -967,5 +947,6 @@ bool AllocatorTrimInfo(AllocatorTrimInfoOut* out)
     out->defaultFlagOff = g.defaultFlagOff;
     return true;
 }
+#endif
 
 }  // namespace opf

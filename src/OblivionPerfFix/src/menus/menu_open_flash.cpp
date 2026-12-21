@@ -47,7 +47,9 @@
 // UE 5.3's layout (+0x80 / +0x88); either way checked on the live variable before the first use. Start-up only (the
 // thunk's rel32 is rewritten before the game's code runs; the vtable slots are single 8-byte writes), then switched live.
 #include "common.h"
+#include "detour.h"
 #include "rollback_safe.h"
+#include "util.h"
 
 #include <atomic>
 #include <cstdio>
@@ -93,12 +95,15 @@ void** g_cvarSlot = nullptr;
 const volatile bool* g_cvarRef = nullptr;  // the bool r.AllowOcclusionQueries binds (GOcclusionCullEnabled)
 uint32_t g_offSet = 0x80, g_offGetBool = 0x88;
 bool g_offsetsFromFocus = false;
-uint8_t* g_jmpSite = nullptr;  // the thunk's jmp to RequestCapture
 void** g_shotSlots[4] = {};
 int g_numShotSlots = 0;
-uint8_t* g_region = nullptr;
 bool g_installed = false;
-bool g_testRanges = true;           // self-test: fakes live outside the game's sections
+#ifdef OPF_SELFTEST
+uint8_t* g_jmpSite = nullptr;  // the thunk's jmp to RequestCapture
+uint8_t* g_region = nullptr;
+bool g_testRanges = true;      // self-test: fakes live outside the game's sections
+char g_brokenLog[320] = {};
+#endif
 std::atomic<bool> g_enabled{false};
 std::atomic<bool> g_broken{false};     // the variable's interface did not check out (or a Set failed 3 times): stays off
 std::atomic<bool> g_armed{false};
@@ -107,17 +112,11 @@ std::atomic<uint32_t> g_gtId{0};       // the game thread (ProcessScreenShots' c
 std::atomic<int64_t> g_lastShotsQpc{0};
 int32_t g_armedSetBy = 0;
 int g_restoreFails = 0;
-int64_t g_qpcPerSecond = 0;
 std::atomic<uint64_t> g_arms{0}, g_restoredByFrame{0}, g_restoredByNext{0}, g_alreadyOff{0}, g_noCvar{0}, g_notLive{0},
     g_offThread{0}, g_shotsCalls{0};
 uint64_t g_logged = 0;
 
-int64_t Qpc()
-{
-    LARGE_INTEGER t;
-    QueryPerformanceCounter(&t);
-    return t.QuadPart;
-}
+int64_t Qpc() { return static_cast<int64_t>(util::NowTicks()); }
 bool OnGameThread() { const uint32_t gt = g_gtId.load(std::memory_order_relaxed); return gt && GetCurrentThreadId() == gt; }
 void* Cvar() { return g_cvarSlot ? *g_cvarSlot : nullptr; }
 template <class Fn> Fn Slot(void* cvar, uint32_t off) { return reinterpret_cast<Fn>((*static_cast<void***>(cvar))[off / sizeof(void*)]); }
@@ -139,13 +138,15 @@ const char* ValueText()
                     : "an unknown value (it could not be read)";
 }
 
-char g_brokenLog[320] = {};
-
 void Broken(const char* why)
 {
     if (g_broken.exchange(true)) return;
-    snprintf(g_brokenLog, sizeof g_brokenLog, "%s: fix off for this session; r.AllowOcclusionQueries is left at %s", why, ValueText());
-    Log("[menuflash] %s", g_brokenLog);
+    char buf[320];
+    snprintf(buf, sizeof buf, "%s: fix off for this session; r.AllowOcclusionQueries is left at %s", why, ValueText());
+#ifdef OPF_SELFTEST
+    memcpy(g_brokenLog, buf, sizeof g_brokenLog);
+#endif
+    Log("[menuflash] %s", buf);
 }
 
 // The console variable's interface, checked once on the live variable (game thread, before the first Set): the vtable in
@@ -158,12 +159,17 @@ bool Verify(void* cv)
     const int v = g_verified.load(std::memory_order_relaxed);
     if (v) return v > 0;
     const GameModule& game = Game();
+#ifdef OPF_SELFTEST
+    const bool checkRanges = g_testRanges;
+#else
+    constexpr bool checkRanges = true;
+#endif
     bool ok = false;
     __try {
         void** const vt = *static_cast<void***>(cv);
-        ok = !g_testRanges || (game.rdata.Contains(vt) && game.rdata.Contains(vt + 0x9F / sizeof(void*)));
+        ok = !checkRanges || (game.rdata.Contains(vt) && game.rdata.Contains(vt + 0x9F / sizeof(void*)));
         for (uint32_t off : {kOffGetFlags, g_offSet, g_offGetBool, kOffGetInt, kOffGetFloat})
-            ok = ok && (!g_testRanges || game.text.Contains(vt[off / sizeof(void*)]));
+            ok = ok && (!checkRanges || game.text.Contains(vt[off / sizeof(void*)]));
         if (ok) {
             const bool ref = *g_cvarRef;
             const uint32_t flags = static_cast<uint32_t>(Slot<GetFlagsFn>(cv, kOffGetFlags)(cv));
@@ -213,7 +219,7 @@ void Arm()
     if (g_armed.load(std::memory_order_relaxed)) Restore(g_restoredByNext);  // never two in a row
     if (g_armed.load(std::memory_order_relaxed) || g_broken.load(std::memory_order_relaxed)) return;
     // the restore point must be live: ProcessScreenShots ran within the last second
-    if (Qpc() - g_lastShotsQpc.load(std::memory_order_relaxed) > g_qpcPerSecond) {
+    if (Qpc() - g_lastShotsQpc.load(std::memory_order_relaxed) > static_cast<int64_t>(util::QpcFreq())) {
         g_notLive.fetch_add(1, std::memory_order_relaxed);
         return;
     }
@@ -265,14 +271,6 @@ bool ProcessShotsHook(void* self, void* viewport)
         MenuGpuWarmGameThreadFrame();  // MenuGpuWarm: after this frame's scene went to the render thread
     }
     return r;
-}
-
-// A stub "jmp [rip+0]; dq target" at `at`.
-void WriteStub(uint8_t* at, const void* target)
-{
-    const uint8_t jmp[6] = {0xFF, 0x25, 0, 0, 0, 0};
-    memcpy(at, jmp, sizeof jmp);
-    memcpy(at + sizeof jmp, &target, sizeof target);
 }
 
 }  // namespace
@@ -354,20 +352,17 @@ bool InstallMenuOpenFlashFix(bool beforeGameCode)
         Log("[menuflash] no free memory near the game's code: fix not installed");
         return false;
     }
-    const int64_t rel = region - (jmp + 5);
-    if (rel != static_cast<int32_t>(rel)) {
+    if (!util::FitsRel32(jmp + 5, region)) {
         FreeOwnCode(region);
         Log("[menuflash] RequestCapture's jmp stub out of reach: fix not installed");
         return false;
     }
-    WriteStub(region, reinterpret_cast<const void*>(&RequestCaptureHook));
-    if (!rollback::SealExecMemoryOrFree(region, 0x20, "menuflash")) {
+    x64::Emitter em(region, 0x20);
+    em.jmpAbs(reinterpret_cast<const void*>(&RequestCaptureHook));
+    if (!em.ok() || !rollback::SealExecMemoryOrFree(region, 0x20, "menuflash")) {
         Log("[menuflash] could not make call stub executable: fix not installed");
         return false;
     }
-    LARGE_INTEGER f;
-    QueryPerformanceFrequency(&f);
-    g_qpcPerSecond = f.QuadPart;
     g_requestOrig = reinterpret_cast<RequestCaptureFn>(request);
     g_shotsOrig = reinterpret_cast<ProcessShotsFn>(shots);
     g_cvarSlot = slot;
@@ -379,7 +374,7 @@ bool InstallMenuOpenFlashFix(bool beforeGameCode)
     for (int i = 0; i < nslots; ++i) {
         sites.push_back(rollback::PatchSite::MakePointer(g_shotSlots[i], reinterpret_cast<void*>(&ProcessShotsHook)));
     }
-    const int32_t rel32 = static_cast<int32_t>(rel);
+    const auto rel32 = static_cast<int32_t>(region - (jmp + 5));
     sites.push_back(rollback::PatchSite::MakeCode(jmp + 1, &rel32, sizeof rel32));
     const rollback::RollbackOutcome outcome = rollback::ApplyPatchTransaction(
         sites, region, {}, /*liveExposed=*/!beforeGameCode, "menuflash");
@@ -392,8 +387,10 @@ bool InstallMenuOpenFlashFix(bool beforeGameCode)
         Log("[menuflash] could not redirect RequestCapture's jmp or ProcessScreenShots' slots: fix not installed");
         return false;
     }
+#ifdef OPF_SELFTEST
     g_jmpSite = jmp;
     g_region = region;
+#endif
     g_installed = true;
     Log("[menuflash] RequestCapture exe+0x%llX (jmp exe+0x%llX) and ProcessScreenShots exe+0x%llX (%d vtable slots) hooked, "
         "r.AllowOcclusionQueries slot exe+0x%llX, bool exe+0x%llX (Set +0x%X, GetBool +0x%X %s, checked on the variable before "
@@ -427,6 +424,7 @@ void LogMenuOpenFlashStats()
         static_cast<unsigned long long>(ot), g_broken.load() ? "; OFF for this session (see above)" : "");
 }
 
+#ifdef OPF_SELFTEST
 bool MenuOpenFlashInfo(MenuOpenFlashInfoOut* out)
 {
     if (!g_installed) return false;
@@ -464,15 +462,11 @@ void MenuOpenFlashTestSetup(void** fakeCvarSlot, const bool* fakeRef, void* fake
     g_gtId = GetCurrentThreadId();
     g_lastShotsQpc = 0;
     g_brokenLog[0] = 0;
-    if (!g_qpcPerSecond) {
-        LARGE_INTEGER f;
-        QueryPerformanceFrequency(&f);
-        g_qpcPerSecond = f.QuadPart;
-    }
 }
 
-void MenuOpenFlashTestAgeRestorePoint(int64_t ms) { g_lastShotsQpc.fetch_sub(ms * g_qpcPerSecond / 1000); }
+void MenuOpenFlashTestAgeRestorePoint(int64_t ms) { g_lastShotsQpc.fetch_sub(ms * static_cast<int64_t>(util::QpcFreq()) / 1000); }
 
 const char* MenuOpenFlashLastBrokenLog() { return g_brokenLog; }
+#endif
 
 }  // namespace opf

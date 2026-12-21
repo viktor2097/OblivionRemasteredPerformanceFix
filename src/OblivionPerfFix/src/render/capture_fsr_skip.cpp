@@ -20,6 +20,7 @@
 // list's layout, the family's place in a view) and GetMainTAAPassConfig (the same place and the upscaler's place in the family).
 // If one is missing the key does nothing and says so. Start-up install (the slot is shared with WaterCaptureFsrSkip), then live.
 #include "common.h"
+#include "render_common.h"
 
 #include <atomic>
 #include <cstring>
@@ -80,13 +81,13 @@ const char* CaptureFsrFind(const GameModule& game, uint8_t* postRenderOpaque, Ca
         if (!count && MatchesAt(p, cp)) count = true;
     }
     if (!walk || !count) return "its walk over the views is not as expected";
-    const auto cfg = FindAll(game.text, ParsePattern(kPassConfig));
-    if (cfg.size() != 1) return "the engine's question for an upscaler (GetMainTAAPassConfig) not found once";
-    s.passConfig = cfg[0];
+    uint8_t* const cfg = pat::FindUnique(game.text, kPassConfig);
+    if (!cfg) return "the engine's question for an upscaler (GetMainTAAPassConfig) not found once";
+    s.passConfig = cfg;
     s.family = walk[kWalkFamily];
-    if (cfg[0][kCfgFamily] != s.family) return "the family's place in a view differs between the two";
-    s.upscaler = *reinterpret_cast<const uint32_t*>(cfg[0] + kCfgUpscaler);
-    s.viewInfo = *reinterpret_cast<const uint32_t*>(walk + kWalkViewInfo);
+    if (cfg[kCfgFamily] != s.family) return "the family's place in a view differs between the two";
+    s.upscaler = render::Rd<uint32_t>(cfg, kCfgUpscaler);
+    s.viewInfo = render::Rd<uint32_t>(walk, kWalkViewInfo);
     if (!SceneCaptureFlagOffset(game, &s.capture)) return "the scene capture flag of a view not found";
     if (s.capture != s.viewInfo + 1) return "the scene capture flag is not next to the view info flag";  // UE 5.3 SceneView.h
     *out = s;
@@ -134,6 +135,7 @@ void LogCaptureFsrSkipStats()
             static_cast<unsigned long long>(s), static_cast<unsigned long long>(u));
 }
 
+#ifdef OPF_SELFTEST
 // self-test: fake views and families with the given layout. 0 = all passed, else a bit per failed case.
 int CaptureFsrSkipTestLogic()
 {
@@ -184,5 +186,6 @@ int CaptureFsrSkipTestLogic()
     g_upscaled = 0;
     return bad;
 }
+#endif
 
 }  // namespace opf

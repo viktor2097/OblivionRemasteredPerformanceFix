@@ -25,7 +25,9 @@
 // Only copies of at least 4 MB use the helpers (everything smaller goes straight to memcpy), one job at a time (a
 // second caller meanwhile copies on its own thread). The ini switches it live: 0 = the game's behaviour everywhere.
 #include "common.h"
+#include "detour.h"
 #include "rollback_safe.h"
+#include "util.h"
 
 #include <emmintrin.h>
 
@@ -134,18 +136,13 @@ bool g_installed = false;
 std::atomic<uint64_t> g_copies{0}, g_copyBytes{0}, g_copyTicks{0}, g_rowCopies{0}, g_rowBytes{0}, g_rowTicks{0};
 std::atomic<uint64_t> g_bandJobs{0}, g_bandTicks{0};
 uint64_t g_logged = 0;
+#ifdef OPF_SELFTEST
 int g_sites = 0;
 uint8_t* g_rowSite = nullptr;
 uint8_t* g_memsetSite = nullptr;
 uint8_t* g_memsetStub = nullptr;
 uint8_t* g_rowStub = nullptr;
-
-uint64_t Ticks()
-{
-    LARGE_INTEGER t;
-    QueryPerformanceCounter(&t);
-    return static_cast<uint64_t>(t.QuadPart);
-}
+#endif
 
 struct CopyJob {
     uint8_t* dst;
@@ -187,11 +184,11 @@ void* BigMemcpyHook(void* dst, const void* src, size_t bytes)
     const uintptr_t d = reinterpret_cast<uintptr_t>(dst), s = reinterpret_cast<uintptr_t>(src);
     if (bytes < kMinBytes || !g_on.load(std::memory_order_relaxed) || (d < s + bytes && s < d + bytes))
         return memmove(dst, src, bytes);
-    const uint64_t t0 = Ticks();
+    const uint64_t t0 = util::NowTicks();
     const int parts = PartsFor(bytes);
     CopyJob job{static_cast<uint8_t*>(dst), static_cast<const uint8_t*>(src), bytes, ((bytes + parts - 1) / parts + 4095) & ~size_t{4095}};
     RunParts(parts, CopyPart, &job);
-    g_copyTicks.fetch_add(Ticks() - t0, std::memory_order_relaxed);
+    g_copyTicks.fetch_add(util::NowTicks() - t0, std::memory_order_relaxed);
     g_copyBytes.fetch_add(bytes, std::memory_order_relaxed);
     g_copies.fetch_add(1, std::memory_order_relaxed);
     return dst;
@@ -205,12 +202,12 @@ void RowCopyHook(uint8_t* dst, const uint8_t* src, uint64_t bytesPerLine, uint32
         for (uint64_t y = 0; y < rows; ++y, dst += bytesPerLine, src += pitch) memcpy(dst, src, bytesPerLine);
         return;
     }
-    const uint64_t t0 = Ticks();
+    const uint64_t t0 = util::NowTicks();
     int parts = PartsFor(total);
     if (static_cast<uint64_t>(parts) > rows) parts = static_cast<int>(rows);
     RowJob job{dst, src, bytesPerLine, rows, (rows + parts - 1) / parts, pitch};
     RunParts(parts, RowPart, &job);
-    g_rowTicks.fetch_add(Ticks() - t0, std::memory_order_relaxed);
+    g_rowTicks.fetch_add(util::NowTicks() - t0, std::memory_order_relaxed);
     g_rowBytes.fetch_add(total, std::memory_order_relaxed);
     g_rowCopies.fetch_add(1, std::memory_order_relaxed);
 }
@@ -231,14 +228,14 @@ bool ScreenshotParallelRows(uint32_t rows, size_t bytes, void (*fn)(const void* 
     int parts = PartsFor(bytes);
     if (static_cast<uint32_t>(parts) > rows) parts = static_cast<int>(rows);
     const Band band{fn, ctx, rows, (rows + parts - 1) / static_cast<uint32_t>(parts)};
-    const uint64_t t0 = Ticks();
+    const uint64_t t0 = util::NowTicks();
     RunParts(parts, [](const void* c, int part) {
         const auto* b = static_cast<const Band*>(c);
         const uint32_t y0 = b->per * static_cast<uint32_t>(part);
         if (y0 >= b->rows) return;
         b->fn(b->ctx, y0, y0 + b->per < b->rows ? y0 + b->per : b->rows);
     }, &band);
-    g_bandTicks.fetch_add(Ticks() - t0, std::memory_order_relaxed);
+    g_bandTicks.fetch_add(util::NowTicks() - t0, std::memory_order_relaxed);
     g_bandJobs.fetch_add(1, std::memory_order_relaxed);
     return true;
 }
@@ -272,8 +269,6 @@ uint8_t* FindOne(const char* pattern, const char* what)
     }
     return hits[0];
 }
-
-void Put64(uint8_t* at, const void* p) { memcpy(at, &p, 8); }
 
 // CopyImage (same format): ... imul r8,rax; movsxd rax,[r15]; imul r8,rax; call memcpy; jmp
 constexpr char kCopyImage[] = "49 63 47 04 4C 0F AF C0 49 63 07 4C 0F AF C0 E8 ?? ?? ?? ?? E9";
@@ -346,67 +341,42 @@ bool ApplyScreenshotParallelFix(bool beforeGameCode)
     if (!StartPool()) return Fail("no helper threads");
     uint8_t* const region = AllocNearGame(256);
     if (!region) return Fail("no free memory near the game's code");
-    const uint8_t jmpAbs[6] = {0xFF, 0x25, 0, 0, 0, 0};
+    x64::Emitter em(region, 256);
     // [0, 14): jmp BigMemcpyHook
-    memcpy(region, jmpAbs, 6);
-    Put64(region + 6, reinterpret_cast<const void*>(&BigMemcpyHook));
+    em.jmpAbs(reinterpret_cast<const void*>(&BigMemcpyHook)).alignCC(16);
     // [16, 70): the row loop's replacement, then back after the loop
-    uint8_t* const rs = region + 16;
-    const uint8_t rowStub[] = {
-        0x48, 0x83, 0xEC, 0x30,        // sub rsp,30h
-        0x48, 0x89, 0xF1,              // mov rcx,rsi    dst
-        0x48, 0x89, 0xFA,              // mov rdx,rdi    src
-        0x4D, 0x89, 0xF8,              // mov r8,r15     bytes per line
-        0x45, 0x89, 0xF1,              // mov r9d,r14d   pitch
-        0x44, 0x89, 0xE8,              // mov eax,r13d   rows
-        0x48, 0x89, 0x44, 0x24, 0x20,  // mov [rsp+20h],rax
-        0x48, 0xB8, 0, 0, 0, 0, 0, 0, 0, 0,  // mov rax,RowCopyHook
-        0xFF, 0xD0,                    // call rax
-        0x48, 0x83, 0xC4, 0x30,        // add rsp,30h
-        0xFF, 0x25, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0};  // jmp [rip]: after the loop
-    static_assert(sizeof rowStub == 54);
-    memcpy(rs, rowStub, sizeof rowStub);
-    Put64(rs + 26, reinterpret_cast<const void*>(&RowCopyHook));
-    Put64(rs + 46, row + kRowLoopLen);
+    uint8_t* const rs = em.cursor();
+    em.bytes({0x48, 0x83, 0xEC, 0x30, 0x48, 0x89, 0xF1, 0x48, 0x89, 0xFA, 0x4D, 0x89, 0xF8,
+              0x45, 0x89, 0xF1, 0x44, 0x89, 0xE8, 0x48, 0x89, 0x44, 0x24, 0x20})
+        .movRax(reinterpret_cast<uintptr_t>(&RowCopyHook))
+        .bytes({0xFF, 0xD0, 0x48, 0x83, 0xC4, 0x30})
+        .jmpAbs(row + kRowLoopLen)
+        .alignCC(16);
     // [80, 129): ImageResize's zero fill, skipped when on, the arrays differ and it starts at the data
-    uint8_t* const ms = region + 80;
-    const uint8_t memsetStub[] = {
-        0x49, 0xBA, 0, 0, 0, 0, 0, 0, 0, 0,  // mov r10,&g_stub
-        0x41, 0x80, 0x3A, 0x00,              // cmp byte [r10],0
-        0x74, 19,                            // je fill
-        0x4C, 0x39, 0xFF,                    // cmp rdi,r15   (DstData == SrcData)
-        0x74, 14,                            // je fill
-        0x48, 0x3B, 0x0F,                    // cmp rcx,[rdi] (the fill starts at the data)
-        0x75, 9,                             // jne fill
-        0xF0, 0x49, 0xFF, 0x42, 0x08,        // lock inc qword [r10+8]
-        0x48, 0x89, 0xC8,                    // mov rax,rcx  (memset returns its destination)
-        0xC3,                                // ret
-        0xFF, 0x25, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0};  // fill: jmp [rip]: memset thunk
-    static_assert(sizeof memsetStub == 49);
-    memcpy(ms, memsetStub, sizeof memsetStub);
-    Put64(ms + 2, &g_stub);
-    Put64(ms + 41, memsetThunk);
-    auto reach = [](const uint8_t* from, const uint8_t* to) {
-        const int64_t rel = to - (from + 5);
-        return rel == static_cast<int32_t>(rel);
-    };
+    uint8_t* const ms = em.cursor();
+    em.u8(0x49).u8(0xBA).u64(reinterpret_cast<uintptr_t>(&g_stub))
+        .bytes({0x41, 0x80, 0x3A, 0x00, 0x74, 19, 0x4C, 0x39, 0xFF, 0x74, 14, 0x48, 0x3B, 0x0F, 0x75, 9,
+                0xF0, 0x49, 0xFF, 0x42, 0x08, 0x48, 0x89, 0xC8, 0xC3})
+        .jmpAbs(memsetThunk);
     for (int i = 0; i < n; ++i)
-        if (!reach(memcpyCalls[i], region)) { FreeOwnCode(region); return Fail("stubs out of reach"); }
-    if (!reach(row, rs) || !reach(zf + kZeroFillCall, ms)) { FreeOwnCode(region); return Fail("stubs out of reach"); }
+        if (!util::FitsRel32(memcpyCalls[i] + 5, region)) { FreeOwnCode(region); return Fail("stubs out of reach"); }
+    if (!em.ok() || !util::FitsRel32(row + 5, rs) || !util::FitsRel32(zf + kZeroFillCall + 5, ms)) {
+        FreeOwnCode(region);
+        return Fail("stubs out of reach");
+    }
     if (!rollback::SealExecMemoryOrFree(region, 256, "shotpar"))
         return Fail("could not make stubs executable");
 
     rollback::PatchSite patchSites[10]{};
     size_t siteCount = 0;
     for (int i = 0; i < n; ++i) {
-        const int32_t rel32 = static_cast<int32_t>(region - (memcpyCalls[i] + 5));
+        const auto rel32 = static_cast<int32_t>(region - (memcpyCalls[i] + 5));
         patchSites[siteCount++] = rollback::PatchSite::MakeCode(memcpyCalls[i] + 1, &rel32, 4);
     }
     uint8_t jmp[5] = {0xE9};
-    const int32_t relRow = static_cast<int32_t>(rs - (row + 5));
-    memcpy(jmp + 1, &relRow, 4);
+    util::WriteUnaligned<int32_t>(jmp + 1, static_cast<int32_t>(rs - (row + 5)));
     patchSites[siteCount++] = rollback::PatchSite::MakeCode(row, jmp, sizeof jmp);
-    const int32_t relZf = static_cast<int32_t>(ms - (zf + kZeroFillCall + 5));
+    const auto relZf = static_cast<int32_t>(ms - (zf + kZeroFillCall + 5));
     patchSites[siteCount++] = rollback::PatchSite::MakeCode(zf + kZeroFillCall + 1, &relZf, 4);
     const rollback::RollbackOutcome outcome = rollback::ApplyPatchTransaction(
         std::span<const rollback::PatchSite>(patchSites, siteCount), region, {}, /*liveExposed=*/false, "shotpar");
@@ -415,17 +385,19 @@ bool ApplyScreenshotParallelFix(bool beforeGameCode)
         if (outcome.failedSite == static_cast<size_t>(n)) return Fail("could not patch the row loop");
         return Fail("could not patch the zero fill");
     }
+#ifdef OPF_SELFTEST
     g_sites = n;
     g_rowSite = row;
     g_rowStub = rs;
     g_memsetSite = zf + kZeroFillCall;
     g_memsetStub = ms;
+#endif
     g_installed = true;
     Log("[shotpar] installed: %d copy calls (CopyImage exe+0x%llX, GetCopy x5, delegate array copy exe+0x%llX), row loop "
         "exe+0x%llX, ImageResize zero fill exe+0x%llX; %d helper threads",
         n, static_cast<unsigned long long>(memcpyCalls[0] - Game().base),
         static_cast<unsigned long long>(memcpyCalls[n - 1] - Game().base), static_cast<unsigned long long>(row - Game().base),
-        static_cast<unsigned long long>(g_memsetSite - Game().base), g_helpers);
+        static_cast<unsigned long long>((zf + kZeroFillCall) - Game().base), g_helpers);
     return true;
 }
 
@@ -446,10 +418,7 @@ void LogScreenshotParallelStats()
     const uint64_t sum = g_copies.load() + g_rowCopies.load() + g_bandJobs.load() + g_stub.zeroSkips + g_jobsSerial.load();
     if (sum == g_logged) return;
     g_logged = sum;
-    LARGE_INTEGER f;
-    QueryPerformanceFrequency(&f);
-    const double ms = 1000.0 / static_cast<double>(f.QuadPart);
-    auto avg = [&](uint64_t ticks, uint64_t n) { return n ? ms * static_cast<double>(ticks) / static_cast<double>(n) : 0.0; };
+    auto avg = [](uint64_t ticks, uint64_t n) { return n ? util::TicksToMs(ticks) / static_cast<double>(n) : 0.0; };
     Log("[shotpar] big copies %llu (%.0f MB, %.2f ms each), readback row copies %llu (%.2f ms each), row-band jobs %llu "
         "(%.2f ms each), zero fills skipped %llu; jobs %llu (parts by helpers %llu), run alone %llu",
         static_cast<unsigned long long>(g_copies.load()), static_cast<double>(g_copyBytes.load()) / 1048576.0,
@@ -460,6 +429,7 @@ void LogScreenshotParallelStats()
         static_cast<unsigned long long>(g_jobsSerial.load()));
 }
 
+#ifdef OPF_SELFTEST
 bool ScreenshotParallelInfo(ScreenshotParallelSites* out)
 {
     if (!g_installed) return false;
@@ -472,5 +442,6 @@ bool ScreenshotParallelInfo(ScreenshotParallelSites* out)
     out->helpers = g_helpers;
     return true;
 }
+#endif
 
 }  // namespace opf

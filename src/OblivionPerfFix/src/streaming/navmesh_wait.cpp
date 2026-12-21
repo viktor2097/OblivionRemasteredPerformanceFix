@@ -17,6 +17,7 @@
 // The site is found by its code (the tile generator's checks before the start, the inlined Start, the pool call); the
 // task's vtable must return its flags from +0x29 (checked) and the byte must be 0 or 1 (ours).
 #include "common.h"
+#include "pattern.h"
 #include "rollback_safe.h"
 
 #include <atomic>
@@ -53,12 +54,11 @@ bool FindNavmeshBuildNoBusyWait()
 {
     if (g_site) return true;
     const GameModule& game = Game();
-    const auto hits = FindAll(game.text, ParsePattern(kTileStart));
-    if (hits.size() != 1) {
-        Log("[navmesh] tile task start not recognised (%zu matches): NavmeshBuildNoBusyWait unavailable", hits.size());
+    uint8_t* const start = pat::FindUnique(game.text, kTileStart);
+    if (!start) {
+        Log("[navmesh] tile task start not recognised uniquely: NavmeshBuildNoBusyWait unavailable");
         return false;
     }
-    uint8_t* start = hits[0];
     // the task object started there is the one constructed just before, whose flags getter reads +0x29
     const Pattern call = ParsePattern(kCtorCall);
     uint8_t* ctorCall = nullptr;
@@ -118,6 +118,8 @@ void SetNavmeshBuildNoBusyWait(bool enabled)
     Log("[navmesh] navmesh tile builds %s", enabled ? "never run inside another task's busy wait" : "as before (may run inside busy waits)");
 }
 
+#ifdef OPF_SELFTEST
 uint8_t* NavmeshBuildNoBusyWaitSite() { return g_site; }
+#endif
 
 }  // namespace opf

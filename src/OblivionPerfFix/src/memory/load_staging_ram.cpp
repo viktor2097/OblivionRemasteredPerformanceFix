@@ -193,8 +193,10 @@ bool LoadStagingRamTakeMoved()
 void LoadStagingRamSetPages(int n) { g_ramPages.store(n, std::memory_order_relaxed); }
 int LoadStagingRamPages() { return g_ramPages.load(std::memory_order_relaxed); }  // also after a live off: they are still system memory
 
+#ifdef OPF_SELFTEST
 // Self-test: the hook on a fake device call
 void LoadStagingRamTestOrig(void* orig) { g_orig = reinterpret_cast<CommittedFn>(orig); }
 void* LoadStagingRamTestHook() { return reinterpret_cast<void*>(&CommittedHook); }
+#endif
 
 }  // namespace opf

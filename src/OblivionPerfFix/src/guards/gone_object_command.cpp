@@ -827,12 +827,14 @@ size_t GoneCmdTestNullExit(const uint8_t* base, const uint8_t* handler, const ui
     return e.n;
 }
 
+#ifdef OPF_SELFTEST
 size_t GoneCmdTestBuildDetourStub(uint8_t* out, int which, const uint8_t* moved, const uint8_t* resume, volatile uint64_t* counter,
                                   const uint8_t* epi, size_t epiLen, const uint8_t* origin)
 {
     if (which < kGoneCmdCallSites || which >= kGoneCmdSites) return 0;
     return BuildDetourStub(out, origin ? origin : moved, kDetours[which - kGoneCmdCallSites], moved, resume, counter, epi, epiLen);
 }
+#endif
 
 bool GoneCmdDiscover(const GameModule& game, int which, GoneCmdInfo* out)
 {
@@ -934,6 +936,7 @@ bool InstallGoneObjectCommandGuard(bool beforeGameCode, uint64_t sites)
     return guarded > 0;
 }
 
+#ifdef OPF_SELFTEST
 bool GoneCmdState(int which, GoneCmdInfo* out, uint64_t* skips)
 {
     if (which < 0 || which >= kGoneCmdSites) return false;
@@ -947,6 +950,7 @@ bool GoneCmdState(int which, GoneCmdInfo* out, uint64_t* skips)
 }
 
 const char* GoneCmdSiteName(int which) { return which >= 0 && which < kGoneCmdSites ? NameOf(which) : ""; }
+#endif
 
 void LogGoneCmdStats()
 {

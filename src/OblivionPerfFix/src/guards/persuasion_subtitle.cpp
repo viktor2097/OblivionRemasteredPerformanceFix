@@ -30,12 +30,31 @@
 // Barter, training, repair and spell menus also hide the dialogue tile; they are not touched (the persuasion test). The
 // persuasion menu is found with the old engine's menu look-up (the one HUDSubtitleMenu::Update's gate calls; that gate is
 // located and checked, not changed). Option not known -> the key stays the game's behaviour.
-#include "common.h"
+#include "guard_common.h"
 
 #include <atomic>
 
 namespace opf {
 namespace {
+
+using guard::FNameFn;
+using guard::kArrayChunks;
+using guard::kArrayNum;
+using guard::kBoolFieldMask;
+using guard::kFnFunc;
+using guard::kFrameLocals;
+using guard::kFrameNode;
+using guard::kFuncNative;
+using guard::kItemDead;
+using guard::kItemFlags;
+using guard::kItemSerial;
+using guard::kItemSize;
+using ue::NameId;
+constexpr size_t kObjClass = ue::kObjClass, kObjName = ue::kObjName, kObjOuter = ue::kObjOuter;
+constexpr size_t kStructChildren = ue::kStructChildren, kStructProps = ue::kStructChildProperties, kFieldNextObj = ue::kUFieldNext;
+constexpr size_t kFieldName = ue::kFFieldName, kPropElementSize = ue::kPropElementSize, kPropFlags = ue::kPropFlags,
+                 kPropOffset = ue::kPropOffset;
+constexpr size_t kFnFlags = ue::kFuncFlags, kFnNumParms = ue::kFuncNumParms, kFnParmsSize = ue::kFuncParmsSize;
 
 // HUDSubtitleMenu::Update's gate (build 19115871: exe+0x67675F9; read only: it gives the menu look-up and proves it):
 //   B9 F1 03 00 00        mov ecx,3F1h                    (DialogMenu)
@@ -59,31 +78,9 @@ constexpr const char* kHide = "F3 0F 10 15 ?? ?? ?? ?? BA A1 0F 00 00 49 8B 4E 5
 constexpr const char* kMenuTile = "8D 81 17 FC FF FF 83 F8 32 77";
 
 constexpr uint32_t kPersuasionMenu = 0x40A;
-
-// UE 5.3 layouts (checked on the 11-23 horsecam dump, as StuckEffectLookFix and WeaponCameraStateFix use them):
-// UObjectBase InternalIndex +0x0C, ClassPrivate +0x10, NamePrivate +0x18, OuterPrivate +0x20; UStruct Children +0x48,
-// ChildProperties +0x50; UField Next +0x28; FField Next +0x18, NamePrivate +0x20; FProperty ElementSize +0x34,
-// PropertyFlags +0x38, Offset_Internal +0x44; FBoolProperty FieldMask +0x73; UFunction FunctionFlags +0xB0, NumParms +0xB4,
-// ParmsSize +0xB6, Func +0xD8; FFrame Node +0x10, Locals +0x28; GUObjectArray chunks +0x10, NumElements +0x24,
-// FUObjectItem 24 bytes {Object, Flags, ClusterRootIndex, SerialNumber}.
-constexpr size_t kObjIndex = 0x0C, kObjClass = 0x10, kObjName = 0x18, kObjOuter = 0x20;
-constexpr size_t kStructChildren = 0x48, kStructProps = 0x50, kFieldNextObj = 0x28;
-constexpr size_t kFieldNext = 0x18, kFieldName = 0x20, kPropElementSize = 0x34, kPropFlags = 0x38, kPropOffset = 0x44;
-constexpr size_t kBoolFieldMask = 0x73;
-constexpr size_t kFnFlags = 0xB0, kFnNumParms = 0xB4, kFnParmsSize = 0xB6, kFnFunc = 0xD8;
-constexpr size_t kFrameNode = 0x10, kFrameLocals = 0x28;
-constexpr size_t kArrayChunks = 0x10, kArrayNum = 0x24, kItemSize = 24, kItemFlags = 8, kItemSerial = 16;
-constexpr int32_t kItemDead = (1 << 21) | (1 << 28) | (1 << 29);  // EInternalObjectFlags Garbage, Unreachable, PendingKill
-constexpr uint32_t kFuncNative = 0x400;
 constexpr uint64_t kCpfParm = 0x80;
 constexpr int32_t kMaxObjects = 8 * 1024 * 1024;
 
-struct NameId {
-    uint32_t index = 0, number = 0;
-    bool operator==(const NameId& o) const { return index == o.index && number == o.number; }
-    bool valid() const { return index != 0; }
-};
-using FNameFn = NameId* (*)(NameId* out, const wchar_t* name, int findType);
 using MenuTileFn = void* (*)(uint32_t type);
 using NativeFn = void (*)(void* context, uint8_t* stack, void* result);
 
@@ -139,35 +136,10 @@ bool Fail(const char* why)
     return false;
 }
 
-template <class T> bool Rd(const void* p, T* v)
-{
-    if (!p) return false;
-    __try {
-        memcpy(v, p, sizeof(T));
-        return true;
-    } __except (EXCEPTION_EXECUTE_HANDLER) {
-        return false;
-    }
-}
-uint8_t* Ptr(const uint8_t* p, size_t off)
-{
-    uint8_t* v = nullptr;
-    return p && Rd(p + off, &v) ? v : nullptr;
-}
-NameId NameOf(const uint8_t* obj)
-{
-    NameId n;
-    if (obj) Rd(obj + kObjName, &n);
-    return n;
-}
-
-uint64_t NowUs()
-{
-    static const uint64_t freq = [] { LARGE_INTEGER f; QueryPerformanceFrequency(&f); return static_cast<uint64_t>(f.QuadPart); }();
-    LARGE_INTEGER c;
-    QueryPerformanceCounter(&c);
-    return QpcToMicroseconds(static_cast<uint64_t>(c.QuadPart), freq);
-}
+template <class T> bool Rd(const void* p, T* v) { return util::SafeRead(p, *v); }
+uint8_t* Ptr(const uint8_t* p, size_t off) { return guard::ReadPtrRaw(p, off); }
+NameId NameOf(const uint8_t* obj) { return ue::NameOf(obj); }
+uint64_t NowUs() { return util::NowUs(); }
 
 bool PersuasionOpen() { return g_menuTile && g_menuTile(kPersuasionMenu) != nullptr; }
 
@@ -212,15 +184,7 @@ bool MakeNames()
 
 bool ItemOf(int32_t index, uint8_t** obj, int32_t* flags, int32_t* serial)
 {
-    int32_t num = 0;
-    uint8_t* const* chunks = nullptr;
-    if (!g_objArray || index < 0 || !Rd(g_objArray + kArrayNum, &num) || !Rd(g_objArray + kArrayChunks, &chunks) ||
-        index >= num || !chunks)
-        return false;
-    uint8_t* chunk = nullptr;
-    if (!Rd(chunks + (index >> 16), &chunk) || !chunk) return false;
-    const uint8_t* item = chunk + kItemSize * (index & 0xFFFF);
-    return Rd(item, obj) && Rd(item + kItemFlags, flags) && Rd(item + kItemSerial, serial);
+    return guard::ReadObjectItem(g_objArray, index, obj, flags, serial);
 }
 
 // The set UFunction is still that object and still ours
@@ -490,6 +454,7 @@ void LogPersuasionSubtitleFixStats()
     g_hudLogged = hud;
 }
 
+#ifdef OPF_SELFTEST
 bool PersuasionSubtitleFixState(PersuasionSubtitleInfo* out, uint64_t* hudHidden)
 {
     if (!g_installed) return false;
@@ -559,5 +524,6 @@ bool PersuasionSubtitleWalkState(uint32_t* walks, uint32_t* frames, bool* walkin
     if (walking) *walking = g_walking;
     return g_func != nullptr;
 }
+#endif  // OPF_SELFTEST
 
 }  // namespace opf

@@ -255,7 +255,9 @@ void SetRdgUseFrameFence(bool use)
 }
 
 
+#ifdef OPF_SELFTEST
 uint8_t* RdgParallelTranslateSite() { return g_site; }
+#endif
 
 bool RdgParallelTranslateActive()
 {
@@ -351,6 +353,9 @@ bool InstallDescriptorHeapGuard()
     return true;
 }
 
+uint64_t DescriptorHeapGuardHits() { return g_guardHits.load(); }
+
+#ifdef OPF_SELFTEST
 bool DescriptorHeapGuardInfo(void*** vtable, size_t* blockOffset, void** hook)
 {
     if (!g_heapVtable) return false;
@@ -359,8 +364,6 @@ bool DescriptorHeapGuardInfo(void*** vtable, size_t* blockOffset, void** hook)
     *hook = reinterpret_cast<void*>(&GuardedGetTotalSize);
     return true;
 }
-
-uint64_t DescriptorHeapGuardHits() { return g_guardHits.load(); }
 
 const char* RdgParallelTranslateTestSwitchHardening()
 {
@@ -1074,5 +1077,6 @@ const char* RdgParallelTranslateTestSwitchHardening()
     SetFrameFence(savedFenceReady);
     return fail;
 }
+#endif
 
 }  // namespace opf

@@ -68,7 +68,9 @@ HandlerFn g_original = nullptr;       // the game's handler
 const uint8_t* g_return = nullptr;    // the pick warning's return address (after `call rax`)
 const uint32_t* g_picks = nullptr;    // the per-frame pick counter
 const uint32_t* g_max = nullptr;      // iMaxPicks
+#ifdef OPF_SELFTEST
 const void* g_testReturn = nullptr;   // self-test: stands in for _ReturnAddress()
+#endif
 std::atomic<bool> g_enabled{true};
 std::atomic<uint64_t> g_heldBack{0}, g_forwarded{0};
 uint64_t g_heldBackLogged = 0;
@@ -86,7 +88,11 @@ void Keep(const char* text)
 // rdx = the box's caption (the call site passes the formatted warning), r8 = a third value the handler ignores.
 uint64_t Hook(const char* boxText, const char* boxCaption, uint64_t a3)
 {
+#ifdef OPF_SELFTEST
     const void* ret = g_testReturn ? g_testReturn : _ReturnAddress();
+#else
+    const void* ret = _ReturnAddress();
+#endif
     if (ret == g_return && g_enabled.load(std::memory_order_relaxed)) {
         g_heldBack.fetch_add(1, std::memory_order_relaxed);
         Keep(boxCaption);
@@ -237,6 +243,7 @@ void LogHavokPickWarningGuardStats()
     g_heldBackLogged = n;
 }
 
+#ifdef OPF_SELFTEST
 bool HavokPickWarningGuardInfo(HavokPickGuardInfo* out)
 {
     if (!g_slot) return false;
@@ -364,5 +371,6 @@ const char* HavokPickWarningTestRollback()
     memcpy(g_lastText, savedLastText, sizeof savedLastText);
     return fail;
 }
+#endif  // OPF_SELFTEST
 
 }  // namespace opf

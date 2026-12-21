@@ -14,7 +14,9 @@
 // Start-up only: the end site's rel32 crosses an 8-byte boundary, so it cannot be written atomically while the old-engine
 // thread may run; a late load (OBSE64 classified late) refuses with a log line.
 #include "common.h"
+#include "detour.h"
 #include "rollback_safe.h"
+#include "util.h"
 
 #include <atomic>
 #include <cstring>
@@ -40,20 +42,25 @@ uint8_t* g_thunks = nullptr;
 bool g_installed = false, g_searched = false, g_result = false;
 std::atomic<DWORD> g_open{0};  // the thread of the open window (0 = none)
 std::atomic<uint64_t> g_windows{0}, g_closedEarly{0};
-// self-test: the key callbacks can be replaced by fakes
+#ifdef OPF_SELFTEST
 void (*g_testBegin)(DWORD) = nullptr;
 void (*g_testEnd)() = nullptr;
+#endif
 
 void KeysBegin(DWORD tid)
 {
+#ifdef OPF_SELFTEST
     if (g_testBegin) return g_testBegin(tid);
+#endif
     ItemSortMemoBuildBegins(tid);
     ItemTileFastBuildBegins(tid);
 }
 
 void KeysEnd()
 {
+#ifdef OPF_SELFTEST
     if (g_testEnd) return g_testEnd();
+#endif
     ItemSortMemoBuildEnds();
     ItemTileFastBuildEnds();
 }
@@ -141,25 +148,19 @@ bool InstallContainerListWindow(bool beforeGameCode)
     uint8_t* const to[2] = {thunks + 16, thunks};
     rollback::PatchSite patchSites[2]{};
     for (int i = 0; i < 2; ++i) {
-        const int64_t rel = to[i] - (sites[i] + 5);
-        if (rel != static_cast<int32_t>(rel)) {
+        if (!util::FitsRel32(sites[i] + 5, to[i])) {
             FreeOwnCode(thunks);
             Log("[listwin] container list window not installed: thunk out of reach");
             return false;
         }
         uint8_t patch[5]{0xE8};
-        const int32_t rel32 = static_cast<int32_t>(rel);
-        memcpy(patch + 1, &rel32, 4);
+        const auto rel32 = static_cast<int32_t>(to[i] - (sites[i] + 5));
+        util::WriteUnaligned<int32_t>(patch + 1, rel32);
         patchSites[i] = rollback::PatchSite::MakeCode(sites[i], patch, 5);
     }
-    void* const targets[2] = {reinterpret_cast<void*>(&BeginHook), reinterpret_cast<void*>(&EndHook)};
-    for (int i = 0; i < 2; ++i) {
-        uint8_t* const t = thunks + 16 * i;
-        const uint8_t jmp[6] = {0xFF, 0x25, 0, 0, 0, 0};
-        memcpy(t, jmp, sizeof jmp);
-        memcpy(t + 6, &targets[i], sizeof targets[i]);
-    }
-    if (!rollback::SealExecMemoryOrFree(thunks, 32, "listwin")) {
+    x64::Emitter em(thunks, 32);
+    em.jmpAbs(reinterpret_cast<void*>(&BeginHook)).alignCC(16).jmpAbs(reinterpret_cast<void*>(&EndHook));
+    if (!em.ok() || !rollback::SealExecMemoryOrFree(thunks, 32, "listwin")) {
         Log("[listwin] container list window not installed: thunk protection");
         return false;
     }
@@ -184,6 +185,7 @@ bool ContainerListWindowInstalled() { return g_installed; }
 
 uint64_t ContainerListWindowsClosedEarly() { return g_closedEarly.load(std::memory_order_relaxed); }
 
+#ifdef OPF_SELFTEST
 // ---- self-test: the nesting policy with fake key callbacks and fake targets (nothing installed) ----
 namespace {
 int g_tBegins = 0, g_tEnds = 0;
@@ -236,5 +238,6 @@ int ContainerListWindowTestLogic()
     g_closedEarly = 0;
     return fail;
 }
+#endif
 
 }  // namespace opf

@@ -69,7 +69,9 @@
 // in their Sets), or a lit one has not been drawn as a sky light lately, their Sets go the stock way (PostSet: rebuilt
 // every frame, as in the game). AtmosphereSunLightIndex's offset comes from the property tables.
 #include "common.h"
+#include "render_common.h"
 #include "rollback_safe.h"
+#include "ue_reflect.h"
 
 #include <algorithm>
 #include <atomic>
@@ -91,10 +93,7 @@ constexpr int kSlotSet = 2;
 constexpr int kSlotPostSet = 3;
 constexpr int kMaxAccessorVtables = 64;
 
-// UE 5.3 layout: UObjectBase::ClassPrivate and UStruct::PropertiesSize (verified on this build:
-// DirectionalLightComponent 0x500, ExponentialHeightFogComponent 0x3A0).
-constexpr size_t kClassPrivate = 0x10;
-constexpr size_t kPropertiesSize = 0x58;
+// UE 5.3 layout: UObjectBase::ClassPrivate and UStruct::PropertiesSize (from ue_reflect.h).
 constexpr int32_t kMinObjectSize = 0x30;
 constexpr int32_t kMaxObjectSize = 0x4000;
 
@@ -141,12 +140,9 @@ constexpr char kColorSetterFmt[] =
 constexpr size_t kColorMobilityDisp = 2, kColorCompareDisp = 10, kColorStoreDisp = 18;
 constexpr size_t kThunkSearch = 0x100;  // a setter inside an exec thunk starts this far in at most
 
-// UE 5.3 UObject/UStruct layout (UObjectBase::ClassPrivate is kClassPrivate above).
+// UE 5.3 UObject/UStruct layout (remaining constants come from opf::ue::*).
 constexpr size_t kStructBaseChain = 0x30;  // FStructBaseChain: array pointer, then depth (int32)
 constexpr size_t kStructBaseDepth = 0x38;
-constexpr size_t kSuperStruct = 0x40;
-constexpr size_t kChildren = 0x48;         // UField* list of UFunctions
-constexpr size_t kFieldNext = 0x28;
 constexpr size_t kFuncScanBegin = 0x60, kFuncScanEnd = 0xE0;  // UFunction::Func (0xD8 in this build) lies in here
 constexpr int kMaxClassDepth = 32, kMaxChildren = 2048;
 
@@ -162,7 +158,7 @@ struct LightFast {
     bool ready = false;
 } g_light;
 
-uint32_t ReadU32(const uint8_t* p) { uint32_t v; memcpy(&v, p, sizeof v); return v; }
+uint32_t ReadU32(const uint8_t* p) { return util::ReadUnaligned<uint32_t>(p); }
 
 // ---- cloud path ----
 
@@ -264,14 +260,6 @@ void DropCloudFor(const void* component)
         }
 }
 
-uint64_t NowUs()
-{
-    static const uint64_t freq = [] { LARGE_INTEGER f; QueryPerformanceFrequency(&f); return static_cast<uint64_t>(f.QuadPart); }();
-    LARGE_INTEGER t;
-    QueryPerformanceCounter(&t);
-    return QpcToMicroseconds(static_cast<uint64_t>(t.QuadPart), freq);
-}
-
 bool IsCloudVtable(const void* vtable)
 {
     for (int i = 0; i < g_cloud.numVtables; ++i)
@@ -305,7 +293,7 @@ enum class LightProxy { Directional, None, Other };
 // here; found only on a light that has its proxy).
 int32_t ScanProxyOffset(const uint8_t* obj, int32_t size)
 {
-    for (int32_t o = static_cast<int32_t>(kClassPrivate) + 8; o + 8 <= size; o += 8) {
+    for (int32_t o = static_cast<int32_t>(ue::kObjClass) + 8; o + 8 <= size; o += 8) {
         void* vt = nullptr;
         if (ReadObjectVtable(*reinterpret_cast<const uintptr_t*>(obj + o), &vt) && IsCloudVtable(vt)) {
             g_cloud.sceneProxy.store(o, std::memory_order_relaxed);
@@ -391,7 +379,6 @@ constexpr uint64_t kClaimCooldownUs = 500000;  // if rebuilding once did not mak
 LitLight g_lit[kLitLights];
 std::atomic<uint64_t> g_contested{0};
 std::atomic<uint64_t> g_skySmartSaved{0};
-std::atomic<uint64_t> g_skyDiagLogs{0};
 std::atomic<bool> g_skyChoiceSmart{true};
 
 // Game thread, every Set on a light component: note whether it is lit (a directional proxy) and at which index; true if
@@ -401,7 +388,7 @@ bool SkyChoiceContested(const uint8_t* obj, int32_t size)
     if (g_cloud.sceneProxy.load(std::memory_order_relaxed) < 0) {
         // not known yet: look for it now and then (lights without a proxy cannot show it), without the cloud path's budget
         thread_local uint64_t lastScanUs = 0;
-        const uint64_t t = NowUs();
+        const uint64_t t = util::NowUs();
         if (t - lastScanUs < 100000) return false;
         lastScanUs = t;
         if (ScanProxyOffset(obj, size) < 0) return false;
@@ -414,7 +401,7 @@ bool SkyChoiceContested(const uint8_t* obj, int32_t size)
     float myInt = -1.0f;
     if (index >= 0 && !g_light.fields.empty() && static_cast<int32_t>(g_light.fields[0]) + 4 <= size)
         memcpy(&myInt, obj + g_light.fields[0], sizeof myInt);
-    const uint64_t now = NowUs();
+    const uint64_t now = util::NowUs();
     LitLight* mine = nullptr;
     LitLight* oldest = &g_lit[0];
     bool hasPeer = false;
@@ -499,7 +486,7 @@ bool PostCloud(const uint8_t* before, const uint8_t* obj, int32_t size)
         }
         return false;
     }
-    const uint64_t now = NowUs();
+    const uint64_t now = util::NowUs();
     // Another directional light (e.g. the weather's lightning light): the renderer never calls the setter for it, and
     // fields such as its specular scale or source angle matter to it, so it is rebuilt as before.
     // However, if the light has 0 intensity (off, e.g. sun at night / moon at day) OR only sky-only Cloud* fields changed,
@@ -590,7 +577,7 @@ void ForgetCloud(const uint8_t* obj, int32_t size)
                 c.pending = false;
                 g_cloudPending.fetch_sub(1, std::memory_order_relaxed);
             }
-        g_cloudRebuilding[g_cloudRebuildingNext++ % kCloudRebuilding] = {proxy, NowUs()};
+        g_cloudRebuilding[g_cloudRebuildingNext++ % kCloudRebuilding] = {proxy, util::NowUs()};
     }
     ReleaseSRWLockExclusive(&g_cloudLock);
 }
@@ -608,7 +595,7 @@ void SetAtmosphereHook(void* proxy, const void* transmittance, const void* sunDi
     g_cloud.original(proxy, transmittance, sunDisc);
     const void* component =
         g_cloud.component ? *reinterpret_cast<void* const*>(static_cast<uint8_t*>(proxy) + g_cloud.component) : nullptr;
-    if (component) NoteSkyLight(component, NowUs());
+    if (component) NoteSkyLight(component, util::NowUs());
     if (g_cloudPending.load(std::memory_order_acquire) == 0) return;
     AcquireSRWLockExclusive(&g_cloudLock);
     for (CloudEntry& c : g_cloudEntries)
@@ -723,16 +710,16 @@ void FindCloudFields(const GameModule& game, const uint8_t* c, const uint8_t* vt
     PropertyOffsets(game, kNames, kCount, offs);
     const auto named = [&](int i, uint32_t comp) { return std::find(offs[i].begin(), offs[i].end(), comp) != offs[i].end(); };
     // FLightSceneInfo's constructor (its bloom copies): where the proxy keeps its FLightSceneInfo and its component
-    const auto bloom = FindAll(game.text, ParsePattern(kBloomCopies));
-    const auto stores = FindAll(game.text, ParsePattern(kAddLightInfo));
+    const uint8_t* const bloomHit = pat::FindUnique(game.text, kBloomCopies);
+    const uint8_t* const storeHit = pat::FindUnique(game.text, kAddLightInfo);
     const uint8_t* bloomAt = nullptr;
-    if (bloom.size() == 1 && stores.size() == 1) {
-        const uint8_t* ctor = RipTarget(stores[0] + kAddLightCall, 1, 5);
-        const uint32_t infoOff = ReadU32(stores[0] + kAddLightStore);
-        if (ctor <= bloom[0] && bloom[0] < ctor + kBloomCtorSearch && infoOff < 0x1000 && infoOff % 8 == 0) {
+    if (bloomHit && storeHit) {
+        const uint8_t* ctor = RipTarget(storeHit + kAddLightCall, 1, 5);
+        const uint32_t infoOff = ReadU32(storeHit + kAddLightStore);
+        if (ctor <= bloomHit && bloomHit < ctor + kBloomCtorSearch && infoOff < 0x1000 && infoOff % 8 == 0) {
             g_cloud.lightInfo = infoOff;
-            bloomAt = bloom[0];
-            const uint8_t* b0 = bloom[0];
+            bloomAt = bloomHit;
+            const uint8_t* b0 = bloomHit;
             if (b0[3] && b0[3] == b0[kBloomStride + 3] && b0[3] == b0[2 * kBloomStride + 3] && b0[3] == b0[3 * kBloomStride + 3] &&
                 b0[3] % 8 == 0)
                 g_cloud.component = b0[3];  // mov rax,[rdi+LightComponent] before each copy
@@ -824,7 +811,7 @@ bool FindLightCloudPath(const GameModule& game)
         static const char* const kIndexName[] = {"AtmosphereSunLightIndex"};
         std::vector<uint32_t> offs[1];
         PropertyOffsets(game, kIndexName, 1, offs);
-        if (offs[0].size() == 1 && offs[0][0] >= kClassPrivate + 8 && offs[0][0] < static_cast<uint32_t>(kMaxObjectSize))
+        if (offs[0].size() == 1 && offs[0][0] >= ue::kObjClass + 8 && offs[0][0] < static_cast<uint32_t>(kMaxObjectSize))
             g_cloud.sunIndex = static_cast<int32_t>(offs[0][0]);
         Log("[atm] sky light choice: AtmosphereSunLightIndex %s0x%X (two lit directional lights at one index: rebuilt "
             "every frame as in the game)", g_cloud.sunIndex < 0 ? "not found, all at index 0; " : "at ",
@@ -874,8 +861,8 @@ bool IsChildOf(const uint8_t* cls, const uint8_t* parent)
 bool DeclaresSetterThunk(const uint8_t* cls)
 {
     int n = 0;
-    for (auto* field = *reinterpret_cast<const uint8_t* const*>(cls + kChildren); field && n < kMaxChildren;
-         field = *reinterpret_cast<const uint8_t* const*>(field + kFieldNext), ++n)
+    for (auto* field = *reinterpret_cast<const uint8_t* const*>(cls + ue::kStructChildren); field && n < kMaxChildren;
+         field = *reinterpret_cast<const uint8_t* const*>(field + ue::kUFieldNext), ++n)
         for (size_t off = kFuncScanBegin; off + 8 <= kFuncScanEnd; off += 8) {
             void* p = *reinterpret_cast<void* const*>(field + off);
             if (std::find(g_light.setterThunks.begin(), g_light.setterThunks.end(), p) != g_light.setterThunks.end())
@@ -886,7 +873,7 @@ bool DeclaresSetterThunk(const uint8_t* cls)
 
 bool IsLightComponent(const void* object)
 {
-    auto* cls = *reinterpret_cast<const uint8_t* const*>(static_cast<const uint8_t*>(object) + kClassPrivate);
+    auto* cls = *reinterpret_cast<const uint8_t* const*>(static_cast<const uint8_t*>(object) + ue::kObjClass);
     if (!cls) return false;
     if (auto* light = static_cast<const uint8_t*>(g_light.lightClass.load(std::memory_order_acquire)))
         return IsChildOf(cls, light);
@@ -897,7 +884,7 @@ bool IsLightComponent(const void* object)
     for (int i = 0; i < t_numNotLight; ++i)
         if (t_notLight[i] == cls) return false;
     int depth = 0;
-    for (auto* c = cls; c && depth < kMaxClassDepth; c = *reinterpret_cast<const uint8_t* const*>(c + kSuperStruct), ++depth)
+    for (auto* c = cls; c && depth < kMaxClassDepth; c = *reinterpret_cast<const uint8_t* const*>(c + ue::kStructSuper), ++depth)
         if (DeclaresSetterThunk(c)) {
             g_light.lightClass.store(const_cast<uint8_t*>(c), std::memory_order_release);
             Log("[atm] light fast path: ULightComponent class at %p", c);
@@ -1060,15 +1047,8 @@ bool FindLightFastPath(const GameModule& game, const uint8_t* postSet)
 // before the layout is verified (a scene component's relative transform at the property tables' offsets, or a light
 // class's fast-path fields among its properties), is compared as in 2.0.0 (this Set only), so no fallback is slower
 // than 2.0.0. The class table (32 entries) reuses its least recently used entry that no fresh copy points to.
-// UE 5.3 as this game is built (FFieldVariant is one pointer: FField 0x30 bytes, FProperty 0x70; the same layout UE4SS
-// reports for the game: FField::Next 0x18, FProperty::ArrayDim 0x30 / ElementSize 0x34 / Offset_Internal 0x44). A wrong
-// layout fails the checks in ReadPropertyList and SentClassFor, and then every byte is compared (no gain, no risk).
-constexpr size_t kChildProperties = 0x50;       // UStruct::ChildProperties (FField*)
-constexpr size_t kFieldClassPtr = 0x08;         // FField::ClassPrivate (FFieldClass*)
-constexpr size_t kFieldNextField = 0x18;        // FField::Next
-constexpr size_t kFieldName = 0x20;             // FField::NamePrivate (FName: ComparisonIndex, Number)
+// UE 5.3 reflection constants not already in opf::ue::*.
 constexpr size_t kFieldClassCastFlags = 0x10;   // FFieldClass::CastFlags
-constexpr size_t kPropArrayDim = 0x30, kPropElementSize = 0x34, kPropOffset = 0x44;  // FProperty
 constexpr size_t kPropertySize = 0x70;
 constexpr size_t kBoolFieldSize = 0x70, kBoolByteOffset = 0x71, kBoolByteMask = 0x72, kBoolFieldMask = 0x73;  // FBoolProperty
 constexpr uint64_t kCastProperty = 0x8000, kCastBoolProperty = 0x20000;  // CASTCLASS_FProperty / CASTCLASS_FBoolProperty
@@ -1108,13 +1088,7 @@ std::atomic<uint64_t> g_sentOutside{0}, g_sentNoCopy{0}, g_sentOtherThread{0}, g
 
 bool SafeRead(const void* p, void* out, size_t n)
 {
-    if (!ReadableRange(p, n)) return false;
-    __try {
-        memcpy(out, p, n);
-        return true;
-    } __except (EXCEPTION_EXECUTE_HANDLER) {
-        return false;
-    }
+    return ReadableRange(p, n) && util::SafeCopyRead(out, p, n);
 }
 
 void SetCompareBits(SentClass& c, int32_t byte, uint8_t bits)
@@ -1133,25 +1107,23 @@ bool ReadPropertyList(SentClass& c)
     for (const uint8_t* s = c.cls; s && structs < kMaxClassDepth; ++structs) {
         std::vector<Prop> own;
         const uint8_t* f = nullptr;
-        if (!SafeRead(s + kChildProperties, &f, 8)) return ListFail("struct not readable");
+        if (!SafeRead(s + ue::kStructChildProperties, &f, 8)) return ListFail("struct not readable");
         for (int n = 0; f; ++n) {
             if (n >= kMaxProperties) return ListFail("too many fields");
             uint8_t field[kPropertySize];
             const uint8_t* fieldClass = nullptr;
             uint64_t cast = 0;
-            if (!SafeRead(f, field, kPropertySize) || !SafeRead(f + kFieldClassPtr, &fieldClass, 8) || !fieldClass ||
+            if (!SafeRead(f, field, kPropertySize) || !SafeRead(f + ue::kFFieldClass, &fieldClass, 8) || !fieldClass ||
                 !SafeRead(fieldClass + kFieldClassCastFlags, &cast, 8))
                 return ListFail("field not readable");
             if (cast & kCastProperty) {
-                int32_t dim, elem, off;
-                memcpy(&dim, field + kPropArrayDim, 4);
-                memcpy(&elem, field + kPropElementSize, 4);
-                memcpy(&off, field + kPropOffset, 4);
-                if (dim < 1 || dim > 1024 || elem < 1 || elem > kMaxObjectSize || off < static_cast<int32_t>(kClassPrivate) + 0x18 ||
+                const int32_t dim = render::Rd<int32_t>(field, ue::kPropArrayDim);
+                const int32_t elem = render::Rd<int32_t>(field, ue::kPropElementSize);
+                const int32_t off = render::Rd<int32_t>(field, ue::kPropOffset);
+                if (dim < 1 || dim > 1024 || elem < 1 || elem > kMaxObjectSize || off < static_cast<int32_t>(ue::kObjClass) + 0x18 ||
                     static_cast<int64_t>(off) + static_cast<int64_t>(elem) * dim > c.size)
                     return ListFail("a property outside the object");
-                Prop p{off, elem * dim, 0, 0xFF, false, 0};
-                memcpy(&p.name, field + kFieldName, 8);
+                Prop p{off, elem * dim, 0, 0xFF, false, render::Rd<uint64_t>(field, ue::kFFieldName)};
                 if (cast & kCastBoolProperty) {
                     uint8_t b[4];
                     if (!SafeRead(f + kBoolFieldSize, b, 4)) return ListFail("bool not readable");
@@ -1164,7 +1136,7 @@ bool ReadPropertyList(SentClass& c)
                 }
                 own.push_back(p);
             }
-            memcpy(&f, field + kFieldNextField, 8);
+            f = render::Rd<const uint8_t*>(field, ue::kFFieldNext);
         }
         // USceneComponent: the struct declaring all three relative transform properties (FVector / FRotator, 24 bytes),
         // found by name (review S4), or, without FName's constructor, as the one 24-byte property at an offset the exe's
@@ -1188,7 +1160,7 @@ bool ReadPropertyList(SentClass& c)
             if (sceneComponent && (k == which[0] || k == which[1] || k == which[2])) continue;
             props.push_back(own[k]);
         }
-        if (!SafeRead(s + kSuperStruct, &s, 8)) return ListFail("base not readable");
+        if (!SafeRead(s + ue::kStructSuper, &s, 8)) return ListFail("base not readable");
     }
     if (props.size() < 4) return ListFail("fewer than 4 properties");
     for (const Prop& p : props) {
@@ -1277,8 +1249,8 @@ void MakeCompare(SentClass& c, const void* object)
 // Game thread: the comparison for this class, made at its first Set (nullptr: no room; that object always rebuilds).
 SentClass* SentClassFor(const void* object, int32_t size)
 {
-    const auto* cls = *reinterpret_cast<const uint8_t* const*>(static_cast<const uint8_t*>(object) + kClassPrivate);
-    const void* first = *reinterpret_cast<const void* const*>(cls + kChildProperties);  // a live object's class: readable
+    const auto* cls = *reinterpret_cast<const uint8_t* const*>(static_cast<const uint8_t*>(object) + ue::kObjClass);
+    const void* first = *reinterpret_cast<const void* const*>(cls + ue::kStructChildProperties);  // a live object's class: readable
     for (int i = 0; i < g_numSentClasses; ++i) {
         SentClass& c = g_sentClasses[i];
         if (c.cls != cls || c.size != size) continue;
@@ -1289,7 +1261,7 @@ SentClass* SentClassFor(const void* object, int32_t size)
         } else if (c.waiting && (g_layoutVerified.load(std::memory_order_relaxed) || g_layoutBad.load(std::memory_order_relaxed))) {
             MakeCompare(c, object);
         }
-        c.us = NowUs();
+        c.us = util::NowUs();
         return &c;
     }
     SentClass* slot = nullptr;
@@ -1298,7 +1270,7 @@ SentClass* SentClassFor(const void* object, int32_t size)
     } else {
         // Full (the Blueprint sun and moons are new classes after each loading screen, review S-B): reuse the least
         // recently used entry that no copy used within kSentStaleUs points to; its other copies are dropped.
-        const uint64_t now = NowUs();
+        const uint64_t now = util::NowUs();
         for (SentClass& c : g_sentClasses) {
             bool fresh = false;
             for (const SentCopy& e : g_sent) fresh = fresh || (e.cls == &c && now - e.us <= kSentStaleUs);
@@ -1316,7 +1288,7 @@ SentClass* SentClassFor(const void* object, int32_t size)
     c.size = size;
     MakeCompare(c, object);
     c.firstField = first;
-    c.us = NowUs();
+    c.us = util::NowUs();
     return &c;
 }
 
@@ -1394,13 +1366,7 @@ SentCopy* NoteRebuild(const void* object, SentClass* c, uint64_t now)
 void ForwardWithCopy(void* object, SentClass* c, void (*call)(void* a, void* o), void* accessor)
 {
     call(accessor, object);
-    if (c->reflected) NoteRebuild(object, c, NowUs());
-}
-
-
-bool CompareWithRebuild()
-{
-    return true;
+    if (c->reflected) NoteRebuild(object, c, util::NowUs());
 }
 
 // The one thread whose Sets are compared with the copies (the first one seen: the game thread); false elsewhere.
@@ -1443,7 +1409,7 @@ bool DecideWithSent(void* object, int32_t size, const uint8_t* pre, bool contest
         if (contested) return false;
         return memcmp(pre, obj, size) == 0 || TryLightFastPath(pre, object, size);
     }
-    const uint64_t now = NowUs();
+    const uint64_t now = util::NowUs();
     SentCopy* s = FindSent(object, c, now);
     if (!s) {
         g_sentNoCopy.fetch_add(1, std::memory_order_relaxed);
@@ -1488,9 +1454,9 @@ thread_local LastSet t_last;
 
 int32_t ObjectSize(const void* object)
 {
-    auto* cls = *reinterpret_cast<uint8_t* const*>(static_cast<const uint8_t*>(object) + kClassPrivate);
+    auto* cls = *reinterpret_cast<uint8_t* const*>(static_cast<const uint8_t*>(object) + ue::kObjClass);
     if (!cls) return 0;
-    const int32_t size = *reinterpret_cast<const int32_t*>(cls + kPropertiesSize);
+    const int32_t size = *reinterpret_cast<const int32_t*>(cls + ue::kStructPropertiesSize);
     return size >= kMinObjectSize && size <= kMaxObjectSize ? size : 0;
 }
 
@@ -1529,11 +1495,8 @@ void SetHook(void* accessor, void** entry, const void* value)
     if (!size) {
         last.unchanged = false;
         g_unsized.fetch_add(1, std::memory_order_relaxed);
-    } else if (CompareWithRebuild()) {
+    } else {
         last.unchanged = DecideWithSent(object, size, last.snapshot.data(), contested);
-    } else {  // lab: the comparison up to 2.0.0 (across this Set only)
-        last.unchanged = !contested &&
-                         (memcmp(last.snapshot.data(), object, size) == 0 || TryLightFastPath(last.snapshot.data(), object, size));
     }
 }
 
@@ -1551,7 +1514,7 @@ void PostSetHook(void* accessor, void* object)
     if (object && g_cloud.hooked && g_cloud.sceneProxy.load(std::memory_order_relaxed) >= 0 && IsLightComponent(object))
         if (const int32_t size = ObjectSize(object)) ForgetCloud(static_cast<const uint8_t*>(object), size);
     // The render state is rebuilt from the object as it is now: that is the copy the next Sets are compared with.
-    if (object && g_enabled.load(std::memory_order_relaxed) && CompareWithRebuild() && OnSentThread())
+    if (object && g_enabled.load(std::memory_order_relaxed) && OnSentThread())
         if (const int32_t size = ObjectSize(object))
             if (SentClass* c = SentClassFor(object, size)) {
                 ForwardWithCopy(object, c, g_originalPostSet, accessor);
@@ -1644,51 +1607,6 @@ void SetAtmosphereDirtyFilterEnabled(bool enabled)
 }
 
 
-// Self-test seams for the comparison with the last rebuild (a fake object; the real hooks need the game).
-bool AtmosphereSentTestSet(void* object, const uint8_t* pre) { return DecideWithSent(object, ObjectSize(object), pre, false); }
-void AtmosphereSentTestPostSet(void* object, void (*postSet)(void* object))
-{
-    const int32_t size = ObjectSize(object);
-    SentClass* c = size ? SentClassFor(object, size) : nullptr;
-    if (!c) return;
-    static void (*s_postSet)(void*) = nullptr;
-    s_postSet = postSet;
-    ForwardWithCopy(object, c, [](void*, void* o) { s_postSet(o); }, nullptr);
-}
-void AtmosphereSentTestAge(uint64_t us)
-{
-    for (SentCopy& e : g_sent)
-        if (e.object) e.us -= us;
-}
-void AtmosphereSentTestInfo(AtmosphereSentInfoOut* out)
-{
-    out->outside = g_sentOutside.load();
-    out->noCopy = g_sentNoCopy.load();
-    out->otherThread = g_sentOtherThread.load();
-    out->classes = g_numSentClasses;
-    out->reflected = g_numSentClasses ? g_sentClasses[g_numSentClasses - 1].reflected : false;
-    out->properties = g_numSentClasses ? g_sentClasses[g_numSentClasses - 1].properties : 0;
-    out->reused = g_sentReused.load();
-    out->oldTest = g_sentOldTest.load();
-    out->noClass = g_sentNoClass.load();
-    out->setChanged = g_sentSetChanged.load();
-    out->layoutVerified = g_layoutVerified.load();
-    out->tables[0] = g_relativeOffsets[0];
-    out->tables[1] = g_relativeOffsets[1];
-    out->tables[2] = g_relativeOffsets[2];
-}
-void AtmosphereSentTestSetThread(DWORD tid) { g_sentThread.store(tid); }
-void AtmosphereSentTestRelative(const uint64_t* names)  // self-test: the relative transform properties' (fake) FNames
-{
-    memcpy(g_relativeNames, names, sizeof g_relativeNames);
-    g_relativeNamesTried = true;
-}
-void AtmosphereSentTestLayout(bool verified) { g_layoutVerified.store(verified); g_layoutBad.store(false); }
-void AtmosphereSentTestRelativeOffsets(const uint32_t* offs)  // self-test: replace the property tables' offsets (fake)
-{
-    for (int i = 0; i < 3; ++i) g_relativeOffsets[i].assign(1, offs[i]);
-}
-
 void SetAtmosphereLightFastPathEnabled(bool enabled)
 {
     if (g_light.enabled.exchange(enabled) != enabled && g_light.ready)
@@ -1701,67 +1619,10 @@ void SetAtmosphereLightCloudPathEnabled(bool enabled)
         Log("[atm] cloud path %s", enabled ? "enabled" : "disabled (cloud value changes rebuild the light)");
 }
 
-bool AtmosphereCloudPathInfo(AtmosphereCloudPathInfoOut* out)
-{
-    if (!g_cloud.ready) return false;
-    out->setter = reinterpret_cast<uint8_t*>(g_cloud.original);
-    out->vtable = g_cloud.vtables[0];
-    out->numVtables = g_cloud.numVtables;
-    out->slot = g_cloud.slot;
-    out->hooked = g_cloud.hooked;
-    out->compSurface = g_cloud.compSurface;
-    out->compScale = g_cloud.compScale;
-    out->proxySurface = g_cloud.proxySurface;
-    out->proxyScale = g_cloud.proxyScale;
-    out->sceneProxy = g_cloud.sceneProxy.load();
-    out->posted = g_cloudPosted.load();
-    out->applied = g_cloudApplied.load();
-    out->late = g_cloudLate.load();
-    out->pending = g_cloudPending.load();
-    out->inStep = g_cloudInStep.load();
-    out->outOfStep = g_cloudOutOfStep.load();
-    out->duringRebuild = g_cloudDuringRebuild.load();
-    out->rebuilt = g_cloudRebuilt.load();
-    out->fields.clear();
-    for (int i = 0; i < g_cloud.numFields; ++i) {
-        const CloudField& f = g_cloud.fields[i];
-        out->fields.push_back({f.name, f.comp, f.size, f.dst, f.target == kInLightInfo});
-    }
-    out->lightInfo = g_cloud.lightInfo;
-    out->component = g_cloud.component;
-    out->notSky = g_cloudNotSky.load();
-    return true;
-}
-
 void SetAtmosphereSkyChoiceSmartEnabled(bool enabled)
 {
     if (g_skyChoiceSmart.exchange(enabled) != enabled)
         Log("[atm] sky light smart choice %s", enabled ? "enabled" : "disabled (stock rebuild while sharing index)");
-}
-
-bool AtmosphereCloudTestPost(const uint8_t* before, const uint8_t* component, int32_t size)
-{
-    return g_cloud.hooked && PostCloud(before, component, size);
-}
-void AtmosphereCloudTestForget(const uint8_t* component, int32_t size) { ForgetCloud(component, size); }
-bool AtmosphereSkyChoiceTest(const uint8_t* component, int32_t size) { return g_cloud.ready && SkyChoiceContested(component, size); }
-int32_t AtmosphereSunIndexOffset() { return g_cloud.sunIndex; }
-void AtmosphereCloudTestAge(uint64_t us)  // self-test: make what waits look older
-{
-    AcquireSRWLockExclusive(&g_cloudLock);
-    for (CloudEntry& c : g_cloudEntries) c.sinceUs -= us;
-    for (RebuildMark& m : g_cloudRebuilding) m.sinceUs -= us;
-    ReleaseSRWLockExclusive(&g_cloudLock);
-}
-
-bool AtmosphereLightFastPathInfo(uint8_t** ucab, int32_t* mobility, std::vector<uint32_t>* fields, size_t* thunks)
-{
-    if (!g_light.ready) return false;
-    *ucab = reinterpret_cast<uint8_t*>(g_light.ucab);
-    *mobility = g_light.mobility;
-    *fields = g_light.fields;
-    *thunks = g_light.setterThunks.size();
-    return true;
 }
 
 void LogAtmosphereStats()
@@ -1799,11 +1660,9 @@ void LogAtmosphereStats()
     lastRebuilt = rebuilt;
     lastDuring = during;
     lastNotSky = notSky;
-    static uint64_t lastOutside = 0, lastNoCopy = 0, lastOtherThread = 0, lastNoClass = 0, lastSetChanged = 0;
+    static uint64_t lastOutside = 0, lastNoCopy = 0, lastOtherThread = 0, lastNoClass = 0, lastSetChanged = 0, lastReused = 0;
     const uint64_t outside = g_sentOutside.load(), noCopy = g_sentNoCopy.load(), otherThread = g_sentOtherThread.load(),
-                   noClass = g_sentNoClass.load(), setChanged = g_sentSetChanged.load();
-    static uint64_t lastReused = 0;
-    const uint64_t reused = g_sentReused.load();
+                   noClass = g_sentNoClass.load(), setChanged = g_sentSetChanged.load(), reused = g_sentReused.load();
     if (reused != lastReused) Log("[atm] compare: %llu class entries reused (least recently used, no copy in use)", reused - lastReused);
     lastReused = reused;
     if (setChanged != lastSetChanged)
@@ -1827,5 +1686,107 @@ void LogAtmosphereStats()
         lastSmartSaved = smartSaved;
     }
 }
+
+#ifdef OPF_SELFTEST
+// Self-test seams for the comparison with the last rebuild, cloud path, and light fast path.
+bool AtmosphereSentTestSet(void* object, const uint8_t* pre) { return DecideWithSent(object, ObjectSize(object), pre, false); }
+void AtmosphereSentTestPostSet(void* object, void (*postSet)(void* object))
+{
+    const int32_t size = ObjectSize(object);
+    SentClass* c = size ? SentClassFor(object, size) : nullptr;
+    if (!c) return;
+    static void (*s_postSet)(void*) = nullptr;
+    s_postSet = postSet;
+    ForwardWithCopy(object, c, [](void*, void* o) { s_postSet(o); }, nullptr);
+}
+void AtmosphereSentTestAge(uint64_t us)
+{
+    for (SentCopy& e : g_sent)
+        if (e.object) e.us -= us;
+}
+void AtmosphereSentTestInfo(AtmosphereSentInfoOut* out)
+{
+    out->outside = g_sentOutside.load();
+    out->noCopy = g_sentNoCopy.load();
+    out->otherThread = g_sentOtherThread.load();
+    out->classes = g_numSentClasses;
+    out->reflected = g_numSentClasses ? g_sentClasses[g_numSentClasses - 1].reflected : false;
+    out->properties = g_numSentClasses ? g_sentClasses[g_numSentClasses - 1].properties : 0;
+    out->reused = g_sentReused.load();
+    out->oldTest = g_sentOldTest.load();
+    out->noClass = g_sentNoClass.load();
+    out->setChanged = g_sentSetChanged.load();
+    out->layoutVerified = g_layoutVerified.load();
+    for (int i = 0; i < 3; ++i) out->tables[i] = g_relativeOffsets[i];
+}
+void AtmosphereSentTestSetThread(DWORD tid) { g_sentThread.store(tid); }
+void AtmosphereSentTestRelative(const uint64_t* names)
+{
+    memcpy(g_relativeNames, names, sizeof g_relativeNames);
+    g_relativeNamesTried = true;
+}
+void AtmosphereSentTestLayout(bool verified) { g_layoutVerified.store(verified); g_layoutBad.store(false); }
+void AtmosphereSentTestRelativeOffsets(const uint32_t* offs)
+{
+    for (int i = 0; i < 3; ++i) g_relativeOffsets[i].assign(1, offs[i]);
+}
+
+bool AtmosphereCloudPathInfo(AtmosphereCloudPathInfoOut* out)
+{
+    if (!g_cloud.ready) return false;
+    out->setter = reinterpret_cast<uint8_t*>(g_cloud.original);
+    out->vtable = g_cloud.vtables[0];
+    out->numVtables = g_cloud.numVtables;
+    out->slot = g_cloud.slot;
+    out->hooked = g_cloud.hooked;
+    out->compSurface = g_cloud.compSurface;
+    out->compScale = g_cloud.compScale;
+    out->proxySurface = g_cloud.proxySurface;
+    out->proxyScale = g_cloud.proxyScale;
+    out->sceneProxy = g_cloud.sceneProxy.load();
+    out->posted = g_cloudPosted.load();
+    out->applied = g_cloudApplied.load();
+    out->late = g_cloudLate.load();
+    out->pending = g_cloudPending.load();
+    out->inStep = g_cloudInStep.load();
+    out->outOfStep = g_cloudOutOfStep.load();
+    out->duringRebuild = g_cloudDuringRebuild.load();
+    out->rebuilt = g_cloudRebuilt.load();
+    out->fields.clear();
+    for (int i = 0; i < g_cloud.numFields; ++i) {
+        const CloudField& f = g_cloud.fields[i];
+        out->fields.push_back({f.name, f.comp, f.size, f.dst, f.target == kInLightInfo});
+    }
+    out->lightInfo = g_cloud.lightInfo;
+    out->component = g_cloud.component;
+    out->notSky = g_cloudNotSky.load();
+    return true;
+}
+
+bool AtmosphereCloudTestPost(const uint8_t* before, const uint8_t* component, int32_t size)
+{
+    return g_cloud.hooked && PostCloud(before, component, size);
+}
+void AtmosphereCloudTestForget(const uint8_t* component, int32_t size) { ForgetCloud(component, size); }
+bool AtmosphereSkyChoiceTest(const uint8_t* component, int32_t size) { return g_cloud.ready && SkyChoiceContested(component, size); }
+int32_t AtmosphereSunIndexOffset() { return g_cloud.sunIndex; }
+void AtmosphereCloudTestAge(uint64_t us)
+{
+    AcquireSRWLockExclusive(&g_cloudLock);
+    for (CloudEntry& c : g_cloudEntries) c.sinceUs -= us;
+    for (RebuildMark& m : g_cloudRebuilding) m.sinceUs -= us;
+    ReleaseSRWLockExclusive(&g_cloudLock);
+}
+
+bool AtmosphereLightFastPathInfo(uint8_t** ucab, int32_t* mobility, std::vector<uint32_t>* fields, size_t* thunks)
+{
+    if (!g_light.ready) return false;
+    *ucab = reinterpret_cast<uint8_t*>(g_light.ucab);
+    *mobility = g_light.mobility;
+    *fields = g_light.fields;
+    *thunks = g_light.setterThunks.size();
+    return true;
+}
+#endif
 
 }  // namespace opf

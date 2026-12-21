@@ -22,6 +22,7 @@
 // Highlights, the peak, the black floor and the UI's own levels stay the game's. Frame generation sees the corrected
 // scene (the correction is in the tone curve, before the UI and before DLSS / FSR frame generation). Live (ini).
 #include "common.h"
+#include "render_common.h"
 
 #include <atomic>
 #include <cmath>
@@ -266,19 +267,19 @@ bool FindHdrGamma(HdrGammaInfoOut* out)
 {
     const GameModule& game = Game();
     if (out) *out = HdrGammaInfoOut{};
-    const auto getters = FindAll(game.text, ParsePattern(kGetter));
-    const auto builders = FindAll(game.text, ParsePattern(kBuilder));
-    if (getters.size() != 1) return false;
-    uint8_t* const block = RipTarget(getters[0] + kGetterLoads[0], 3, 7);
+    uint8_t* const getter = pat::FindUnique(game.text, kGetter);
+    uint8_t* const builder = pat::FindUnique(game.text, kBuilder);
+    if (!getter) return false;
+    uint8_t* const block = RipTarget(getter + kGetterLoads[0], 3, 7);
     for (int i = 1; i < 5; ++i)
-        if (RipTarget(getters[0] + kGetterLoads[i], 3, 7) != block + 0x10 * i) return false;
+        if (RipTarget(getter + kGetterLoads[i], 3, 7) != block + 0x10 * i) return false;
     if (!game.data.Contains(block) || !game.data.Contains(block + 0x4F) || (reinterpret_cast<uintptr_t>(block) & 15)) return false;
     if (out) {
-        out->getter = getters[0];
+        out->getter = getter;
         out->block = block;
-        out->builder = builders.size() == 1 ? builders[0] : nullptr;
+        out->builder = builder;
     }
-    return builders.size() == 1;
+    return builder != nullptr;
 }
 
 bool InstallHdrGamma()
@@ -376,6 +377,7 @@ void HdrGammaMonitorTick()
     if (g_reqFactor == factor && memcmp(g_reqStock, stock, sizeof stock) == 0) g_pending = false;
 }
 
+#ifdef OPF_SELFTEST
 bool HdrGammaSelfFit(const float* block, double factor, double* worst, float* out)
 {
     if (!Valid(block)) return false;
@@ -386,6 +388,7 @@ bool HdrGammaSelfFit(const float* block, double factor, double* worst, float* ou
 }
 
 double HdrGammaEval(const float* block, double x) { return Eval(FromBlock(block), x); }
+#endif
 
 void LogHdrGammaStats()
 {

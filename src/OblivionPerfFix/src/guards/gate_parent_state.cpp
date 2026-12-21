@@ -35,8 +35,7 @@
 // chain members, cached by the last full pass (2-3 references, no extra-data reads), so a break written outside SetDisabled
 // cannot reveal or discover it in between (rev-s113fix S3-2); the full chain walk (2-3 extra-data reads per gate marker)
 // runs when SetDisabled saw a relevant call, for a gate marker not yet cached, or once a second.
-#include "common.h"
-#include "rollback_safe.h"
+#include "guard_common.h"
 
 #include <atomic>
 #include <cstring>
@@ -178,8 +177,9 @@ struct Budget {
 constexpr int kBudgets = 16;
 Budget g_budget[kBudgets] = {};
 uint64_t (*g_now)() = &GetTickCount64;
+#ifdef OPF_SELFTEST
 int g_testOt = 0;  // self-test: 1 = counts as the OblivionThread, 2 = does not
-thread_local int t_ot = -1;
+#endif
 
 uint32_t Flags(const uint8_t* ref) { return *reinterpret_cast<const uint32_t*>(ref + kFlagsOff); }
 bool Disabled(const uint8_t* ref) { return (Flags(ref) & kDisabledFlag) != 0; }
@@ -396,18 +396,10 @@ bool MarkerSkip(uint8_t* ref, const uint8_t* data)
 
 bool OnOt()
 {
+#ifdef OPF_SELFTEST
     if (g_testOt) return g_testOt == 1;
-    if (t_ot >= 0) return t_ot == 1;
-    using DescFn = HRESULT(WINAPI*)(HANDLE, PWSTR*);
-    static const auto desc = reinterpret_cast<DescFn>(GetProcAddress(GetModuleHandleW(L"kernel32.dll"), "GetThreadDescription"));
-    PWSTR name = nullptr;
-    int ot = 0;
-    if (desc && SUCCEEDED(desc(GetCurrentThread(), &name)) && name) {
-        ot = wcscmp(name, L"OblivionThread") == 0 ? 1 : 0;
-        LocalFree(name);
-    }
-    t_ot = ot;
-    return ot == 1;
+#endif
+    return guard::IsOblivionThread();
 }
 
 // "exe+0x1234 <- exe+0x5678 ..." for the newest note about ref (empty if none)
@@ -654,15 +646,11 @@ bool InstallGateParentStateFix(bool beforeGameCode)
     // stubs: [0] jmp [rip] -> SetDisabledHook (16 bytes), [16] the loop stub, [144] its unwind info, [160] its RUNTIME_FUNCTION
     uint8_t* const stubs = AllocNearGame(256);
     if (!stubs) return Fail("no memory near the game's code");
-    const int64_t relSet = stubs - (d.setDisabled + 5), relLoop = stubs + kLoopStubAt - (d.loopTest + 5);
-    if (relSet != static_cast<int32_t>(relSet) || relLoop != static_cast<int32_t>(relLoop)) {
+    if (!util::FitsRel32(d.setDisabled + 5, stubs) || !util::FitsRel32(d.loopTest + 5, stubs + kLoopStubAt)) {
         FreeOwnCode(stubs);
         return Fail("stub out of reach");
     }
-    const uint8_t jmp[6] = {0xFF, 0x25, 0, 0, 0, 0};
-    void* const setHook = reinterpret_cast<void*>(&SetDisabledHook);
-    memcpy(stubs, jmp, sizeof jmp);
-    memcpy(stubs + 6, &setHook, sizeof setHook);
+    x64::Emitter(stubs, kLoopStubAt).jmpAbs(reinterpret_cast<const void*>(&SetDisabledHook));
     const size_t loopLen = BuildLoopStub(stubs + kLoopStubAt, reinterpret_cast<void*>(&MarkerSkip));
     static_assert(kLoopStubAt + kLoopCodeLen + 8 <= kUnwindAt && kUnwindAt + sizeof kLoopUnwind <= kTableAt &&
                   kTableAt + sizeof(RUNTIME_FUNCTION) <= 256, "stub block layout");
@@ -678,11 +666,9 @@ bool InstallGateParentStateFix(bool beforeGameCode)
     s.disable = reinterpret_cast<RefFn>(d.disable);
     s.hudOriginal = reinterpret_cast<HudFn>(d.hud);
     uint8_t setPatch[5]{0xE9};
-    const int32_t s32 = static_cast<int32_t>(relSet);
-    memcpy(setPatch + 1, &s32, 4);
+    guard::EncodeRel32(setPatch + 1, d.setDisabled + 5, stubs);
     uint8_t loopPatch[kLoopTestLen]{0xE8, 0, 0, 0, 0, 0x0F, 0x1F, 0x80, 0, 0, 0, 0};  // call stub; 7-byte nop
-    const int32_t l32 = static_cast<int32_t>(relLoop);
-    memcpy(loopPatch + 1, &l32, 4);
+    guard::EncodeRel32(loopPatch + 1, d.loopTest + 5, stubs + kLoopStubAt);
     bool unwindAddFailed = false;
     const rollback::RollbackOutcome outcome = PatchGateParentSites(
         d.setDisabled, setPatch, d.loopTest, loopPatch, d.hudSlot, reinterpret_cast<void*>(&HudHook),
@@ -743,6 +729,7 @@ void LogGateParentStateStats()
         static_cast<unsigned long long>(g_enableUnderDisabled.load()), static_cast<unsigned long long>(g));
 }
 
+#ifdef OPF_SELFTEST
 uint64_t GateParentStateGivenUp() { return g_givenUp.load(); }
 
 bool GateParentStateState(GateParentStateInfo* out, uint64_t* corrected, uint64_t* heldBack)
@@ -836,5 +823,6 @@ rollback::RollbackOutcome GateParentStateTestRollback(uint8_t* setDisabled, cons
     s.hudOriginal = prevHud;
     return out;
 }
+#endif  // OPF_SELFTEST
 
 }  // namespace opf

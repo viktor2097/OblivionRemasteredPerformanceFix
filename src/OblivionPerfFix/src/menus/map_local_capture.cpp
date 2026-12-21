@@ -109,6 +109,7 @@
 // (nothing installed), 1 = on; installed at start-up if on, then live (a pending pair still runs at the next read after a
 // live switch to 0). MapLocalCaptureOnce: the same hooks, installed if either key is on at the start, then live.
 #include "common.h"
+#include "menu_ue_common.h"
 #include "rollback_safe.h"
 
 #include <atomic>
@@ -126,13 +127,11 @@ uint64_t NpcPacingNowUs();  // npc_pacing.cpp
 
 namespace {
 
-// ---- UE 5.3 layouts (as guards/switch_look_restore.cpp; checked on the stuckfx dump) ----
-constexpr size_t kObjIndex = 0x0C, kObjClass = 0x10, kObjName = 0x18, kObjOuter = 0x20;
-constexpr size_t kStructSuper = 0x40, kStructProps = 0x50, kStructScript = 0x60;
-constexpr size_t kFieldClass = 0x08, kFieldNext = 0x18, kFieldName = 0x20, kPropOffset = 0x44;
+// ---- UE 5.3 layouts (shared constants in ue_reflect.h / menu_ue_common.h) ----
+constexpr size_t kObjIndex = 0x0C, kObjClass = ue::kObjClass, kObjName = ue::kObjName, kObjOuter = ue::kObjOuter;
+constexpr size_t kStructSuper = ue::kStructSuper, kStructProps = ue::kStructChildProperties, kStructScript = 0x60;
+constexpr size_t kFieldClass = ue::kFFieldClass, kFieldNext = ue::kFFieldNext, kFieldName = ue::kFFieldName, kPropOffset = ue::kPropOffset;
 constexpr size_t kFrameNode = 0x10, kFrameObject = 0x18, kFrameCode = 0x20;
-constexpr size_t kArrayChunks = 0x10, kArrayNum = 0x24, kItemSize = 24, kItemFlags = 8;
-constexpr int32_t kItemDead = (1 << 21) | (1 << 28) | (1 << 29);  // EInternalObjectFlags Garbage, Unreachable, PendingKill
 // ULocalMapManager (TriggerLocalMapMode / QuitLocalMapMode, build 19115871): depth component +0xD0, base-colour component
 // +0xD8, ortho width +0xE8, registered map components TArray +0xF0 (data) / +0xF8 (count), the pawn +0x108 (-> root
 // component +0x1A0 -> location +0x280, three doubles)
@@ -223,13 +222,8 @@ constexpr const char* kReadNames[5] = {"LoadSecondPassRenderTarget", "LoadSceneD
                                        "GetSceneDepthRenderTarget", "GetBaseColorRenderTarget"};
 constexpr int kReads = 5;
 
-struct NameId {
-    uint32_t index = 0, number = 0;
-    bool operator==(const NameId& o) const { return index == o.index && number == o.number; }
-    bool operator!=(const NameId& o) const { return !(*this == o); }
-    bool valid() const { return index != 0; }
-};
-using FNameFn = NameId* (*)(NameId* out, const wchar_t* name, int findType);
+using ue::NameId;
+using FNameFn = menu_ue::FNameCtorFn;
 using ExecFn = void (*)(uint8_t* context, uint8_t* stack, void* result);
 using MgrFn = void (*)(uint8_t* mgr);
 
@@ -307,8 +301,13 @@ std::atomic<int> g_redraw{0};        // ... the outlines drawn too early are to 
 std::atomic<bool> g_pending{false};  // a capture was skipped and no full pair ran since (game thread writes; reads may poll)
 std::atomic<bool> g_owed{false};     // MapLocalCaptureOnce: the activation pair's depth picture is still to be taken
 std::atomic<uint32_t> g_gt{0};       // the game thread (Thread())
+#ifdef OPF_SELFTEST
 bool g_testing = false;
 bool g_testFrozen = true;  // self-test: the menu holds the game
+inline bool IsTesting() { return g_testing; }
+#else
+inline bool IsTesting() { return false; }
+#endif
 constexpr uint64_t kSwitchMs = 2000;  // our pair at the switch's read and the BP's switch pair two ticks later
 
 struct Stats {
@@ -324,33 +323,10 @@ std::atomic<int> g_onceUnknown{0}, g_onceNoPage{0}, g_onceNoMgr{0}, g_onceInitUn
 int g_events = 0;  // one line per decision, the first 300 of a session (one or two per map open)
 constexpr const char* kBlockName[4] = {"activation", "switch to the local page", "switch to the world page", "map page set-up"};
 
-template <class T> bool Rd(const void* p, T* v)
-{
-    if (!p) return false;
-    __try {
-        memcpy(v, p, sizeof(T));
-        return true;
-    } __except (EXCEPTION_EXECUTE_HANDLER) {
-        return false;
-    }
-}
-uint8_t* Ptr(const void* p, size_t off)
-{
-    uint8_t* v = nullptr;
-    return p && Rd(static_cast<const uint8_t*>(p) + off, &v) ? v : nullptr;
-}
-NameId NameOf(const void* obj)
-{
-    NameId n;
-    if (obj) Rd(static_cast<const uint8_t*>(obj) + kObjName, &n);
-    return n;
-}
-NameId Lookup(const wchar_t* text)
-{
-    NameId n;
-    if (g.fname) g.fname(&n, text, 0);  // FNAME_Find: none until the name exists
-    return n;
-}
+template <class T> bool Rd(const void* p, T* v) { return util::SafeRead(p, *v); }
+uint8_t* Ptr(const void* p, size_t off) { return util::SafeReadPtr(p, static_cast<ptrdiff_t>(off)); }
+NameId NameOf(const void* obj) { return ue::NameOf(obj); }
+NameId Lookup(const wchar_t* text) { return menu_ue::LookupFName(g.fname, text); }
 bool ResolveNames()
 {
     if (g.namesOk) return true;
@@ -377,66 +353,39 @@ bool ResolveInitNames()
     g.initNamesOk = g.pageCls.valid() && g.initMap.valid() && g.initName.valid();
     return g.initNamesOk;
 }
-const uint8_t* ClassNamed(const uint8_t* cls, const NameId& name)
-{
-    for (int depth = 0; cls && depth < 24; ++depth) {
-        if (NameOf(cls) == name) return cls;
-        cls = Ptr(cls, kStructSuper);
-    }
-    return nullptr;
-}
+bool ClassNamed(const uint8_t* cls, const NameId& name) { return ue::FindSuperById(cls, name, 24) != nullptr; }
 // An object property of the class chain by name: its offset, or 0
 uint32_t ObjectPropOffset(const uint8_t* cls, const NameId& name)
 {
-    for (int depth = 0; cls && depth < 24; ++depth, cls = Ptr(cls, kStructSuper)) {
-        const uint8_t* f = Ptr(cls, kStructProps);
-        for (int k = 0; f && k < 4096; ++k, f = Ptr(f, kFieldNext)) {
-            NameId n;
-            if (!Rd(f + kFieldName, &n) || n != name) continue;
-            NameId fc;
-            const uint8_t* const fcls = Ptr(f, kFieldClass);
-            int32_t off = -1;
-            if (!fcls || !Rd(fcls, &fc) || fc != g.objProp || !Rd(f + kPropOffset, &off) || off <= 0 || off >= 0x4000) return 0;
-            return static_cast<uint32_t>(off);
-        }
-    }
-    return 0;
+    const uint8_t* const f = ue::FindPropertyById(cls, name, /*walkSuper=*/true, 24);
+    if (!f) return 0;
+    NameId fc;
+    const uint8_t* const fcls = Ptr(f, kFieldClass);
+    int32_t off = -1;
+    if (!fcls || !Rd(fcls, &fc) || fc != g.objProp || !Rd(f + kPropOffset, &off) || off <= 0 || off >= 0x4000) return 0;
+    return static_cast<uint32_t>(off);
 }
 // Any property of the class chain by name: its offset, or 0
 uint32_t PropOffset(const uint8_t* cls, const NameId& name)
 {
-    for (int depth = 0; name.valid() && cls && depth < 24; ++depth, cls = Ptr(cls, kStructSuper)) {
-        const uint8_t* f = Ptr(cls, kStructProps);
-        for (int k = 0; f && k < 4096; ++k, f = Ptr(f, kFieldNext)) {
-            NameId n;
-            int32_t off = -1;
-            if (!Rd(f + kFieldName, &n) || n != name) continue;
-            return Rd(f + kPropOffset, &off) && off > 0 && off < 0x4000 ? static_cast<uint32_t>(off) : 0;
-        }
-    }
-    return 0;
+    const int32_t off = ue::PropOffset(cls, name, /*expectedElemSize=*/-1, /*walkSuper=*/true, 0x4000);
+    return off > 0 ? static_cast<uint32_t>(off) : 0;
 }
 // A weak pointer's object, if it is alive
 uint8_t* WeakObject(int32_t index, int32_t serial)
 {
-    int32_t num = 0, flags = 0, has = 0;
-    if (!g.objArray || index < 0 || !Rd(g.objArray + kArrayNum, &num) || index >= num) return nullptr;
-    uint8_t* const chunk = Ptr(Ptr(g.objArray, kArrayChunks), static_cast<size_t>(index >> 16) * 8);
-    const uint8_t* const item = chunk ? chunk + kItemSize * (index & 0xFFFF) : nullptr;
-    return item && Rd(item + 16, &has) && has == serial && Rd(item + kItemFlags, &flags) && !(flags & kItemDead) ? Ptr(item, 0) : nullptr;
+    const uint8_t* const item = menu_ue::ObjItem(g.objArray, index);
+    int32_t flags = 0, has = 0;
+    return item && Rd(item + menu_ue::kItemSerial, &has) && has == serial &&
+           Rd(item + menu_ue::kItemFlags, &flags) && !(flags & menu_ue::kItemDead) ? Ptr(item, 0) : nullptr;
 }
 bool ItemAlive(const uint8_t* p)
 {
-    if (!g.objArray) return g_testing;  // no GUObjectArray: never trusted outside the self-test
-    int32_t index = -1, num = 0, flags = 0;
-    uint8_t* const* chunks = nullptr;
-    uint8_t* chunk = nullptr;
-    uint8_t* obj = nullptr;
-    if (!Rd(p + kObjIndex, &index) || index < 0 || !Rd(g.objArray + kArrayNum, &num) || index >= num ||
-        !Rd(g.objArray + kArrayChunks, &chunks) || !chunks || !Rd(chunks + (index >> 16), &chunk) || !chunk)
-        return false;
-    const uint8_t* const item = chunk + kItemSize * (index & 0xFFFF);
-    return Rd(item, &obj) && obj == p && Rd(item + kItemFlags, &flags) && !(flags & kItemDead);
+    if (!g.objArray) return IsTesting();  // no GUObjectArray: never trusted outside the self-test
+    int32_t index = -1, flags = 0;
+    if (!Rd(p + kObjIndex, &index)) return false;
+    const uint8_t* const item = menu_ue::ObjItem(g.objArray, index);
+    return item && Ptr(item, 0) == p && Rd(item + menu_ue::kItemFlags, &flags) && !(flags & menu_ue::kItemDead);
 }
 
 // ---- the manager ----
@@ -508,7 +457,7 @@ bool OnceOn(int bit)
     uint64_t n;
     if ((g_once.load(std::memory_order_relaxed) & bit) == 0) return false;
     if (g.water && g.water(&n)) return true;
-    if (!g_testing && !g_onceNoWater.exchange(1))
+    if (!IsTesting() && !g_onceNoWater.exchange(1))
         Log("[mapcap] MapLocalCaptureOnce does nothing in this session: water updates cannot be told without WaterInfoSkip's step (its key was "
             "0 when the game started, or the step was not found): the map's pictures are taken as in the game");
     return false;
@@ -601,7 +550,7 @@ void RunPair(uint8_t* mgr)
     g_st.insideMissing.fetch_add(static_cast<uint64_t>(missing), std::memory_order_relaxed);
     const bool more = g.again < kAgainMax;
     if (more) ++g.again, g_pending.store(true, std::memory_order_relaxed);  // the next read takes the pair once more
-    if (g_events < 300 && !g_testing)
+    if (g_events < 300 && !IsTesting())
         ++g_events, Log("[mapcap] interior set-up: %d of %d pieces are missing in the pair's pictures, their shaders are not there yet%s%s%s", missing,
                         static_cast<int>(g_pieces.size()), more ? "; once more at the next outline pass" : "", askNote ? "; the last after-fade ask: " : "",
                         askNote ? g_lastAsk : "");
@@ -619,7 +568,7 @@ bool RunOwedDepth(uint8_t* mgr)  // false: not taken (lab fault 6), so it counts
 std::atomic<int> g_diag{0};
 void Diag(const char* what, const uint8_t* obj, const uint8_t* node, const uint8_t* code, const NameId& wantCls, const NameId& wantNode)
 {
-    if (g_testing || g_diag.fetch_add(1) >= 8) return;
+    if (IsTesting() || g_diag.fetch_add(1) >= 8) return;
     const uint8_t* const cls = Ptr(obj, kObjClass);
     const uint8_t* const script = Ptr(node, kStructScript);
     int32_t num = -1;
@@ -637,7 +586,7 @@ int BlockOf(uint8_t* stack, bool trig, uint8_t** menu)
     const uint8_t* const node = Ptr(stack, kFrameNode);
     const uint8_t* const code = Ptr(stack, kFrameCode);
     if (!obj || !node || !code || !ResolveNames()) {
-        if (!g_testing && g_diag.fetch_add(1) < 8)
+        if (!IsTesting() && g_diag.fetch_add(1) < 8)
             Log("[mapcap] a %s call not identified: frame object %p node %p code %p, names %s", trig ? "Trigger" : "Quit", obj, node, code,
                 g.namesOk ? "found" : "not found");
         return -1;
@@ -658,7 +607,7 @@ int BlockOf(uint8_t* stack, bool trig, uint8_t** menu)
     const uint8_t* fn = nullptr;
     if (!Rd(code, &b0) || !Rd(code - 9, &b9) || !Rd(code - 8, &fn) || b0 != kExEndParms || b9 != kExFinalFunction ||
         NameOf(fn) != (trig ? g.trigName : g.quitName)) {
-        if (!g_testing && g_diag.fetch_add(1) < 8)
+        if (!IsTesting() && g_diag.fetch_add(1) < 8)
             Log("[mapcap] a map menu %s call at +%d: bytes %02X .. %02X, function name %u (want %u): passed through", trig ? "Trigger" : "Quit",
                 off, b9, b0, NameOf(fn).index, (trig ? g.trigName : g.quitName).index);
         return -1;
@@ -689,6 +638,7 @@ int PageOf(uint8_t* menu, bool isPage = false)
     if (!vm || !ItemAlive(vm) || !ClassNamed(Ptr(vm, kObjClass), g.vmCls) || !Rd(vm + g.s.pageOff, &page) || page > 1) return -1;
     return page;
 }
+#ifdef OPF_SELFTEST
 void Finish(uint8_t* stack)
 {
     // P_FINISH of a function with no parameters: Stack.Code += !!Stack.Code (what the game's thunk does first)
@@ -698,13 +648,14 @@ void Finish(uint8_t* stack)
         memcpy(stack + kFrameCode, &code, 8);
     }
 }
+#endif
 // 1 = the game thread, 0 = another thread, -1 = not known yet. The game thread is NpcCreationPacing's when it knows it, else
 // the thread of the first identified map-menu call (the Blueprint VM runs on the game thread; Latch). Only an identified call
 // may latch, so a first call from another thread (a mod's async loop) cannot turn the key off for the session.
 int Thread()
 {
     const uint32_t t = GetCurrentThreadId();
-    if (!g_testing && NpcPacingOnGameThread()) {
+    if (!IsTesting() && NpcPacingOnGameThread()) {
         g_gt.store(t, std::memory_order_relaxed);
         return 1;
     }
@@ -750,7 +701,7 @@ void Skipped(int blk)
 {
     g_pending.store(true, std::memory_order_relaxed);
     g.readRunMgr = nullptr;
-    if (g_events < 300 && !g_testing) ++g_events, Log("[mapcap] capture skipped, components placed (world page, %s): pending", kBlockName[blk]);
+    if (g_events < 300 && !IsTesting()) ++g_events, Log("[mapcap] capture skipped, components placed (world page, %s): pending", kBlockName[blk]);
 }
 
 // MapLocalCaptureStep settles what MapLocalCaptureOnce left out: nothing is left out unless it runs every frame (MapPopupSpread on)
@@ -800,7 +751,7 @@ void TrigExec(uint8_t* ctx, uint8_t* stack, void* result)
                 g_st.onceWaterOpen.fetch_add(1, std::memory_order_relaxed);
                 g.piecesMgr = nullptr;
                 NoteRan();
-                if (g_events < 300 && !g_testing) ++g_events, Log("[mapcap] activation on the local page: water work ran in the capture, both pictures taken");
+                if (g_events < 300 && !IsTesting()) ++g_events, Log("[mapcap] activation on the local page: water work ran in the capture, both pictures taken");
                 return;
             }
             g_st.onceOwed.fetch_add(1, std::memory_order_relaxed);
@@ -808,7 +759,7 @@ void TrigExec(uint8_t* ctx, uint8_t* stack, void* result)
             NoteRan();
             g_owed.store(true, std::memory_order_relaxed);
             g.owedAt = g.frame;
-            if (g_events < 300 && !g_testing) ++g_events, Log("[mapcap] activation on the local page: the colour picture taken, the depth picture follows");
+            if (g_events < 300 && !IsTesting()) ++g_events, Log("[mapcap] activation on the local page: the colour picture taken, the depth picture follows");
             return;
         } else if (!lazy) {  // MapLocalCaptureOnce alone: every other pair as in the game
         } else if (blk != 1 && page == kPageWorld) {
@@ -821,7 +772,7 @@ void TrigExec(uint8_t* ctx, uint8_t* stack, void* result)
             g.readRunMgr = nullptr;
             PlaceOnly([&] { g.origTrig(ctx, stack, result); });
             g_st.skipSwitch.fetch_add(1, std::memory_order_relaxed);
-            if (g_events < 300 && !g_testing) ++g_events, Log("[mapcap] switch capture skipped, components placed: our pair ran at the read");
+            if (g_events < 300 && !IsTesting()) ++g_events, Log("[mapcap] switch capture skipped, components placed: our pair ran at the read");
             return;
         }
     }
@@ -839,7 +790,7 @@ uint8_t* InitPageOf(uint8_t* stack)
     const uint8_t* const node = Ptr(stack, kFrameNode);
     const uint8_t* const code = Ptr(stack, kFrameCode);
     if (!obj || !node || !code || !ResolveInitNames()) {
-        if (!g_testing && g_diag.fetch_add(1) < 8)
+        if (!IsTesting() && g_diag.fetch_add(1) < 8)
             Log("[mapcap] a map page set-up call not identified: frame object %p node %p code %p, names %s", obj, node, code,
                 g.initNamesOk ? "found" : "not found");
         return nullptr;
@@ -861,7 +812,7 @@ uint8_t* InitPageOf(uint8_t* stack)
     const uint8_t* fn = nullptr;
     if (!Rd(code, &b0) || !Rd(code - 9, &b9) || !Rd(code - 8, &fn) || !Rd(code + 9, &e) || b0 != kExLocalVariable ||
         b9 != kExFinalFunction || e != kExEndParms || NameOf(fn) != g.initName) {
-        if (!g_testing && g_diag.fetch_add(1) < 8)
+        if (!IsTesting() && g_diag.fetch_add(1) < 8)
             Log("[mapcap] a map page set-up call: bytes %02X %02X .. %02X, function name %u (want %u): passed through", b9, b0, e,
                 NameOf(fn).index, g.initName.index);
         return nullptr;
@@ -947,7 +898,7 @@ int ListWithoutWater(const uint8_t* mgr, int* count, int* other)
             const uint8_t* const owner = Ptr(Ptr(p, kObjOuter), kObjClass);
             for (int k = 0; k < kWaterN; ++k)
                 if (water[k].valid() && ((pc != lastCls && ClassNamed(pc, water[k])) || (owner != lastOwner && ClassNamed(owner, water[k])))) return 0;
-            if (pc != lastCls) isMesh = ClassNamed(pc, mesh) != nullptr;
+            if (pc != lastCls) isMesh = ClassNamed(pc, mesh);
             if (at == kMgrDepth && !isMesh) ++*other;
             lastCls = pc, lastOwner = owner;
         }
@@ -989,7 +940,7 @@ bool ModeIs(const uint8_t* mgr, uint8_t want)
 void InsideOff(const char* why)
 {
     g.insideOff = true;
-    if (!g_testing) Log("[mapcap] MapLocalCaptureInsideLater off for this session: %s; the map's pictures are taken as in the game", why);
+    if (!IsTesting()) Log("[mapcap] MapLocalCaptureInsideLater off for this session: %s; the map's pictures are taken as in the game", why);
 }
 // A set-up pair of an open on the local page in an interior: the game's Trigger without its material swap and its two captures (the
 // components are placed as in the game), the pair is taken at this frame's end. false = not this one: as in the game
@@ -999,7 +950,7 @@ bool MovePair(uint8_t* mgr)
     if (g.insideOff || !g.inRun || !g.now || !g.edgeAt || g.now() - g.edgeAt > 1000) return false;
     if (!g.moved) {  // the second pair of the same frame: the same place
         if (!g.water || !g.water(&n)) {
-            if (!g_testing && !g_onceNoWater.exchange(1)) Log("[mapcap] MapLocalCaptureInsideLater does nothing in this session: water updates cannot be told without WaterInfoSkip's step");
+            if (!IsTesting() && !g_onceNoWater.exchange(1)) Log("[mapcap] MapLocalCaptureInsideLater does nothing in this session: water updates cannot be told without WaterInfoSkip's step");
             return false;
         }
         const int in = InteriorPlace(mgr);
@@ -1009,23 +960,23 @@ bool MovePair(uint8_t* mgr)
         }
         if (!g.opening || !g.opening()) {  // a tab inside an open menu: its page is in view already and draws its outlines only once
             g_st.insideTab.fetch_add(1, std::memory_order_relaxed);
-            if (g_events < 300 && !g_testing) ++g_events, Log("[mapcap] interior, the set-up pair as in the game: the map page was not made by the map key's opening (a tab?)");
+            if (g_events < 300 && !IsTesting()) ++g_events, Log("[mapcap] interior, the set-up pair as in the game: the map page was not made by the map key's opening (a tab?)");
             return false;
         }
         int count = 0, other = 0;
         const int dry = ListWithoutWater(mgr, &count, &other);
         if (dry != 1) {
             (dry ? g_st.insideStock : g_st.insideWater).fetch_add(1, std::memory_order_relaxed);
-            if (g_events < 300 && !g_testing) ++g_events, Log("[mapcap] interior, the set-up pair as in the game: %s", dry ? "the list of what the picture draws was not readable" : "water is in the picture");
+            if (g_events < 300 && !IsTesting()) ++g_events, Log("[mapcap] interior, the set-up pair as in the game: %s", dry ? "the list of what the picture draws was not readable" : "water is in the picture");
             return false;
         }
         if (!ReadPieces(mgr)) {
             g_st.insideStock.fetch_add(1, std::memory_order_relaxed);
-            if (g_events < 300 && !g_testing) ++g_events, Log("[mapcap] interior, the set-up pair as in the game: the map pieces were not readable");
+            if (g_events < 300 && !IsTesting()) ++g_events, Log("[mapcap] interior, the set-up pair as in the game: the map pieces were not readable");
             return false;
         }
         if (other) g_st.insideOther.fetch_add(1, std::memory_order_relaxed);
-        if (g_events < 300 && !g_testing) ++g_events, Log("[mapcap] interior set-up: both pairs' material swap and captures left out, one pair at the frame's end (%d meshes in the picture, %d of other kinds, %d not drawn in the world yet)", count, other, g.bare);
+        if (g_events < 300 && !IsTesting()) ++g_events, Log("[mapcap] interior set-up: both pairs' material swap and captures left out, one pair at the frame's end (%d meshes in the picture, %d of other kinds, %d not drawn in the world yet)", count, other, g.bare);
     } else if (mgr != g.movedMgr) {
         return false;  // another manager in the same frame (not seen): its own pair; NoteRan then settles the first
     }
@@ -1033,7 +984,7 @@ bool MovePair(uint8_t* mgr)
     uint8_t on = 0;
     if (!Rd(mgr + kMgrOn, &on) || !on) {  // Trigger went back at its own first checks (no pawn): nothing was placed; the game's own call does the same
         g_st.insideNull.fetch_add(1, std::memory_order_relaxed);
-        if (g_events < 300 && !g_testing) ++g_events, Log("[mapcap] interior, the set-up pair as in the game: the game has no place for the cameras at this moment");
+        if (g_events < 300 && !IsTesting()) ++g_events, Log("[mapcap] interior, the set-up pair as in the game: the game has no place for the cameras at this moment");
         return false;
     }
     if (!ModeIs(mgr, 2)) {  // the game did not take the interior's way after all
@@ -1089,7 +1040,7 @@ void InitTrig(uint8_t* mgr)
             g.readRunMgr = nullptr;
             g.setupSkipped = true;
             g_st.onceSetup.fetch_add(1, std::memory_order_relaxed);
-            if (g_events < 300 && !g_testing) ++g_events, Log("[mapcap] local page set-up: the first pair's captures left out (the second one follows)");
+            if (g_events < 300 && !IsTesting()) ++g_events, Log("[mapcap] local page set-up: the first pair's captures left out (the second one follows)");
             return;
         }
         if (page == kPageWorld && g_lazy.load(std::memory_order_relaxed)) {
@@ -1112,7 +1063,7 @@ void InitTrig(uint8_t* mgr)
         g.quitImpl(mgr);
         g.trigImpl(mgr);
         g_st.onceWaterSetup.fetch_add(1, std::memory_order_relaxed);
-        if (g_events < 300 && !g_testing) ++g_events, Log("[mapcap] local page set-up: water work ran in the capture, two pairs taken");
+        if (g_events < 300 && !IsTesting()) ++g_events, Log("[mapcap] local page set-up: water work ran in the capture, two pairs taken");
     }
     if (mgrOk) NoteRan();
     if (g.initPage) g.setupSkipped = false, g.setupDone = true;
@@ -1141,7 +1092,7 @@ void BeforeRead(int i, const uint8_t* stack)
     if (!g_pending.load(std::memory_order_relaxed)) {  // MapLocalCaptureOnce: only the activation pair's depth picture is owed
         if (!RunOwedDepth(mgr)) return;
         g_st.onceRead.fetch_add(1, std::memory_order_relaxed);
-        if (g_events < 300 && !g_testing) ++g_events, Log("[mapcap] the depth picture taken at a texture read (%s)", kReadNames[i]);
+        if (g_events < 300 && !IsTesting()) ++g_events, Log("[mapcap] the depth picture taken at a texture read (%s)", kReadNames[i]);
         return;
     }
     const int again = g.again;
@@ -1150,19 +1101,19 @@ void BeforeRead(int i, const uint8_t* stack)
     const uint64_t pairUs = NpcPacingNowUs() - pairT0;
     if (!moved && again && g.piecesMgr == mgr) {
         g_st.insideAgain.fetch_add(1, std::memory_order_relaxed);
-        if (g_events < 300 && !g_testing) ++g_events, Log("[mapcap] interior set-up: the pair taken again before the outline pass (%.2f ms)", pairUs / 1000.0);
+        if (g_events < 300 && !IsTesting()) ++g_events, Log("[mapcap] interior set-up: the pair taken again before the outline pass (%.2f ms)", pairUs / 1000.0);
         return;
     }
     if (moved) {
         if (g.movedRead) g.movedRead = false, g_redraw.store(kRedrawFrames, std::memory_order_relaxed);  // the outlines were drawn before it
         g_st.insideRead.fetch_add(1, std::memory_order_relaxed);
-        if (g_events < 300 && !g_testing) ++g_events, Log("[mapcap] interior set-up: the pair taken at a texture read (%s)", kReadNames[i]);
+        if (g_events < 300 && !IsTesting()) ++g_events, Log("[mapcap] interior set-up: the pair taken at a texture read (%s)", kReadNames[i]);
         return;
     }
     g.readRunMgr = mgr;
     g.readRunAt = g.now ? g.now() : 0;
     g_st.ranLazy.fetch_add(1, std::memory_order_relaxed);
-    if (g_events < 300 && !g_testing) ++g_events, Log("[mapcap] pair run at a texture read (%s): pending", kReadNames[i]);
+    if (g_events < 300 && !IsTesting()) ++g_events, Log("[mapcap] pair run at a texture read (%s): pending", kReadNames[i]);
 }
 template <int I> void ReadExec(uint8_t* ctx, uint8_t* stack, void* result)
 {
@@ -1246,19 +1197,12 @@ void** FindEntry(const GameModule& game, uint8_t* start, const char* name, bool 
     }
     return hits == 1 ? slot : nullptr;
 }
-void AbsJmp(uint8_t* p, const void* target)
-{
-    const uint8_t jmp[6] = {0xFF, 0x25, 0, 0, 0, 0};  // jmp [rip+0]; the 8-byte target follows
-    memcpy(p, jmp, 6);
-    memcpy(p + 6, &target, 8);
-}
+void AbsJmp(uint8_t* p, const void* target) { x64::Emitter(p, 14).jmpAbs(target); }
 // Builds a PatchSite pointing the call rel32 at `call` (E8 xx xx xx xx) to `to`.
 rollback::PatchSite MakeCallSite(uint8_t* call, const uint8_t* to)
 {
-    if (!call || call[0] != 0xE8) return rollback::PatchSite{};
-    const int64_t rel = to - (call + 5);
-    if (rel != static_cast<int32_t>(rel)) return rollback::PatchSite{};
-    const int32_t r = static_cast<int32_t>(rel);
+    if (!call || call[0] != 0xE8 || !util::FitsRel32(call + 5, to)) return rollback::PatchSite{};
+    const int32_t r = static_cast<int32_t>(to - (call + 5));
     return rollback::PatchSite::MakeCode(call + 1, &r, 4);
 }
 uint8_t* ThunkImpl(const GameModule& game, void** slot)
@@ -1631,7 +1575,7 @@ const DaClass* DaNaniteClass(const void* collect, const Section& text)
             const void *nan = nullptr, *fb = nullptr, *impl = nullptr;
             if (yes && DaReadPick(static_cast<const uint8_t*>(collect), text, &nan, &fb, &impl)) {
                 // nancover: the type layout comes from the first Impl read (the name check needs it); a miss is logged once
-                if (!g_da.impl && impl && !g_testing) {
+                if (!g_da.impl && impl && !IsTesting()) {
                     static bool said = false;
                     if (const char* const why = DaReadImpl(static_cast<const uint8_t*>(impl), text); why && !said && g_events < 300)
                         said = true, ++g_events, Log("[mapcap] MapLocalShadersAhead: %s not found; pieces with Nanite data are left", why);
@@ -2032,7 +1976,7 @@ bool DaReady(uint8_t* const* arr, int32_t n)
         }
         why = DaReadPiece(set, vt, g.text);
         if (!why) {
-            if (!g_testing)
+            if (!IsTesting())
                 Log("[mapcap] MapLocalShadersAhead's direct ask: SetMaterial exe+0x%llX, PrecachePSOs exe+0x%llX (slots: set-up +0x%X, collect +0x%X, "
                     "the material's +0x%X; element %u bytes, %u inline)",
                     static_cast<unsigned long long>(g_da.setFn - Game().base), static_cast<unsigned long long>(g_da.preFn - Game().base), g_da.setupSlot,
@@ -2045,7 +1989,7 @@ bool DaReady(uint8_t* const* arr, int32_t n)
     }
     if (!why) return false;  // no piece to read yet: tried again
     g_da.state = -1;
-    if (!g_testing) Log("[mapcap] MapLocalShadersAhead after the fade-in does nothing: %s not as known (game update?)", why);
+    if (!IsTesting()) Log("[mapcap] MapLocalShadersAhead after the fade-in does nothing: %s not as known (game update?)", why);
     return false;
 }
 }  // namespace
@@ -2243,27 +2187,34 @@ bool InstallMapLocalCapture(bool beforeGameCode)
 
 void SetMapLocalCapture(int lazy)
 {
-    if (!g.installed && !g_testing) return;
+    if (!g.installed && !IsTesting()) return;
     g_lazy.store(lazy ? 1 : 0);
 }
 void SetMapLocalCaptureOnce(int mode)
 {
-    if (!g.installed && !g_testing) return;
+    if (!g.installed && !IsTesting()) return;
     const int bits = mode ? 3 : 0;
-    if (g_once.exchange(bits) != bits && !g_testing) Log("[mapcap] MapLocalCaptureOnce %d", mode);
+    if (g_once.exchange(bits) != bits && !IsTesting()) Log("[mapcap] MapLocalCaptureOnce %d", mode);
 }
 void SetMapLocalCaptureInsideLater(int on)
 {
-    if (!g.installed && !g_testing) return;
-    if (g_inside.exchange(on ? 1 : 0) != (on ? 1 : 0) && !g_testing) Log("[mapcap] MapLocalCaptureInsideLater %d", on ? 1 : 0);
+    if (!g.installed && !IsTesting()) return;
+    if (g_inside.exchange(on ? 1 : 0) != (on ? 1 : 0) && !IsTesting()) Log("[mapcap] MapLocalCaptureInsideLater %d", on ? 1 : 0);
 }
 // A frame's end while the page's second outline pass is awaited (it comes in the frame after the opening one). Not needed any more: the menu
 // closed, or the map turned out to open on the world page (a switch to the local page draws the outlines anew). Not come after three whole
 // frames (the player went to another tab at once, or a UI mod's menu): the page's own pass is run here, so the outlines are never the old ones.
+static bool MenuFrozen()
+{
+#ifdef OPF_SELFTEST
+    if (g_testing) return g_testFrozen;
+#endif
+    int32_t named = 0, mode = 0;
+    return ReadMenuFreeze(&named, &mode) && named != 0 && mode == 0;
+}
 static void RedrawWait()
 {
-    int32_t named = 0, mode = 0;
-    const bool open = g_testing ? g_testFrozen : ReadMenuFreeze(&named, &mode) && named != 0 && mode == 0;
+    const bool open = MenuFrozen();
     const bool alive = open && g.movedPage && ItemAlive(g.movedPage) && Thread() == 1 && ResolveNames();
     if (!alive || PageOf(g.movedPage, true) == kPageWorld) {
         g_redraw.store(0, std::memory_order_relaxed);
@@ -2272,7 +2223,7 @@ static void RedrawWait()
     }
     if (g_redraw.fetch_sub(1, std::memory_order_relaxed) > 1) return;
     g_st.insideRedrawn.fetch_add(1, std::memory_order_relaxed);
-    if (g_events < 300 && !g_testing) ++g_events, Log("[mapcap] interior: the page did not draw its outlines again after the opening: drawn now");
+    if (g_events < 300 && !IsTesting()) ++g_events, Log("[mapcap] interior: the page did not draw its outlines again after the opening: drawn now");
     uint8_t* const cls = Ptr(g.movedPage, kObjClass);
     if (!g.processEvent || !g.movedPart || !ItemAlive(g.movedPart) || Ptr(g.movedPart, kObjOuter) != cls || NameOf(g.movedPart) != Lookup(L"MapPart")) return;
     alignas(16) uint8_t parms[256] = {};  // (it takes none)
@@ -2284,14 +2235,13 @@ static void RedrawWait()
 // cap = the cap hook's call; FrameRun's is the same frame's end once more, unless the cap hook did not run.
 __declspec(noinline) uint64_t MapLocalCaptureEdge(bool cap)  // not inlined: the self-test finds its calls
 {
-    if (!g.installed && !g_testing) return 0;
+    if (!g.installed && !IsTesting()) return 0;
     if (g.now) g.edgeAt = g.now();
     const bool frameEnd = cap || !g.capEdge;
     g.capEdge = cap;
     if (frameEnd && g_redraw.load(std::memory_order_relaxed)) RedrawWait();
     if (frameEnd && !g.moved && (g.again || g.piecesMgr)) {  // the map closed before the pair was taken again: nothing is left for a later opening
-        int32_t named = 0, mode = 0;
-        if (!(g_testing ? g_testFrozen : ReadMenuFreeze(&named, &mode) && named != 0 && mode == 0)) {
+        if (!MenuFrozen()) {
             if (g.again && g.piecesMgr) g_pending.store(false, std::memory_order_relaxed);
             g.piecesMgr = nullptr;
             g.again = 0;
@@ -2315,7 +2265,7 @@ __declspec(noinline) uint64_t MapLocalCaptureEdge(bool cap)  // not inlined: the
     if (early) g_redraw.store(kRedrawFrames, std::memory_order_relaxed);
     const uint64_t us = NpcPacingNowUs() - t0;
     g_st.insideUs.fetch_add(us, std::memory_order_relaxed);
-    if (g_events < 300 && !g_testing) ++g_events, Log("[mapcap] interior set-up: the pair taken at the frame's end (%.1f ms)%s", us / 1000.0, early ? "; the outlines were drawn before it, the next frame's are to follow" : "");
+    if (g_events < 300 && !IsTesting()) ++g_events, Log("[mapcap] interior set-up: the pair taken at the frame's end (%.1f ms)%s", us / 1000.0, early ? "; the outlines were drawn before it, the next frame's are to follow" : "");
     return us;
 }
 // MapPopupSpread's window around a pairing run: begin, and end (the same place in the frame as the set-up pairs themselves). busyMs = the last
@@ -2323,7 +2273,7 @@ __declspec(noinline) uint64_t MapLocalCaptureEdge(bool cap)  // not inlined: the
 // is settled here, also after a live switch to 0.
 void MapLocalCaptureStep(bool begin, uint64_t frame, double busyMs, bool room)
 {
-    if (!g.installed && !g_testing) return;
+    if (!g.installed && !IsTesting()) return;
     g.inRun = begin;
     g.frame = frame;
     if (begin) return;
@@ -2335,13 +2285,12 @@ void MapLocalCaptureStep(bool begin, uint64_t frame, double busyMs, bool room)
         if (mgr) {
             RunPair(mgr);
             g_st.onceSetupLate.fetch_add(1, std::memory_order_relaxed);
-            if (g_events < 300 && !g_testing) ++g_events, Log("[mapcap] no second set-up pair came: the pair taken at the run's end");
+            if (g_events < 300 && !IsTesting()) ++g_events, Log("[mapcap] no second set-up pair came: the pair taken at the run's end");
         }
         return;
     }
     if (!g_owed.load(std::memory_order_relaxed)) return;
-    int32_t named = 0, mode = 0;
-    const bool frozen = g_testing ? g_testFrozen : ReadMenuFreeze(&named, &mode) && named != 0 && mode == 0;
+    const bool frozen = MenuFrozen();
     if (!frozen) {  // the map is closed (or a loading screen came): every open takes its own set-up pictures
         g_owed.store(false, std::memory_order_relaxed);
         g_st.onceClosed.fetch_add(1, std::memory_order_relaxed);
@@ -2352,7 +2301,7 @@ void MapLocalCaptureStep(bool begin, uint64_t frame, double busyMs, bool room)
     if (!mgr) return;
     if (!RunOwedDepth(mgr)) return;
     g_st.onceCalm.fetch_add(1, std::memory_order_relaxed);
-    if (g_events < 300 && !g_testing) ++g_events, Log("[mapcap] the depth picture taken %llu frames after the activation", static_cast<unsigned long long>(frame - g.owedAt));
+    if (g_events < 300 && !IsTesting()) ++g_events, Log("[mapcap] the depth picture taken %llu frames after the activation", static_cast<unsigned long long>(frame - g.owedAt));
 }
 // ---- MapLocalShadersAhead (mapinframe 2026-12-17; S-051) ----
 // Behind a loading screen into an interior the game's own Trigger runs once with both CaptureScene calls stubbed, and its Quit right
@@ -2378,14 +2327,17 @@ struct AheadState {
 struct AheadStats {
     std::atomic<uint64_t> asked{0}, us{0}, none{0}, unsettled{0}, again{0}, faded{0};
 } g_ahst;
+#ifdef OPF_SELFTEST
 int g_testLoad = -1, g_testNamed = 0;  // self-test: loading screen 1 / 0, a named freeze (a menu); -1 = the game's state
 uint32_t g_testFade = 0;               // self-test: the fade-to-game calls, and whether that hook is in
 bool g_testFadeHooked = true;
+#endif
 uint32_t AheadFade(bool* hooked)
 {
-    if (!g_testing) return FadeToGameCalls(hooked);
-    *hooked = g_testFadeHooked;
-    return g_testFade;
+#ifdef OPF_SELFTEST
+    if (g_testing) { *hooked = g_testFadeHooked; return g_testFade; }
+#endif
+    return FadeToGameCalls(hooked);
 }
 // The place InteriorPlace reads (its level object; only the pointer is compared). nullptr = not readable
 const uint8_t* PlaceLevel(const uint8_t* mgr)
@@ -2461,14 +2413,28 @@ struct AfterState {
     const uint8_t* mgr = nullptr;
     const uint8_t* place = nullptr;
 } g_aft;
+#ifdef OPF_SELFTEST
 uint64_t g_testSleepUs = 0, g_testNowUs = 0;  // self-test: the cap's wait and the clock (0 = the real ones)
+#endif
 std::atomic<uint64_t> g_aftDone{0}, g_aftLeft{0}, g_aftUs{0};
-uint64_t AfterNowUs() { return g_testing ? g_testNowUs : NpcPacingNowUs(); }
-uint64_t AfterSleepUs() { return g_testing ? g_testSleepUs : NpcPacingLastSleepUs(); }
+uint64_t AfterNowUs()
+{
+#ifdef OPF_SELFTEST
+    if (g_testing) return g_testNowUs;
+#endif
+    return NpcPacingNowUs();
+}
+uint64_t AfterSleepUs()
+{
+#ifdef OPF_SELFTEST
+    if (g_testing) return g_testSleepUs;
+#endif
+    return NpcPacingLastSleepUs();
+}
 void AfterLeave(const char* why, bool quiet = false)
 {
     if (!quiet) g_aftLeft.fetch_add(1, std::memory_order_relaxed);
-    if (!quiet && g_events < 300 && !g_testing)
+    if (!quiet && g_events < 300 && !IsTesting())
         ++g_events, Log("[mapcap] MapLocalShadersAhead after the fade-in: left (%s) after %d of %d entries in %d frames (%.1f ms)", why, g_aft.at,
                         g_aft.n, g_aft.frames, g_aft.us / 1000.0);
     g_aft = AfterState{};
@@ -2541,7 +2507,7 @@ void AfterStep(bool key, bool read, int32_t named, int32_t mode)
     if (g_aft.at < n) return;
     g_aftDone.fetch_add(1, std::memory_order_relaxed);
     g_aftUs.fetch_add(g_aft.us, std::memory_order_relaxed);
-    if (g_events < 300 && !g_testing)
+    if (g_events < 300 && !IsTesting())
         ++g_events, Log("[mapcap] MapLocalShadersAhead: the map's material asked for after the fade-in (direct, no material changed): %d entries "
                         "(%d left to the opening), %d requests, in %d frames (%.1f ms in all, the longest frame %.2f ms), from play frame %d after the "
                         "screen's end; frames waited: %d busy, %d in a menu; pieces so far: %llu seen, %llu asked; with Nanite data %llu (%llu of "
@@ -2571,7 +2537,7 @@ void AfterStep(bool key, bool read, int32_t named, int32_t mode)
                  d(g_dac.nanNeedDecl, b.nanNeedDecl), d(g_dac.nanNoMvf, b.nanNoMvf), nanLeft >= nanNamed ? nanLeft - nanNamed : 0ull);
         g_lastAskShown = false;
     }
-    if (g_events < 300 && !g_testing)  // review4 S3-5: the map object (entry +0xD0) checked in GUObjectArray; all "not alive" = the check is wrong here
+    if (g_events < 300 && !IsTesting())  // review4 S3-5: the map object (entry +0xD0) checked in GUObjectArray; all "not alive" = the check is wrong here
         ++g_events, Log("[mapcap] MapLocalShadersAhead: map objects not alive (GUObjectArray): %llu of %llu entries so far%s",
                         static_cast<unsigned long long>(g_dac.objDead), static_cast<unsigned long long>(g_dac.entries),
                         g_dac.entries && g_dac.objDead == g_dac.entries ? " (ALL: the direct ask did nothing)" : "");
@@ -2581,8 +2547,8 @@ void AfterStep(bool key, bool read, int32_t named, int32_t mode)
 
 void SetMapLocalShadersAhead(int on)
 {
-    if (!g.installed && !g_testing) return;
-    if (g_ahead.exchange(on ? 1 : 0) != (on ? 1 : 0) && !g_testing) Log("[mapcap] MapLocalShadersAhead %d", on ? 1 : 0);
+    if (!g.installed && !IsTesting()) return;
+    if (g_ahead.exchange(on ? 1 : 0) != (on ? 1 : 0) && !IsTesting()) Log("[mapcap] MapLocalShadersAhead %d", on ? 1 : 0);
 }
 // Game thread, once per frame at its end (NpcCreationPacing's frame-rate cap hook, after the cap's wait; next to MenuLoadPreload). Acts only
 // behind a loading screen (freeze mode 1, no named freeze) before its fade to the game has begun, in an interior (asked as Trigger asks) that is
@@ -2591,24 +2557,28 @@ void SetMapLocalShadersAhead(int on)
 // changed after the last.
 void MapLocalShadersAheadFrame()
 {
-    if (!g.installed && !g_testing) return;
+    if (!g.installed && !IsTesting()) return;
     const bool key = g_ahead.load(std::memory_order_relaxed) != 0;
     const bool watching = false;
     if (!key && !g_ahs.inLoad && !g_ahs.check && !watching && !g_aft.armed && !g_aft.watchNext) return;
     int32_t named = 0, mode = 0;
+#ifdef OPF_SELFTEST
     const bool read = g_testing ? (named = g_testNamed, mode = g_testLoad, g_testLoad >= 0) : ReadMenuFreeze(&named, &mode);
+#else
+    const bool read = ReadMenuFreeze(&named, &mode);
+#endif
     const bool loading = read && mode == 1;
     if (g_ahs.check && Thread() == 1 && !Nested()) {  // one frame after the ask: the world's materials are back, the proxies made again
         g_ahs.check = false;
         uint8_t* const mgr = ResolveNames() ? CurrentMgr() : nullptr;
         int alive = 0, bare = 0;
-        if (mgr && CountBare(mgr, &alive, &bare) && g_events < 300 && !g_testing)
+        if (mgr && CountBare(mgr, &alive, &bare) && g_events < 300 && !IsTesting())
             ++g_events, Log("[mapcap] MapLocalShadersAhead: one frame later %d of %d pieces have no proxy in the world (%d before the ask)", bare, alive, g_ahs.bareBefore);
     }
     if (!loading) {
         if (g_ahs.inLoad && key && g_ahs.interior && !g_ahs.asked && !g_ahs.off) {
             (g_ahs.faded ? g_ahst.faded : g_ahst.unsettled).fetch_add(1, std::memory_order_relaxed);
-            if (g_events < 300 && !g_testing)
+            if (g_events < 300 && !IsTesting())
                 ++g_events, Log("[mapcap] MapLocalShadersAhead: nothing asked at this loading screen (%d frames): %s; asked after the fade-in instead", g_ahs.frames, *g_ahs.why ? g_ahs.why : "the list did not settle");
         }
         if (g_ahs.inLoad) {
@@ -2636,12 +2606,12 @@ void MapLocalShadersAheadFrame()
     if (!key || g_ahs.off || g_ahs.faded || g_ahs.asked >= kAheadMax || g_ahs.tries >= kAheadTries) return;
     if (!g.s.placeFn) {
         g_ahs.off = true;
-        if (!g_testing) Log("[mapcap] MapLocalShadersAhead does nothing: the game's interior test was not found (game update?)");
+        if (!IsTesting()) Log("[mapcap] MapLocalShadersAhead does nothing: the game's interior test was not found (game update?)");
         return;
     }
     if (!g_ahs.fadeHooked) {  // the start of the fade cannot be seen (its hook is installed at start-up only): never asked
         g_ahs.off = true;
-        if (!g_testing) Log("[mapcap] MapLocalShadersAhead does nothing: the fade-to-game hook is not in (PrepareCollisionBehindLoadingScreen=0 at start-up)");
+        if (!IsTesting()) Log("[mapcap] MapLocalShadersAhead does nothing: the fade-to-game hook is not in (PrepareCollisionBehindLoadingScreen=0 at start-up)");
         return;
     }
     {
@@ -2692,7 +2662,7 @@ void MapLocalShadersAheadFrame()
     const uint64_t us = NpcPacingNowUs() - t0;
     if (!asInside) {  // the game took the place for an exterior although its own test said interior: its exterior way swaps nothing
         g_ahs.off = true;
-        if (!g_testing) Log("[mapcap] MapLocalShadersAhead off for this session: the game took the place for an exterior (nothing was swapped; its Quit ran at once)");
+        if (!IsTesting()) Log("[mapcap] MapLocalShadersAhead off for this session: the game took the place for an exterior (nothing was swapped; its Quit ran at once)");
         return;
     }
     if (g_ahs.asked) g_ahst.again.fetch_add(1, std::memory_order_relaxed);
@@ -2702,7 +2672,7 @@ void MapLocalShadersAheadFrame()
     g_ahs.check = true;
     g_ahst.asked.fetch_add(1, std::memory_order_relaxed);
     g_ahst.us.fetch_add(us, std::memory_order_relaxed);
-    if (g_events < 300 && !g_testing)
+    if (g_events < 300 && !IsTesting())
         ++g_events, Log("[mapcap] MapLocalShadersAhead: the map's material asked for behind the loading screen: %d pieces in the picture (%d of other kinds), "
                         "%d without a proxy in the world before, %d in the game's own list, %.1f ms, at frame %d of the screen, %s%s",
                         count, other, bare, comps, us / 1000.0, g_ahs.frames, samePlace ? "the same place as at the screen's start" : "a new place",
@@ -2712,7 +2682,7 @@ void MapLocalShadersAheadFrame()
 // orthographic width, as one number. 0 = not known.
 uint64_t MapLocalPlacement()
 {
-    if ((!g.installed && !g_testing) || Thread() != 1 || !ResolveNames()) return 0;
+    if ((!g.installed && !IsTesting()) || Thread() != 1 || !ResolveNames()) return 0;
     uint8_t* const mgr = CurrentMgr();
     if (!mgr) return 0;
     uint64_t h = 0xCBF29CE484222325ull;
@@ -2774,6 +2744,7 @@ void LogMapLocalCaptureStats()
             g_inside.load(), u(25), v[26] / 1000.0, u(27), u(29), u(28), u(30), u(31), u(32), u(33), u(36), u(34), u(35), u(38), u(37), g.insideOff ? "; OFF for this session" : "");
 }
 
+#ifdef OPF_SELFTEST
 // ---- self-test: the decision logic with fake objects, names, functions and a fake clock ----
 namespace {
 struct Fake {
@@ -4279,5 +4250,6 @@ int MapLocalShadersAheadDirectTest()
     g_testing = wasTesting, g.objArray = objArray;
     return g_daFails;
 }
+#endif  // OPF_SELFTEST
 
 }  // namespace opf

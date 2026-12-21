@@ -1,39 +1,9 @@
-// ParallelStaticBodies: the per-instance physics bodies of an instanced mesh (trees, rocks, bushes with
-// collision) are created on several threads instead of one, with the same bodies in the same order afterwards.
-//
-// When an instanced static mesh component creates its physics state, UInstancedStaticMeshComponent::
-// CreateAllInstanceBodies calls FBodyInstance::InitStaticBodies (exe+0x34ECB30) with one FBodyInstance and one transform
-// per instance. UE 5.3 (BodyInstance.cpp, FInitBodiesHelperBase): CreateShapesAndActors (exe+0x34DAE60) walks the
-// instances (last to first) and for each one fills the body's fields, creates its Chaos particle and proxy
-// (FPhysicsInterface::CreateActor) and its shapes (CreateShapes_AssumesLocked: geometry from the body setup's shared
-// convex / triangle meshes, materials, filters); afterwards, under the scene's write lock, every body is added to the
-// physics scene in array order (AddActorsToScene_AssumesLocked). On a wooded slope streaming in this is 100-300 bodies
-// per component and ~166 ms of game thread per Kvatch walk at spot C (2026-10-14), about half of it in
-// CreateShapesAndActors.
-//
-// Why the result is the same with the instances split over threads (UE 5.3 source + this exe):
-//  - Everything that orders or numbers bodies happens later, in the scene add, which still runs on the game thread in
-//    the stock array order: the particle's unique index (FPBDRigidsSolver::RegisterObject -> GenerateUniqueIdx), the
-//    solver's dirty-proxy list, the game-thread acceleration-structure inserts, the component maps. A new particle
-//    has unique index -1 and no solver (the particle and proxy constructors, exe+0x16C9050 / 0x1A64C00, only fill
-//    their own fields), so its dirty marking does not reach any solver.
-//  - The per-instance work only writes that instance's FBodyInstance and the new particle/proxy/shapes. Shared inputs
-//    are read: the body setup's geometry (shared through thread-safe shared pointers), physics settings, console
-//    variables (game-thread values), the component's collision settings. This exe's CreateShapesAndActors already
-//    calls the body setup's CreatePhysicsMeshes only when on the game thread.
-//  - First-use initialisations run as in the game: the first instance the game would process (the last one) is done
-//    first, alone, on the game thread (physical material handles created on first use, the component's and body
-//    setup's weak-pointer serial numbers, function-local statics). Only then do the others run in parallel.
-//  - A body that fails (no shapes) is released by the game's own code; for a particle that was never added to a scene
-//    that release only deletes the particle and proxy (exe+0x1AA3A40: the scene part needs a unique index).
-//  - What differs: heap addresses (allocation order), which are not deterministic in the game either.
-// The game's own CreateShapesAndActors does the work: each thread runs it on a copy of the helper whose body and
-// transform arrays are views of a slice of the real arrays. Only when no body already has a physics actor (then the
-// game removes entries from the arrays, which a view cannot do) and the helper is the static one; else stock.
-//
-// Site: InitStaticBodies' call of CreateShapesAndActors, right after its IsInGameThread test (found by pattern, the
-// two call targets checked). Start-up install (one call redirected); afterwards the ini switches it live.
+// ParallelStaticBodies, HelperThreadCaches, PipelinedSceneAdd, DirtyTreeQuickInsert, and PipelinedBodyCreation:
+// parallelizes and pipelines static instanced-mesh body creation, registration, and spatial acceleration insertion
+// while preserving stock array/unique-index ordering and scene-lock semantics.
 #include "common.h"
+#include "util.h"
+#include "detour.h"
 #include "../core/rollback_safe.h"
 
 #include <atomic>
@@ -102,10 +72,12 @@ struct Job {
 Job g_job;
 WaitGate g_doneGate;          // the game thread waiting for slices in progress
 HANDLE g_wake = nullptr;      // semaphore: one release per worker asked to help (extra releases are harmless)
-std::atomic<bool> g_testJitter{false};  // self-test only: workers yield or sleep at random points (to provoke races)
-std::atomic<int> g_testHoldMs{0};       // self-test only: workers sleep this long after each wake (late workers)
 int g_threads = 0;
 CRITICAL_SECTION g_jobLock;   // one job at a time (the game thread is the only caller; this is a guard)
+
+#ifdef OPF_SELFTEST
+std::atomic<bool> g_testJitter{false};  // self-test only: workers yield or sleep at random points (to provoke races)
+std::atomic<int> g_testHoldMs{0};       // self-test only: workers sleep this long after each wake (late workers)
 
 void Jitter(uint32_t& rnd)
 {
@@ -118,6 +90,7 @@ void Jitter(uint32_t& rnd)
         default: break;
     }
 }
+#endif
 
 // Opens the job's slices to claims (its fields set before). No slice of the previous job is in progress here.
 // Returns the 24-bit generation written into bits 40-63 of the claim word.
@@ -202,14 +175,20 @@ bool PipelinedCreate(uint8_t* h, UeArray* bodies, UeArray* transforms, int n, bo
 // only between a successful claim and that slice's done count.
 DWORD WINAPI Worker(void*)
 {
+#ifdef OPF_SELFTEST
     uint32_t rnd = GetCurrentThreadId();
+#endif
     for (;;) {
         WaitForSingleObject(g_wake, INFINITE);
         HelperThreadCache();  // the game allocator's per-thread cache (HelperThreadCaches), between jobs only
+#ifdef OPF_SELFTEST
         if (const int ms = g_testHoldMs.load(std::memory_order_relaxed)) Sleep(static_cast<DWORD>(ms));
         Jitter(rnd);
+#endif
         for (int s; (s = ClaimSlice()) >= 0;) {
+#ifdef OPF_SELFTEST
             Jitter(rnd);
+#endif
             RunOneSlice(s);
         }
     }
@@ -218,36 +197,25 @@ DWORD WINAPI Worker(void*)
 // ---- statistics (both modes, for the A/B in the log) ----
 std::atomic<uint64_t> s_callsOn{0}, s_bodiesOn{0}, s_usOn{0}, s_callsOff{0}, s_bodiesOff{0}, s_usOff{0}, s_stock{0}, s_usWait{0};
 
-uint64_t NowUs()
-{
-    static LARGE_INTEGER freq{};
-    if (!freq.QuadPart) QueryPerformanceFrequency(&freq);
-    LARGE_INTEGER t;
-    QueryPerformanceCounter(&t);
-    return QpcToMicroseconds(static_cast<uint64_t>(t.QuadPart), static_cast<uint64_t>(freq.QuadPart));
-}
-
 bool Stock(void* helper, int n)
 {
-    const uint64_t t0 = NowUs();
+    const uint64_t t0 = util::NowUs();
     const bool r = g_create(helper);
     s_callsOff.fetch_add(1, std::memory_order_relaxed);
     s_bodiesOff.fetch_add(static_cast<uint64_t>(n), std::memory_order_relaxed);
-    s_usOff.fetch_add(NowUs() - t0, std::memory_order_relaxed);
+    s_usOff.fetch_add(util::NowUs() - t0, std::memory_order_relaxed);
     return r;
 }
 
-
-// HitchLedger (hitch_ledger.cpp): the game thread's time in body creation and the scene add, outermost call only
-// (PipelinedBodyCreation and 28b run inside CreateHook / SceneAddHook); only on the game thread (LedgerIsGameThread).
+// HitchLedger (hitch_ledger.cpp): outermost game-thread time in body creation and scene add.
 std::atomic<uint64_t> s_ledgerUs{0};
 thread_local int t_ledgerDepth = 0;
 struct LedgerScope {
     uint64_t t0;
-    LedgerScope() : t0(t_ledgerDepth++ == 0 ? NowUs() : 0) {}
+    LedgerScope() : t0(t_ledgerDepth++ == 0 ? util::NowUs() : 0) {}
     ~LedgerScope()
     {
-        if (--t_ledgerDepth == 0 && LedgerIsGameThread()) s_ledgerUs.fetch_add(NowUs() - t0, std::memory_order_relaxed);
+        if (--t_ledgerDepth == 0 && LedgerIsGameThread()) s_ledgerUs.fetch_add(util::NowUs() - t0, std::memory_order_relaxed);
     }
 };
 
@@ -270,7 +238,7 @@ bool CreateHook(void* helper)
     }
     bool pipelined = false;
     if (PipelinedCreate(h, bodies, transforms, n, &pipelined)) return pipelined;
-    const uint64_t t0 = NowUs();
+    const uint64_t t0 = util::NowUs();
     // The game's first instance (the last one), alone on the game thread: first-use initialisations as in the game.
     alignas(16) uint8_t copy[kHelperCopy];
     memcpy(copy, h, kHelperCopy);
@@ -296,14 +264,14 @@ bool CreateHook(void* helper)
     const int wake = g_job.slices - 1 < g_threads ? g_job.slices - 1 : g_threads;
     if (wake > 0) ReleaseSemaphore(g_wake, wake, nullptr);
     RunSlices();
-    const uint64_t tw = NowUs();
+    const uint64_t tw = util::NowUs();
     JoinSlices(g_job.slices);
-    s_usWait.fetch_add(NowUs() - tw, std::memory_order_relaxed);
+    s_usWait.fetch_add(util::NowUs() - tw, std::memory_order_relaxed);
     ok = ok && g_job.failed.load() == 0;
     LeaveCriticalSection(&g_jobLock);
     s_callsOn.fetch_add(1, std::memory_order_relaxed);
     s_bodiesOn.fetch_add(static_cast<uint64_t>(n), std::memory_order_relaxed);
-    s_usOn.fetch_add(NowUs() - t0, std::memory_order_relaxed);
+    s_usOn.fetch_add(util::NowUs() - t0, std::memory_order_relaxed);
     return ok;
 }
 
@@ -364,6 +332,35 @@ bool StartPool(int threads)
     return g_threads > 0;
 }
 
+struct CallRedirect {
+    uint8_t* call;
+    void* target;
+};
+
+bool RedirectCalls(std::span<const CallRedirect> calls)
+{
+    if (calls.empty() || calls.size() > 8) return false;
+    const size_t sz = calls.size() * 16;
+    uint8_t* const region = AllocNearGame(sz);
+    if (!region) return false;
+    rollback::PatchSite sites[8]{};
+    for (size_t i = 0; i < calls.size(); ++i) {
+        uint8_t* const stub = region + i * 16;
+        const int64_t rel = stub - (calls[i].call + 5);
+        if (!util::FitsRel32(rel)) {
+            FreeOwnCode(region);
+            return false;
+        }
+        x64::Emitter e(stub, 16);
+        e.JmpAbs(calls[i].target);
+        const int32_t rel32 = static_cast<int32_t>(rel);
+        sites[i] = rollback::PatchSite::MakeCode(calls[i].call + 1, &rel32, 4);
+    }
+    if (!rollback::SealExecMemoryOrFree(region, sz, "bodies")) return false;
+    const rollback::RollbackOutcome outcome = rollback::ApplyPatchTransaction(
+        std::span<const rollback::PatchSite>(sites, calls.size()), region, {}, /*liveExposed=*/false, "bodies");
+    return outcome.applied;
+}
 }  // namespace
 
 bool FindParallelStaticBodies() { return g.call != nullptr || Find(); }
@@ -380,23 +377,8 @@ bool InstallParallelStaticBodies(bool beforeGameCode, int threads, int minBodies
     g_minBodies = minBodies > 2 ? minBodies : 2;
     g_create = reinterpret_cast<CreateFn>(g.create);
     if (!StartPool(threads)) return Fail("no helper threads");
-    uint8_t* const stub = AllocNearGame(16);
-    if (!stub) return Fail("no free memory near the game's code");
-    const int64_t rel = stub - (g.call + 5);
-    if (rel != static_cast<int32_t>(rel)) {
-        FreeOwnCode(stub);
-        return Fail("the hook is out of reach");
-    }
-    const uint8_t jmpAbs[6] = {0xFF, 0x25, 0, 0, 0, 0};
-    void* const hook = reinterpret_cast<void*>(&CreateHook);
-    memcpy(stub, jmpAbs, sizeof jmpAbs);
-    memcpy(stub + sizeof jmpAbs, &hook, sizeof hook);
-    if (!rollback::SealExecMemoryOrFree(stub, 16, "bodies")) return Fail("could not make stub executable");
-    const int32_t rel32 = static_cast<int32_t>(rel);
-    const rollback::PatchSite site = rollback::PatchSite::MakeCode(g.call + 1, &rel32, 4);
-    const rollback::RollbackOutcome outcome =
-        rollback::ApplyPatchTransaction(std::span<const rollback::PatchSite>(&site, 1), stub, {}, /*liveExposed=*/false, "bodies");
-    if (!outcome.applied) return Fail("could not patch the call");
+    const CallRedirect r{g.call, reinterpret_cast<void*>(&CreateHook)};
+    if (!RedirectCalls(std::span<const CallRedirect>(&r, 1))) return Fail("could not patch the call");
     g_installed = true;
     Log("[bodies] installed (%d helper threads, at least %d bodies per component)", g_threads, g_minBodies);
     return true;
@@ -427,6 +409,7 @@ void LogParallelStaticBodiesStats()
 
 uint64_t StaticBodiesGtUs() { return s_ledgerUs.load(std::memory_order_relaxed); }
 
+#ifdef OPF_SELFTEST
 bool ParallelStaticBodiesInfo(StaticBodiesInfoOut* out)
 {
     if (!g.call) return false;
@@ -451,22 +434,9 @@ void ParallelStaticBodiesTestSetup(void* fakeCreate, uint32_t handleOff, uint32_
     if (g_threads == 0) StartPool(threads);
     g_installed = true;
 }
+#endif
 
-// ---- The game allocator's per-thread caches on our helper threads (HelperThreadCaches) ----
-//
-// Why (2026-10-14, Kvatch spot C, run kvg-2): ParallelStaticBodies ran 24,317 bodies at 3.3 us per body of wall time on 4 helpers plus
-// the game thread, against ~4.4 us on the game thread alone: ~1.3x instead of ~4x, and the game thread waited ~45 ms at
-// the job barrier during C's arrival. The game thread's samples inside CreateShapesAndActors end in critical-section
-// waits under the allocator (exe+0xE0BFF0, FMallocBinned2's MallocExternal). UE 5.3 FMallocBinned2 serves small blocks
-// from per-thread free lists, which a thread only has after FMallocBinned2::SetupTLSCachesOnCurrentThread (the engine
-// calls it for its own threads; FRunnableThread). Our helpers are plain Windows threads, so every allocation and free
-// they make takes the allocator's global lock, and four of them in the per-body allocations take turns there.
-// The fix calls the game's own SetupTLSCachesOnCurrentThread (exe+0xE0D650: TlsAlloc the slot if needed, TlsGetValue,
-// a page of free lists from the OS, TlsSetValue, register them under the allocator's lock) on each helper thread before
-// its first job. Only where blocks come from changes (heap addresses, already not deterministic); the bodies, their
-// order and everything the game computes are the same. Live switch: off = the thread's slot value is set to null
-// between jobs (the allocator then takes the global path as before; the parked lists keep their free blocks until on).
-// Only the threads of ParallelStaticBodies and PhysicsFlushParallel do this, and only between their jobs (no allocation of theirs is in flight).
+// ---- HelperThreadCaches: call FMallocBinned2::SetupTLSCachesOnCurrentThread on helper threads between jobs ----
 namespace {
 // FMallocBinned2::SetupTLSCachesOnCurrentThread: sub rsp,28h; mov eax,[slot]; test eax,eax; jne +0C; call [TlsAlloc];
 // mov [slot],eax; mov ecx,eax; call [TlsGetValue]; test rax,rax; jne ...
@@ -545,6 +515,7 @@ void HelperThreadCache()
     }
 }
 
+#ifdef OPF_SELFTEST
 bool HelperThreadCachesInfo(HelperCachesInfoOut* out)
 {
     if (!gt.setup) return false;
@@ -560,29 +531,9 @@ void HelperThreadCachesTestSetup(void* fakeSetup, uint32_t* fakeSlot)
     gt.slot = fakeSlot;
     gt.tried = true;
 }
+#endif
 
-// ---- PipelinedSceneAdd: the scene add's two halves side by side ----
-//
-// After the bodies exist, InitStaticBodies adds them to the physics scene under the scene's write lock:
-// FChaosScene::AddActorsToScene_AssumesLocked (exe+0x1A9C8A0) runs, per body in array order, AddActorToSolver
-// (exe+0x1A2EEB0: FPBDRigidsSolver::RegisterObject: spatial index, unique index, the solver's game-thread lists, the
-// dirty proxy, the pending spatial operation) and then, with bImmediate, the insert into the game thread's collision
-// query structure (the bounds, the FAccelerationStructureHandle, ISpatialAccelerationCollection::UpdateElementIn).
-// Kvatch spot C (kvg-2): registration 22 ms and inserts 36 ms of the game thread per arrival, one after the other.
-//
-// Here the game thread does the registrations (the game's AddActorToSolver, in array order) while one helper runs the
-// game's own AddActorsToScene on the same array, in which the call of AddActorToSolver is redirected to a wait until the
-// game thread has registered that body. So every body is registered in the stock order on the game thread, and inserted
-// into the query structure in the stock order by the game's own code, each insert after its body's registration (as in
-// the game): the same unique indices, lists and tree. What runs side by side: the registration of body k+1 (solver
-// lists, that body's own particle and proxy) and the insert of body k (the query structure, reading body k's particle).
-// They share no data. Nobody else can see the structure meanwhile: the game thread holds the scene's write lock (the
-// external data lock at +0x200 of the solver, an SRW lock whose recursion count lives in a TLS slot at +8) from before
-// the first registration until the helper is done; world scene queries take that lock for reading (FScopedSceneReadLock).
-// The helper runs inside the game thread's lock: its own recursion count is set to one write before and put back after,
-// so the game's code neither takes nor releases the SRW lock there.
-// Only when the game uses that lock (p.Chaos.EnableAsyncInitBody, exe+0x9142320) and for InitStaticBodies' call with
-// at least PipelinedSceneAddMin bodies; else stock. Start-up install (two calls redirected), then live.
+// ---- PipelinedSceneAdd: overlap AddActorToSolver registration (GT) with spatial query inserts (helper) under write lock ----
 namespace {
 constexpr char kAddSite[] = "48 8D 54 24 20 41 B0 01 48 8B 49 28 E8";  // lea rdx,[rsp+20h]; mov r8b,1; mov rcx,[rcx+28h]; call
 constexpr char kAddFn[] =
@@ -773,14 +724,14 @@ void SceneAddHook(uint8_t* scene, UeArray* handles, uint8_t immediate)
     }
     if (!lock) {
         if (n < g_pipeMin) { gp.add(scene, handles, immediate); return; }
-        const uint64_t ts = NowUs();
+        const uint64_t ts = util::NowUs();
         gp.add(scene, handles, immediate);
         s_pStock.fetch_add(1, std::memory_order_relaxed);
         s_pStockBodies.fetch_add(static_cast<uint64_t>(n), std::memory_order_relaxed);
-        s_pStockUs.fetch_add(NowUs() - ts, std::memory_order_relaxed);
+        s_pStockUs.fetch_add(util::NowUs() - ts, std::memory_order_relaxed);
         return;
     }
-    const uint64_t t0 = NowUs();
+    const uint64_t t0 = util::NowUs();
     LockWrite(lock);
     g_pj.scene = scene;
     g_pj.handles = handles;
@@ -792,50 +743,19 @@ void SceneAddHook(uint8_t* scene, UeArray* handles, uint8_t immediate)
         gp.toSolver(solver, h[i]);
         PublishRegistered(i + 1);
     }
-    const uint64_t tw = NowUs();
+    const uint64_t tw = util::NowUs();
     WaitForSingleObject(g_pipeDone, INFINITE);
-    s_pWaitUs.fetch_add(NowUs() - tw, std::memory_order_relaxed);
+    s_pWaitUs.fetch_add(util::NowUs() - tw, std::memory_order_relaxed);
     UnlockWrite(lock);
     s_pCalls.fetch_add(1, std::memory_order_relaxed);
     s_pBodies.fetch_add(static_cast<uint64_t>(n), std::memory_order_relaxed);
-    s_pUs.fetch_add(NowUs() - t0, std::memory_order_relaxed);
+    s_pUs.fetch_add(util::NowUs() - t0, std::memory_order_relaxed);
 }
 
 bool PipeFail(const char* what)
 {
     Log("[bodies] scene add: %s: PipelinedSceneAdd unavailable", what);
     return false;
-}
-
-struct CallRedirect {
-    uint8_t* call;
-    void* target;
-};
-
-bool RedirectCalls(std::span<const CallRedirect> calls)
-{
-    if (calls.empty() || calls.size() > 8) return false;
-    const size_t sz = calls.size() * 16;
-    uint8_t* const region = AllocNearGame(sz);
-    if (!region) return false;
-    const uint8_t jmpAbs[6] = {0xFF, 0x25, 0, 0, 0, 0};
-    rollback::PatchSite sites[8]{};
-    for (size_t i = 0; i < calls.size(); ++i) {
-        uint8_t* const stub = region + i * 16;
-        const int64_t rel = stub - (calls[i].call + 5);
-        if (rel != static_cast<int32_t>(rel)) {
-            FreeOwnCode(region);
-            return false;
-        }
-        memcpy(stub, jmpAbs, sizeof jmpAbs);
-        memcpy(stub + sizeof jmpAbs, &calls[i].target, sizeof calls[i].target);
-        const int32_t rel32 = static_cast<int32_t>(rel);
-        sites[i] = rollback::PatchSite::MakeCode(calls[i].call + 1, &rel32, 4);
-    }
-    if (!rollback::SealExecMemoryOrFree(region, sz, "bodies")) return false;
-    const rollback::RollbackOutcome outcome = rollback::ApplyPatchTransaction(
-        std::span<const rollback::PatchSite>(sites, calls.size()), region, {}, /*liveExposed=*/false, "bodies");
-    return outcome.applied;
 }
 }  // namespace
 
@@ -928,6 +848,7 @@ void LogPipelinedSceneAddStats()
         d[7] / 1000.0, d[6] ? static_cast<double>(d[7]) / static_cast<double>(d[6]) : 0.0, d[5]);
 }
 
+#ifdef OPF_SELFTEST
 void* PipelinedSceneAddTestSetup(void* add, void* toSolver, const volatile uint8_t* flag, uint32_t solverOff, uint32_t lockOff,
                                  uint32_t collOff, int minBodies)
 {
@@ -955,26 +876,11 @@ bool PipelinedSceneAddInfo(uint8_t** sites, uint32_t* offsets)
     offsets[0] = gp.solverOff; offsets[1] = gp.lockOff; offsets[2] = gp.collOff;
     return true;
 }
+#endif
 
-// ---- DirtyTreeQuickInsert ("equivalent" class): DirtyTreeQuickInsert ----
-//
-// New and moved collision elements go into a dirty-element tree (a dynamic AABB tree) until the next background rebuild
-// of the collision index takes them into its built tree. Each insert picks its sibling with UE's
-// TAABBTree::FindBestSibling (exe+0x192FD60): a surface-area branch and bound over the whole dirty tree, about half of
-// each insert's time, with 5,000-11,000 inserts per physics step while a forest streams in (Kvatch C).
-// This fix replaces that search, for dirty-element trees only, by the usual greedy descent (Box2D's b2DynamicTree
-// cost rule: stop where pairing with this node is cheaper than descending, else descend into the child whose bounds
-// grow least): a different but valid tree with exactly the same elements and bounds. Queries visit every element whose
-// bounds intersect (the tree only changes the visiting order), so results are the same except where the order decides
-// (ties between equal-distance hits, the order of unsorted overlap results, the order of broadphase pairs), which the
-// game itself varies from run to run (the background rebuild is polled with IsComplete). User decision 2026-10-14:
-// allowed if the game looks and plays the same. Key DirtyTreeQuickInsert (installed at start-up when on, then live).
-// The rebuilt tree is built from the element cache, not from the dirty tree, so the shape difference ends at the next
-// rebuild swap; the dynamic-particle tree (whose leaf-overlap cache feeds the broadphase) keeps the game's search.
-//
-// Layout (TAABBTree, this build): nodes TArray at +0x18 (Num +0x20), 0x70 bytes each: ChildrenBounds[2] (6 doubles each,
-// +0x00 / +0x30), ChildrenNodes[2] (+0x60 / +0x64), ParentNode +0x68, flags +0x6C (bit 0 = leaf); RootNode +0x54; leaves
-// TArray at +0x28, 0x48 bytes each, element count +0x38 (leaf capacity = p.aabbtree.DynamicTreeLeafCapacity).
+// ---- DirtyTreeQuickInsert: Box2D greedy sibling descent for dirty-element TAABBTree inserts ----
+// Layout (TAABBTree): nodes +0x18 (0x70 each: bounds +0x00/+0x30, children +0x60/+0x64, flags +0x6C bit 0 = leaf),
+// RootNode +0x54, leaves +0x28 (0x48 each, count +0x38).
 namespace {
 constexpr char kQiFbsCall[] = "48 8B D3 48 89 BC 24 ?? ?? ?? ?? 4C 89 A4 24 ?? ?? ?? ?? E8";  // in InsertLeaf
 constexpr char kQiInsertLeaf[] = "40 53 41 55 41 56 41 57 48 81 EC ?? ?? ?? ?? 83 79 54 FF";
@@ -1142,6 +1048,7 @@ int32_t* InsertLeafForcedSibling(uint8_t* tree, int32_t* out, void* payload, con
     t_forcedSibling = -1;
     return r;
 }
+#ifdef OPF_SELFTEST
 // Self-test only: InsertLeaf and FindBestSibling replaced by models; the two hooks callable directly.
 void DirtyTreeTestSetup(void* insertLeaf, void* fbs, const int32_t* leafCap)
 {
@@ -1155,6 +1062,7 @@ int32_t* DirtyTreeTestInsert(uint8_t* tree, int32_t* out, void* payload, const d
     return DirtyInsertHook(tree, out, payload, bounds);
 }
 int32_t DirtyTreeTestFbs(uint8_t* tree, const double* bounds, bool* addToLeaf) { return FbsHook(tree, bounds, addToLeaf); }
+#endif
 
 void SetDirtyTreeQuickInsert(bool enabled)
 {
@@ -1171,44 +1079,7 @@ void LogDirtyTreeQuickInsertStats()
     last[0] = now[0]; last[1] = now[1];
 }
 
-// ---- PipelinedBodyCreation: one component's body creation, registration and inserts side by side ----
-//
-// Why (2026-10-15, Kvatch spot C, run bi4-s-b1 with ParallelStaticBodies, PipelinedSceneAdd, DirtyTreeQuickInsert and BulkIndexInsert on): the frames in which a World Partition area
-// is added to the world spend ~120 ms of game thread per C arrival in InitStaticBodies, three steps one after the other
-// for each instanced mesh: the bodies are made (ParallelStaticBodies: on 4 helpers + the game thread, ~46 ms), then added to the scene
-// (PipelinedSceneAdd: registration here, query-structure inserts on a helper, ~27 ms), then filed in the scene's component maps
-// (~18 ms, game thread). Here they overlap: the helpers make the bodies in small slices in array order while the game
-// thread, as soon as a chunk of 64 bodies exists, runs the game's own scene-add code on that chunk (registration, maps),
-// and 28b's helper inserts every registered body in order behind it.
-//
-// How, with the game's own code only (UE 5.3 BodyInstance.cpp, FInitBodiesHelperBase::InitBodies; this exe):
-// InitStaticBodies calls CreateShapesAndActors (ParallelStaticBodies's hook) and, if that returned true, runs FPhysicsCommand::
-// ExecuteWrite(PhysScene, lambda) (exe+0x35303B0: the scene's write lock around the lambda, exe+0x34D0060). The lambda
-// skips creation when its first capture says it was done, then: per body the shapes' sim/trace flags (pre-add),
-// AddActorsToScene over the bodies' handles (PipelinedSceneAdd's hook), per body AddToComponentMaps and the collision-event
-// registration, per body the max-depenetration update (a flag in the body), and dynamic set-up (not for static bodies).
-// Every loop is per body in array order and nothing is done once per call except the local handle array, so running the
-// lambda over consecutive chunks of the array does the same per-body operations in the same order as one call over the
-// array. This fix calls the game's ExecuteWrite once (the same lock the game takes, in the same InitStaticBodies call)
-// with a callable that runs the lambda chunk by chunk, and returns false to InitStaticBodies (which then skips its own
-// ExecuteWrite: `test al,al; je` straight to its end).
-// What changes in time, and why it is still the same result:
-//  - Body j (j > k) may be made while body k is registered / inserted / filed. Making a body touches only that body's
-//    FBodyInstance and its new particle, proxy and shapes (ParallelStaticBodies's argument; a new particle has no solver, so its dirty
-//    marking reaches no solver), and reads shared inputs no step of the scene add writes (body setup, component, cvars).
-//    Creation never takes the scene lock: its call tree (direct calls) reaches the lock only through ExecuteRead on the
-//    new actor (no scene yet: no lock) and ReleaseActor of a failed body (the scene part needs a unique index).
-//  - The pre-add flags of chunk c+1 are set after chunk c's registration: they touch only chunk c+1's unregistered
-//    particles (as in the game, before their own registration).
-//  - Maps of chunk c while 28b's helper still inserts chunk c: the maps are the scene's own (game thread, own lock);
-//    the inserts touch the query structure and read the particles. 28b already registers ahead of the inserts.
-//  - The lambda's max-depenetration loop writes a particle that the insert reads: for a chunk with such a body the
-//    chunk's inserts are finished before the lambda goes on (t_streamSync).
-//  - Unique indices, solver lists, query-structure insert order (and so the tree), map insertion order: array order as in
-//    the game. Everything happens inside one write-lock section, so no reader sees a partial state.
-// Only for what ParallelStaticBodies takes (static helper, >= ParallelStaticBodiesMin bodies, none with a body yet) and when the game
-// uses the scene lock (p.Chaos.EnableAsyncInitBody); the inserts go to 28b's helper only while 28b is on (else the game's
-// AddActorsToScene runs per chunk on the game thread). No code patch of its own (ParallelStaticBodies's and 28b's hooks); live switch.
+// ---- PipelinedBodyCreation: overlap creation (helpers), registration/maps (GT), and inserts (scene-add helper) per 64-body chunk ----
 namespace {
 // The lambda: push r13; sub rsp,70h; mov rax,[rcx]; lea r13,[rcx+8]; cmp byte [rax],0; jne; mov rcx,[r13]; call Create
 constexpr char kLambda[] = "41 55 48 83 EC 70 48 8B 01 4C 8D 69 08 80 38 00 75 ?? 49 8B 4D 00 E8";
@@ -1235,7 +1106,6 @@ std::atomic<bool> g34On{false};
 std::unique_ptr<std::atomic<uint8_t>[]> g_sliceFlags;
 int g_sliceFlagsCap = 0;
 std::atomic<uint64_t> s34Calls{0}, s34Bodies{0}, s34Us{0}, s34WaitUs{0}, s34GtSlices{0}, s34TailUs{0};
-uint8_t* g34ExecCall = nullptr;  // InitStaticBodies' call of ExecuteWrite
 
 struct Ctx34 {
     uint8_t* h;
@@ -1274,10 +1144,10 @@ void WaitSlice(int s, int lastRequiredSlice, Ctx34& c)
         if (g_job.sliceDone[s].load(std::memory_order_acquire)) break;
         const int k = ClaimThrough(c.gen, bound);
         if (k >= 0) { RunOneSlice(k); ++c.gtSlices; continue; }
-        if (!t0) t0 = NowUs();
+        if (!t0) t0 = util::NowUs();
         WaitWord(g_job.done, g_doneGate, [done](int v) { return v != done; });
     }
-    if (t0) c.waitUs += NowUs() - t0;
+    if (t0) c.waitUs += util::NowUs() - t0;
 }
 
 bool ChunkHasPostFlag(const UeArray& b)
@@ -1329,12 +1199,12 @@ void ChunkLoop(void* p)
         t_stream = t_streamSync = false;
     }
     if (c.stream) {
-        const uint64_t t0 = NowUs();
+        const uint64_t t0 = util::NowUs();
         g_ps.closed.store(true, std::memory_order_release);
         SignalStream();
         WaitForSingleObject(g_pipeDone, INFINITE);
         g_ps.active.store(false, std::memory_order_relaxed);
-        c.tailUs = NowUs() - t0;
+        c.tailUs = util::NowUs() - t0;
     }
 }
 
@@ -1353,7 +1223,7 @@ bool PipelinedCreate(uint8_t* h, UeArray* bodies, UeArray* transforms, int n, bo
     if (!solver || !*reinterpret_cast<uint8_t**>(solver + gp.lockOff)) return false;
     const bool stream = g_pipeInstalled && g_pipeOn.load(std::memory_order_relaxed) && g_pipeGo &&
                         *reinterpret_cast<void**>(scene + gp.collOff) != nullptr;
-    const uint64_t t0 = NowUs();
+    const uint64_t t0 = util::NowUs();
     // The game's first instance (the last one), alone on the game thread, first: first-use initialisations (ParallelStaticBodies).
     alignas(16) uint8_t copy[kHelperCopy];
     memcpy(copy, h, kHelperCopy);
@@ -1392,7 +1262,7 @@ bool PipelinedCreate(uint8_t* h, UeArray* bodies, UeArray* transforms, int n, bo
     LeaveCriticalSection(&g_jobLock);
     s34Calls.fetch_add(1, std::memory_order_relaxed);
     s34Bodies.fetch_add(static_cast<uint64_t>(n), std::memory_order_relaxed);
-    s34Us.fetch_add(NowUs() - t0, std::memory_order_relaxed);
+    s34Us.fetch_add(util::NowUs() - t0, std::memory_order_relaxed);
     s34WaitUs.fetch_add(ctx.waitUs, std::memory_order_relaxed);
     s34TailUs.fetch_add(ctx.tailUs, std::memory_order_relaxed);
     s34GtSlices.fetch_add(static_cast<uint64_t>(ctx.gtSlices), std::memory_order_relaxed);
@@ -1415,7 +1285,7 @@ bool FindPipelinedBodyCreation()
     for (size_t i = 4; i + 7 < 0x60 && !exec; ++i) {
         const uint8_t* p = after + i;
         if (!thunk && p[0] == 0x48 && p[1] == 0x8D && p[2] == 0x05) thunk = RipTarget(p, 3, 7);
-        else if (thunk && p[0] == 0xE8) { exec = RipTarget(p, 1, 5); g34ExecCall = const_cast<uint8_t*>(p); }
+        else if (thunk && p[0] == 0xE8) exec = RipTarget(p, 1, 5);
     }
     if (!thunk || !exec || !game.text.Contains(thunk) || !game.text.Contains(exec)) return Fail34("ExecuteWrite call not found");
     // The je after the creation call must skip exactly that call (InitStaticBodies' end follows it).
@@ -1471,6 +1341,7 @@ void LogPipelinedBodyCreationStats()
         d[5], d[6]);
 }
 
+#ifdef OPF_SELFTEST
 bool PipelinedBodyCreationInfo(uint8_t** sites, uint32_t* offsets)
 {
     if (!g34Found) return false;
@@ -1509,5 +1380,6 @@ int StaticBodiesTestChunkEndSlice(int start, int n, int slices)
 {
     return ChunkEndSlice(start, n, slices);
 }
+#endif
 
 }  // namespace opf

@@ -62,6 +62,7 @@
 // SharedMemoryGpu=0 keeps the fixes as on a GPU with its own memory, 1 acts as on a shared-memory GPU on any PC (how the
 // path is tested on a desktop). Live; one log line per change, naming the reasons (UMA, Wine, RAM).
 #include "common.h"
+#include "util.h"
 
 #include <d3d12.h>
 #include <dxgi1_4.h>
@@ -129,30 +130,20 @@ struct Finder {
     int candidates = 0;
 };
 
-bool ReadWord(const void* at, const uint8_t** out)
-{
-    __try {
-        *out = *static_cast<const uint8_t* const*>(at);
-        return true;
-    } __except (EXCEPTION_EXECUTE_HANDLER) {
-        return false;
-    }
-}
-
 // A COM object of the runtime: its first word points to a vtable in a read-only part of a D3D12 module, and the vtable's
 // first entry (QueryInterface) into the same module. Only then is it asked anything.
 ID3D12Device* TryCandidate(Finder& f, uintptr_t value)
 {
     const void* p = reinterpret_cast<const void*>(value);
     const uint8_t *vtable = nullptr, *qi = nullptr;
-    if (!Readable(p, sizeof(void*)) || !ReadWord(p, &vtable)) return nullptr;
+    if (!Readable(p, sizeof(void*)) || !util::SafeRead(p, vtable)) return nullptr;
     const Range* mod = nullptr;
     for (const Range& m : f.mods)
         if (m.lo && vtable >= m.lo && vtable < m.hi) mod = &m;
     if (!mod) return nullptr;
     MEMORY_BASIC_INFORMATION mbi;
     if (!VirtualQuery(vtable, &mbi, sizeof mbi) || (mbi.Protect & 0xFF) != PAGE_READONLY) return nullptr;
-    if (!ReadWord(vtable, &qi) || qi < mod->lo || qi >= mod->hi) return nullptr;
+    if (!util::SafeRead(vtable, qi) || qi < mod->lo || qi >= mod->hi) return nullptr;
     ++f.candidates;
     return AskForDevice(reinterpret_cast<IUnknown*>(value));
 }
@@ -974,7 +965,9 @@ void LastMarkers(const D3D12_AUTO_BREADCRUMB_NODE1* n, UINT end, int count, char
 // the same queue (the GPU stopped between lists), how the one ended and how the other begins.
 // The facts CrashReport's summary prints (filled while DRED is read; the last report's)
 GpuCrashFacts g_facts;
+#ifdef OPF_SELFTEST
 uint64_t g_testFaultVa = 0;  // self-test only: a page-fault VA when DRED has none
+#endif
 // The 0x8000 handler's report as written to the log (for the crash file): "  line\n" each, the "[gpucrash] " prefix dropped
 constexpr size_t kGpuText = 48u << 10;
 char g_gpuText[kGpuText];
@@ -1189,12 +1182,14 @@ void LogDred(ID3D12Device* device)
         } else Log("[gpucrash] no GPU page fault recorded");
     }
     dred1->Release();
+#ifdef OPF_SELFTEST
     if (!faultVa && g_testFaultVa) {
         faultVa = g_testFaultVa;
         Log("[gpucrash] self-test: page fault at VA 0x%llX injected (WARP's removed device has none)", static_cast<unsigned long long>(faultVa));
         strcpy_s(g_facts.dredThere, "none (self-test)");
         strcpy_s(g_facts.dredFreed, "none (self-test)");
     }
+#endif
     g_facts.va = faultVa;
     g_facts.pageFault = faultVa != 0;
     GpuMemoryRecordReport(faultVa);
@@ -1414,10 +1409,8 @@ void UpdateMemory(const Config& cfg, MemoryRelief* relief)
             s.framesKnown = true;
             s.frames = frames;
             s.worstFrameUs = maxUs;
-            static LARGE_INTEGER qpf{};
-            if (!qpf.QuadPart) QueryPerformanceFrequency(&qpf);
             if (const volatile uint32_t* gpu = FindGpuFrameTime())
-                s.gpuFrameUs = static_cast<uint32_t>(static_cast<uint64_t>(*gpu) * 1000000ull / static_cast<uint64_t>(qpf.QuadPart));
+                s.gpuFrameUs = static_cast<uint32_t>(static_cast<uint64_t>(*gpu) * 1000000ull / util::QpcFreq());
         }
     }
     g_lastVram.store(s.vram, std::memory_order_relaxed);
@@ -1479,7 +1472,7 @@ void LogMemoryStats()
 
 void SetGpuCrashIniPath(const wchar_t* path) { wcsncpy_s(g_iniPathCopy, path, _TRUNCATE); }
 
-
+#ifdef OPF_SELFTEST
 void GpuCrashReportTestBreadcrumbs(const void* headNode1) { LogBreadcrumbs(static_cast<const D3D12_AUTO_BREADCRUMB_NODE1*>(headNode1)); }
 
 // Self-test: three fake samples in the ring (the newest now), then the context and history lines.
@@ -1573,6 +1566,7 @@ void MemoryReliefTestSharedGpu(GpuMemoryKind kind, int mode, bool wine, uint64_t
     ApplySharedGpu(SharedMemoryGpuWanted(mode, GameGpuMemoryKind(), wine, ramMB), relief);
     g_gpuKind = was;
 }
+#endif  // OPF_SELFTEST
 
 // ---- for CrashReport / HangReport (crash_report.cpp): the GPU report's parts, printed through the log's sink ----
 const GpuCrashFacts& GpuCrashFactsNow() { return g_facts; }

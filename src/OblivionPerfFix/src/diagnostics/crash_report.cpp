@@ -1,47 +1,7 @@
-// CrashReport and HangReport (worker pubdiagbuild, 2026-11-28).
-// When the game crashes or its main thread stops finishing frames, OblivionPerfFix-crash.txt (next to the DLL) says where:
-// the faulting module and offset, the thread, its call stack, which of our keys' code is on it, and what happened in the last
-// minute (the event ring). Plain text, one fact per line; module names only, never paths (paths hold the Windows user name).
-//
-// The report file: opened at start-up and at once marked for deletion (FileDispositionInfo), so a session without a record
-// leaves no file however it ends; the first record clears the mark. A previous non-empty report is kept as .1.txt.
-//
-// Crash record ([General] CrashReport=1, start-up only):
-//  - A vectored exception handler, first in the list, ALWAYS returns EXCEPTION_CONTINUE_SEARCH: it never handles an exception
-//    and never changes a register or the thread's last error. For the fatal-type codes (access violation, in-page error,
-//    illegal instruction, division by zero, stack overflow, heap corruption, UE's fatal error 0x4000 and GPU crash 0x8000, ...)
-//    it copies the code, address, five registers and a 32-frame stack walk (RtlLookupFunctionEntry / RtlVirtualUnwind, every
-//    read guarded) into one of 16 fixed slots. No heap, no lock, no formatting there (~5 us per such exception; ~20 ns for
-//    every other code). C++ throws only note their address per thread.
-//  - A first-chance exception is not yet a crash. A slot becomes a record only once it is shown to be fatal:
-//    (1) the game ends through the exe's TerminateProcess import with an exit code other than 0 (UE's crash path ends with 3
-//        after its own crash report, UE 5.3 LaunchWindows.cpp / WindowsPlatformMisc.cpp): the calling thread's slot, else the
-//        newest one <= 120 s old;
-//    (2) the watchdog thread finds the thread still inside that exception's dispatch 3 s after it (UE's ReportCrash waiting
-//        for its minidump, or WER): the thread is stopped for a few microseconds (stack copy), and its walked stack still holds
-//        KiUserExceptionDispatcher or RtlRaiseException around the exception's context record. Otherwise the exception was
-//        handled: the slot is dropped and counted ("first-chance fatal-type exceptions handled" in the stats line);
-//    (3) DLL_PROCESS_DETACH (ExitProcess) with a slot <= 120 s old, unless the game had asked to exit (PostQuitMessage).
-//  - The record is written by the watchdog thread (a thread of ours whose C runtime is set up); TerminateProcess waits for it
-//    up to 10 s, then writes itself. The log gets a 3-line summary through try-locks only.
-//
-// Hang record ([General] HangReport=1, HangReportSeconds=10; start-up install, seconds live):
-//  - The clock: the engine's GFrameCounter (found by ConditionalCollectGarbage's code, gc_pass_after_busy.cpp; works on the
-//    Game Pass exe too), else NpcCreationPacing's frame count. The watchdog wakes every 500 ms; a frame's open time counts only
-//    its own ticks, each capped at 1 s (a PC sleep or a suspended process is no hang). Armed after the first frame; off for the
-//    rest of the session once the game asks to exit (the exe's PostQuitMessage import on the game thread: UE spends ~10 s
-//    without frames in its exit) and while a debugger is attached.
-//  - A frame open HangReportSeconds: one record with every thread's stack (each stopped one at a time for GetThreadContext and
-//    a <= 128 KB stack copy, walked after it runs again), the render thread's frames, the event ring, the memory history and
-//    the D3D12 device's removed reason (+ DRED when removed; asked by a helper thread, waited for 3 s at most). 2 x the time:
-//    the stacks again. A frame that ends later gets one "ended after" line. At most 3 records per session. Nothing is killed,
-//    resumed, skipped or changed.
-//
-// The event ring: 512 x 64 B (static), written lock-free by the producers (CrashEvent), printed by every record.
-//
-// No dbghelp, no heap use in the exception handler, no loader lock (VirtualQuery + K32GetMappedFileNameW for modules), only
-// try-locks with a 200 ms limit; nothing in the network.
+// CrashReport & HangReport: writes OblivionPerfFix-crash.txt (next to DLL) on fatal crash or main-thread hang.
+// Delete-on-close until first record; lock-free 512x64B event ring; no dbghelp/heap/loader-lock in VEH.
 #include "common.h"
+#include "util.h"
 #include "../core/rollback_safe.h"
 
 #include <intrin.h>
@@ -73,9 +33,8 @@ constexpr DWORD kStackOverflow = 0xC00000FD, kCppThrow = 0xE06D7363, kUeAssert =
 
 int g_lateCheckMs = 3000;  // rule 2's age (the self-test lowers it)
 
-inline uint64_t Qpc() { LARGE_INTEGER q; QueryPerformanceCounter(&q); return static_cast<uint64_t>(q.QuadPart); }
-int64_t g_freq = 1;
-inline double QSec(int64_t q) { return static_cast<double>(q) / static_cast<double>(g_freq); }
+inline uint64_t Qpc() { return util::NowTicks(); }
+inline double QSec(int64_t q) { return static_cast<double>(q) / static_cast<double>(util::QpcFreq()); }
 
 // ---------------------------------------------------------------------------------------------------------------- state
 std::atomic<bool> g_crashOn{false}, g_hangOn{false}, g_ringOn{false};
@@ -635,50 +594,7 @@ const char* ThreadLabel(DWORD tid)
     return "";
 }
 
-// A module's file version from its mapped resource section (RT_VERSION's VS_FIXEDFILEINFO; no version.dll call)
-bool FileVersion(const uint8_t* b, uint32_t* ms, uint32_t* ls)
-{
-    __try {
-        const auto* nt = reinterpret_cast<const IMAGE_NT_HEADERS64*>(b + reinterpret_cast<const IMAGE_DOS_HEADER*>(b)->e_lfanew);
-        const IMAGE_DATA_DIRECTORY& d = nt->OptionalHeader.DataDirectory[IMAGE_DIRECTORY_ENTRY_RESOURCE];
-        if (!d.VirtualAddress) return false;
-        const uint8_t* root = b + d.VirtualAddress;
-        auto entries = [](const uint8_t* dir) {
-            return reinterpret_cast<const IMAGE_RESOURCE_DIRECTORY_ENTRY*>(dir + sizeof(IMAGE_RESOURCE_DIRECTORY));
-        };
-        auto count = [](const uint8_t* dir) {
-            const auto* r = reinterpret_cast<const IMAGE_RESOURCE_DIRECTORY*>(dir);
-            return static_cast<int>(r->NumberOfNamedEntries) + r->NumberOfIdEntries;
-        };
-        const uint8_t* level = nullptr;
-        for (int i = 0; i < count(root); ++i) {
-            const auto& e = entries(root)[i];
-            if (!e.NameIsString && e.Id == 16 && e.DataIsDirectory) level = root + e.OffsetToDirectory;  // RT_VERSION
-        }
-        for (int depth = 0; level && depth < 2; ++depth) {  // name, then language: the first of each
-            if (!count(level)) return false;
-            const auto& e = entries(level)[0];
-            if (depth == 0 && !e.DataIsDirectory) return false;
-            if (depth == 0) { level = root + e.OffsetToDirectory; continue; }
-            if (e.DataIsDirectory) return false;
-            const auto* de = reinterpret_cast<const IMAGE_RESOURCE_DATA_ENTRY*>(root + e.OffsetToData);
-            const uint8_t* p = b + de->OffsetToData;
-            for (uint32_t k = 0; k + 52 <= de->Size && k < 512; k += 4) {
-                uint32_t sig;
-                memcpy(&sig, p + k, 4);
-                if (sig != 0xFEEF04BD) continue;
-                memcpy(ms, p + k + 8, 4);
-                memcpy(ls, p + k + 12, 4);
-                return true;
-            }
-        }
-    } __except (EXCEPTION_EXECUTE_HANDLER) {
-    }
-    return false;
-}
-
-// The version resource's strings (StringFileInfo, the first table): ProductName, FileDescription, FileVersion. A plain walk of
-// the VS_VERSIONINFO blocks in the mapped image (no version.dll call: this DLL is the game's version.dll).
+// Version resource blob (RT_VERSION, first name & language; no version.dll call since this DLL is version.dll).
 const uint8_t* VersionBlob(const uint8_t* b, uint32_t* size)
 {
     __try {
@@ -704,6 +620,23 @@ const uint8_t* VersionBlob(const uint8_t* b, uint32_t* size)
     } __except (EXCEPTION_EXECUTE_HANDLER) {
         return nullptr;
     }
+}
+
+bool FileVersion(const uint8_t* b, uint32_t* ms, uint32_t* ls)
+{
+    uint32_t size = 0;
+    const uint8_t* p = VersionBlob(b, &size);
+    if (!p) return false;
+    __try {
+        for (uint32_t k = 0; k + 52 <= size && k < 512; k += 4) {
+            if (util::ReadUnaligned<uint32_t>(p + k) != 0xFEEF04BDu) continue;
+            *ms = util::ReadUnaligned<uint32_t>(p + k + 8);
+            *ls = util::ReadUnaligned<uint32_t>(p + k + 12);
+            return true;
+        }
+    } __except (EXCEPTION_EXECUTE_HANDLER) {
+    }
+    return false;
 }
 
 inline const uint8_t* Align4(const uint8_t* p, const uint8_t* base) { return base + ((p - base + 3) & ~static_cast<ptrdiff_t>(3)); }
@@ -2294,7 +2227,7 @@ DWORD WINAPI Watchdog(void*)
         const double ms = static_cast<double>(g_hangMs.load(std::memory_order_relaxed));
         const int st = HangAdvance(clock, frames, QSec(static_cast<int64_t>(now)) * 1000.0, ms, 2 * ms, InModalLoop(g_gtTid.load() ? g_gtTid.load() : g_mainTid));
         if (st == 1) {
-            epStart = now - static_cast<uint64_t>(clock.openMs / 1000.0 * static_cast<double>(g_freq));
+            epStart = now - static_cast<uint64_t>(clock.openMs / 1000.0 * static_cast<double>(util::QpcFreq()));
             CrashEvent(kEvHang, 1, static_cast<uint64_t>(clock.openMs / 1000.0));
             episode = records < kMaxHangRecords;
             if (episode) { ++records; WriteHang(1, clock.openMs / 1000.0, frames, rt0, pacing0); }
@@ -2366,9 +2299,6 @@ bool OpenReportFile(const wchar_t* dir)
 
 bool StartCommon(const wchar_t* dir)
 {
-    LARGE_INTEGER f;
-    QueryPerformanceFrequency(&f);
-    g_freq = f.QuadPart ? f.QuadPart : 1;
     g_startQpc = Qpc();
     {
         FILETIME created, exited, kernel, user, nowFt;
@@ -2376,7 +2306,7 @@ bool StartCommon(const wchar_t* dir)
             GetSystemTimeAsFileTime(&nowFt);
             const uint64_t c = (static_cast<uint64_t>(created.dwHighDateTime) << 32) | created.dwLowDateTime;
             const uint64_t t = (static_cast<uint64_t>(nowFt.dwHighDateTime) << 32) | nowFt.dwLowDateTime;
-            if (t > c) g_startQpc -= static_cast<uint64_t>(static_cast<double>(t - c) / 1e7 * static_cast<double>(g_freq));
+            if (t > c) g_startQpc -= static_cast<uint64_t>(static_cast<double>(t - c) / 1e7 * static_cast<double>(util::QpcFreq()));
         }
     }
     g_qit = reinterpret_cast<NtQitFn>(GetProcAddress(GetModuleHandleW(L"ntdll.dll"), "NtQueryInformationThread"));
@@ -2654,10 +2584,10 @@ void CrashReportFrame(const uint8_t* tes, bool travel)
     const uint64_t now = Qpc();
     if (!g_gtTid.load(std::memory_order_relaxed)) g_gtTid.store(GetCurrentThreadId(), std::memory_order_relaxed);
     if (g_fsLastQpc && now > g_fsLastQpc) {
-        const double us = static_cast<double>(now - g_fsLastQpc) * 1e6 / static_cast<double>(g_freq);
+        const double us = util::TicksToUs(now - g_fsLastQpc);
         const uint32_t u = us > 4e9 ? 0xFFFFFFFFu : static_cast<uint32_t>(us);
         g_fsFrames.fetch_add(1, std::memory_order_relaxed);
-        if (u > g_fsMaxUs.load(std::memory_order_relaxed)) g_fsMaxUs.store(u, std::memory_order_relaxed);
+        util::AtomicMax(g_fsMaxUs, u);
     }
     g_fsLastQpc = now;
     g_pacingLast.store(now, std::memory_order_relaxed);
@@ -2750,6 +2680,7 @@ void CrashReportLogStats()
     if (len) Log("[crash] first-chance places: %s", line);
 }
 
+#ifdef OPF_SELFTEST
 // ---------------------------------------------------------------------------------------------------------------- self-test
 namespace {
 struct StArg { HANDLE ev; std::atomic<int> state; int mode; };
@@ -2857,9 +2788,6 @@ int CrashReportSelfTest(const wchar_t* dir)
     // the ring: wrap-around, order, no torn entry with 8 writers
     {
         g_ringOn.store(true);
-        LARGE_INTEGER f;
-        QueryPerformanceFrequency(&f);
-        g_freq = f.QuadPart;
         const uint64_t h0 = g_ringHead.load();
         struct W { static DWORD WINAPI Run(void* p) {
             const uint64_t id = reinterpret_cast<uint64_t>(p);
@@ -2894,9 +2822,6 @@ int CrashReportSelfTest(const wchar_t* dir)
     }
     // S-076: the hang summary's render-thread line
     {
-        LARGE_INTEGER f;
-        QueryPerformanceFrequency(&f);
-        g_freq = f.QuadPart;
         const uint8_t* const savedSelf = g_selfBase;
         MEMORY_BASIC_INFORMATION mbi{};
         VirtualQuery(reinterpret_cast<const void*>(&RenderThreadNote), &mbi, sizeof mbi);
@@ -2909,7 +2834,7 @@ int CrashReportSelfTest(const wchar_t* dir)
                        strstr(note, "OblivionPerfFix code on its stack") && strstr(note, "(top ntdll.dll+");
         Log("[crash] self-test: render thread note: %s", note);
         const bool b = !RenderThreadNote(note, sizeof note, pcs, 3, 1234, true, 3, 0.1, Qpc());
-        FrameGenConfigureTestInside(1234, Qpc() - 3 * static_cast<uint64_t>(g_freq), static_cast<uintptr_t>(pcs[2]), 0);
+        FrameGenConfigureTestInside(1234, Qpc() - 3 * static_cast<uint64_t>(util::QpcFreq()), static_cast<uintptr_t>(pcs[2]), 0);
         const bool c = RenderThreadNote(note, sizeof note, pcs, 3, 1234, false, 0, 0, Qpc()) && strstr(note, "frames not counted") &&
                        strstr(note, "inside AMD's frame generation configure") && strstr(note, "\"off\"") && strstr(note, "for 3.0 s");
         Log("[crash] self-test: render thread note: %s", note);
@@ -3066,7 +2991,7 @@ int CrashReportSelfTest(const wchar_t* dir)
         ExitDecision(3, 4242);  // only the probe pending: an error exit with no crash seen -> every thread's stack (stage 3)
         const bool probeSkipped = probe.state.load() == kPending && g_records.load() == r0 + 1;
         g_fileKept.store(false);
-        fake(real, reinterpret_cast<uint64_t>(&StFault) + 2, static_cast<uint64_t>(g_freq / 10));
+        fake(real, reinterpret_cast<uint64_t>(&StFault) + 2, static_cast<uint64_t>(util::QpcFreq() / 10));
         real.state.store(kPending);
         r0 = g_records.load();
         ExitDecision(3, 4242);
@@ -3223,7 +3148,7 @@ int CrashReportSelfTest(const wchar_t* dir)
               "hang record: written with the stacks, the events and the GPU line");
         // a hang record written after the game was asked to quit says so (a shutdown wait), and one before does not
         check(!strstr(buf, "asked to quit"), "hang record: no shutdown note while no quit was asked");
-        g_quitAnyQpc.store((Qpc() - 3 * g_freq) | 1);
+        g_quitAnyQpc.store((Qpc() - 3 * static_cast<uint64_t>(util::QpcFreq())) | 1);
         WriteHang(1, 10.0, 124, 0, 0);
         ReadAll(file, buf, sizeof buf);
         const char* note = strstr(buf, "note: written after the game was asked to quit (");
@@ -3283,5 +3208,6 @@ bool CrashReportTestGpuRecord(const wchar_t* dir)
     g_file = INVALID_HANDLE_VALUE;
     return true;
 }
+#endif  // OPF_SELFTEST
 
 }  // namespace opf

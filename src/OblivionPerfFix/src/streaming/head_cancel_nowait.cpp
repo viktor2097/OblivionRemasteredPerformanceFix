@@ -44,7 +44,9 @@
 // composite vtables (slot 3 the composite cancel, slot 9 the child-done step, slot 10 the post with its state-6 check;
 // QueuedPlayer found once and left out).
 #include "common.h"
+#include "detour.h"
 #include "rollback_safe.h"
+#include "util.h"
 
 #include <atomic>
 #include <cstring>
@@ -103,7 +105,7 @@ struct Item {
     uint8_t* parent;
     uint64_t mgr;
     DWORD thread;
-    int64_t t0;
+    uint64_t t0;
 };
 
 struct Ctx {
@@ -112,16 +114,19 @@ struct Ctx {
     Item items[kHeadCancelMax] = {};
     std::atomic<int> count{0};
     std::atomic<uint64_t> deferred{0}, finished{0}, full{0}, maxHeldUs{0}, faceCacheSet{0}, offOt{0};
+#ifdef OPF_SELFTEST
     std::atomic<uint32_t> testOt{0};  // self-test: 1 = the calling thread counts as the OblivionThread, 2 = it does not
+#endif
 };
 
 Ctx g_ctx;
 HeadCancelCtx g_api{};
 bool g_installed = false;
+#ifdef OPF_SELFTEST
 uint8_t* g_site = nullptr;
 uint8_t* g_stub = nullptr;
+#endif
 uint64_t g_loggedDeferred = 0, g_loggedFull = 0;
-double g_qpcPerUs = 1;
 
 int32_t Load32(const uint8_t* p) { return reinterpret_cast<const volatile int32_t*>(p)[0]; }
 void* VtOf(const uint8_t* obj) { return *reinterpret_cast<void* const*>(obj); }
@@ -135,25 +140,14 @@ void Release(uint8_t* obj)
     }
 }
 
-int64_t Now()
-{
-    LARGE_INTEGER t;
-    QueryPerformanceCounter(&t);
-    return t.QuadPart;
-}
-
-void MaxInto(std::atomic<uint64_t>& a, uint64_t v)
-{
-    uint64_t cur = a.load(std::memory_order_relaxed);
-    while (v > cur && !a.compare_exchange_weak(cur, v, std::memory_order_relaxed)) {}
-}
-
 thread_local int t_ot = -1;  // -1 not checked yet, 1 = the thread the game names "OblivionThread", 0 = any other
 
 // The thread the game names "OblivionThread" (SetThreadDescription; as RiderBindGuard and OblivionThreadCaches tell it).
-bool OnOblivionThread(const Ctx& c)
+bool OnOblivionThread([[maybe_unused]] const Ctx& c)
 {
+#ifdef OPF_SELFTEST
     if (const uint32_t t = c.testOt.load(std::memory_order_relaxed)) return t == 1;
+#endif
     if (t_ot >= 0) return t_ot == 1;
     using DescFn = HRESULT(WINAPI*)(HANDLE, PWSTR*);
     static const auto desc = reinterpret_cast<DescFn>(GetProcAddress(GetModuleHandleW(L"kernel32.dll"), "GetThreadDescription"));
@@ -206,7 +200,7 @@ bool Defer(Ctx& c, uint64_t mgr, uint8_t* child, uint8_t* parent)
     }
     AddRef(child);
     AddRef(parent);
-    c.items[n] = Item{child, parent, mgr, GetCurrentThreadId(), Now()};
+    c.items[n] = Item{child, parent, mgr, GetCurrentThreadId(), util::NowTicks()};
     c.count.store(n + 1, std::memory_order_relaxed);
     ReleaseSRWLockExclusive(&c.lock);
     c.deferred.fetch_add(1, std::memory_order_relaxed);
@@ -232,14 +226,14 @@ int Drain(Ctx& c)
     }
     c.count.store(n, std::memory_order_relaxed);
     ReleaseSRWLockExclusive(&c.lock);
-    const int64_t now = Now();
+    const uint64_t now = util::NowTicks();
     for (int i = 0; i < nd; ++i) {
         // state 5: the stock finish (CAS 5 -> 6, the child's finish slot). Nothing else can finish it: only the
         // composite's child loop knows the child, and the composite is cancelled.
         if (Load32(done[i].child + 0xC) == 5) c.api->cancel(done[i].mgr, reinterpret_cast<uint64_t>(done[i].child));
         Release(done[i].child);
         Release(done[i].parent);
-        MaxInto(c.maxHeldUs, static_cast<uint64_t>(static_cast<double>(now - done[i].t0) / g_qpcPerUs));
+        util::AtomicMax(c.maxHeldUs, QpcToMicroseconds(now - done[i].t0, util::QpcFreq()));
     }
     if (nd) c.finished.fetch_add(static_cast<uint64_t>(nd), std::memory_order_relaxed);
     return nd;
@@ -343,11 +337,13 @@ bool Discover(const GameModule& game, HeadCancelNoWaitInfo* d, const char** why)
 
 }  // namespace
 
+#ifdef OPF_SELFTEST
 bool HeadCancelNoWaitDiscover(const GameModule& game, HeadCancelNoWaitInfo* out)
 {
     const char* why = "";
     return Discover(game, out, &why);
 }
+#endif
 
 bool InstallHeadCancelNoWait(bool beforeGameCode, int mode)
 {
@@ -374,16 +370,12 @@ bool InstallHeadCancelNoWait(bool beforeGameCode, int mode)
         Log("[headcancel] HeadCancelNoWait: no memory near the game's code, not installed");
         return false;
     }
-    const int64_t rel = stub - (d.site + 5);
-    if (rel != static_cast<int32_t>(rel)) {
+    if (!util::FitsRel32(d.site + 5, stub)) {
         FreeOwnCode(stub);
         Log("[headcancel] HeadCancelNoWait: stub out of reach, not installed");
         return false;
     }
-    void* const hook = reinterpret_cast<void*>(&LoopCallHook);
-    const uint8_t head[9] = {0x4C, 0x8B, 0xC6, 0xFF, 0x25, 0, 0, 0, 0};
-    memcpy(stub, head, sizeof head);
-    memcpy(stub + sizeof head, &hook, 8);
+    x64::Emitter(stub, 32).bytes({0x4C, 0x8B, 0xC6}).jmpAbs(reinterpret_cast<void*>(&LoopCallHook));
     if (!rollback::SealExecMemoryOrFree(stub, 32, "headcancel")) {
         Log("[headcancel] HeadCancelNoWait: could not make the stub executable, not installed");
         return false;
@@ -394,12 +386,8 @@ bool InstallHeadCancelNoWait(bool beforeGameCode, int mode)
     for (int i = 0; i < d.composites; ++i) g_api.compositeVt[i] = d.compositeVt[i];
     g_api.mode = 1;
     g_ctx.api = &g_api;
-    LARGE_INTEGER f;
-    QueryPerformanceFrequency(&f);
-    g_qpcPerUs = static_cast<double>(f.QuadPart) / 1e6;
     uint8_t call[5] = {0xE8, 0, 0, 0, 0};
-    const int32_t r32 = static_cast<int32_t>(rel);
-    memcpy(call + 1, &r32, 4);
+    util::WriteUnaligned<int32_t>(call + 1, static_cast<int32_t>(stub - (d.site + 5)));
     const rollback::PatchSite site = rollback::PatchSite::MakeCode(d.site, call, sizeof call);
     const rollback::RollbackOutcome ro = rollback::ApplyPatchTransaction(
         std::span<const rollback::PatchSite>(&site, 1), stub, {}, /*liveExposed=*/!beforeGameCode, "headcancel");
@@ -411,8 +399,10 @@ bool InstallHeadCancelNoWait(bool beforeGameCode, int mode)
         Log("[headcancel] HeadCancelNoWait: could not patch the child loop, not installed");
         return false;
     }
+#ifdef OPF_SELFTEST
     g_site = d.site;
     g_stub = stub;
+#endif
     g_installed = true;
     Log("[headcancel] HeadCancelNoWait installed (child loop exe+0x%X, call exe+0x%X of the task cancel exe+0x%X; QueuedHead "
         "vtable exe+0x%X, %d composite vtables, QueuedPlayer left out): a character load being cancelled or finished no "
@@ -438,6 +428,7 @@ void LogHeadCancelNoWaitStats()
         static_cast<unsigned long long>(g_ctx.faceCacheSet.load()), static_cast<unsigned long long>(g_ctx.offOt.load()));
 }
 
+#ifdef OPF_SELFTEST
 bool HeadCancelNoWaitState(HeadCancelNoWaitInfo* out)
 {
     if (!g_installed) return false;
@@ -456,9 +447,6 @@ HeadCancelTest* HeadCancelTestNew(HeadCancelCtx* api)
 {
     auto* t = new HeadCancelTest;
     t->ctx.api = api;
-    LARGE_INTEGER f;
-    QueryPerformanceFrequency(&f);
-    g_qpcPerUs = static_cast<double>(f.QuadPart) / 1e6;
     return t;
 }
 void HeadCancelTestFree(HeadCancelTest* t) { delete t; }
@@ -473,5 +461,6 @@ uint64_t HeadCancelTestFull(HeadCancelTest* t) { return t->ctx.full.load(); }
 void HeadCancelTestOnOt(HeadCancelTest* t, int onOt) { t->ctx.testOt = onOt ? 1u : 2u; }
 uint64_t HeadCancelTestFaceCacheSet(HeadCancelTest* t) { return t->ctx.faceCacheSet.load(); }
 uint64_t HeadCancelTestOffOt(HeadCancelTest* t) { return t->ctx.offOt.load(); }
+#endif
 
 }  // namespace opf

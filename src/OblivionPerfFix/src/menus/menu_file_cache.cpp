@@ -30,7 +30,9 @@
 // the {len, data} block (giving operator new and checking that both of its allocations use it) are checked; the rel32 call is
 // pointed at a jump stub near the game. Any mismatch: not installed, one log line. Start-up only (the patch is not atomic).
 #include "common.h"
-#include "../core/rollback_safe.h"
+#include "detour.h"
+#include "rollback_safe.h"
+#include "util.h"
 
 #include <atomic>
 #include <cstring>
@@ -87,13 +89,6 @@ bool g_full = false;  // a file was left out for the size limit (later smaller f
 std::atomic<bool> g_fullLogged{false};
 std::atomic<uint64_t> g_hits{0}, g_misses{0}, g_stored{0}, g_passed{0}, g_compared{0}, g_different{0};
 std::atomic<uint64_t> g_diskTicks{0}, g_copyTicks{0}, g_diskCalls{0};
-
-uint64_t Now()
-{
-    LARGE_INTEGER t;
-    QueryPerformanceCounter(&t);
-    return static_cast<uint64_t>(t.QuadPart);
-}
 
 // A path with a "Data\Menus\" component pair anywhere (play1125 game check c1: all 503 calls were rejected by the earlier
 // start-anchored test, so the game passes the loader a longer path, e.g. with its data folder in front), or one that starts
@@ -183,9 +178,9 @@ void Store(const char* path, const FileBuf* r)
 
 FileBuf* RealLoad(const char* path, const char* text)
 {
-    const uint64_t t0 = Now();
+    const uint64_t t0 = util::NowTicks();
     FileBuf* const r = g_loader(path, text);
-    g_diskTicks.fetch_add(Now() - t0, std::memory_order_relaxed);
+    g_diskTicks.fetch_add(util::NowTicks() - t0, std::memory_order_relaxed);
     g_diskCalls.fetch_add(1, std::memory_order_relaxed);
     return r;
 }
@@ -227,10 +222,10 @@ FileBuf* LoaderHook(const char* path, const char* text)
             }
             return r;
         }
-        const uint64_t t0 = Now();
+        const uint64_t t0 = util::NowTicks();
         FileBuf* const b = Copy(e);
         if (b) {
-            g_copyTicks.fetch_add(Now() - t0, std::memory_order_relaxed);
+            g_copyTicks.fetch_add(util::NowTicks() - t0, std::memory_order_relaxed);
             g_hits.fetch_add(1, std::memory_order_relaxed);
             return b;
         }
@@ -273,17 +268,14 @@ bool Install(const GameModule& game, const char** why, bool liveExposed = false)
     if (!Discover(game, &d, why)) return false;
     uint8_t* const mem = AllocNearGame(64);
     if (!mem) { *why = "no memory near the game's code"; return false; }
-    const int64_t rel = mem - (d.call + 5);
-    if (rel != static_cast<int32_t>(rel)) {
+    if (!util::FitsRel32(d.call + 5, mem)) {
         FreeOwnCode(mem);
         *why = "out of reach";
         return false;
     }
-    const uint8_t jmpAbs[6] = {0xFF, 0x25, 0, 0, 0, 0};  // jmp [rip]; LoaderHook
-    const void* const hook = reinterpret_cast<void*>(&LoaderHook);
-    memcpy(mem, jmpAbs, 6);
-    memcpy(mem + 6, &hook, 8);
-    if (!rollback::SealExecMemoryOrFree(mem, 64, "menufile")) {
+    x64::Emitter em(mem, 64);
+    em.jmpAbs(reinterpret_cast<void*>(&LoaderHook));
+    if (!em.ok() || !rollback::SealExecMemoryOrFree(mem, 64, "menufile")) {
         *why = "could not make the stub executable";
         return false;
     }
@@ -292,9 +284,8 @@ bool Install(const GameModule& game, const char** why, bool liveExposed = false)
     g_site = d.call;
     if (!g_map) g_map = new std::unordered_map<std::string, Entry>();
     if (!g_pend) g_pend = new std::unordered_map<std::string, Entry>();
-    uint8_t b[5] = {0xE8, 0, 0, 0, 0};
-    const int32_t r = static_cast<int32_t>(rel);
-    memcpy(b + 1, &r, 4);
+    uint8_t b[5] = {0xE8};
+    util::WriteUnaligned<int32_t>(b + 1, static_cast<int32_t>(mem - (d.call + 5)));
     const rollback::PatchSite site = rollback::PatchSite::MakeCode(d.call, b, sizeof b);
     const rollback::RollbackOutcome ro = rollback::ApplyPatchTransaction(
         std::span<const rollback::PatchSite>(&site, 1), mem, {}, liveExposed, "menufile");
@@ -311,8 +302,23 @@ bool Install(const GameModule& game, const char** why, bool liveExposed = false)
     return true;
 }
 
+void ReadStats(MenuFileStats* s)
+{
+    s->hits = g_hits.load();
+    s->misses = g_misses.load();
+    s->stored = g_stored.load();
+    s->passed = g_passed.load();
+    s->compared = g_compared.load();
+    s->different = g_different.load();
+    AcquireSRWLockShared(&g_lock);
+    s->bytes = g_bytes;
+    s->full = g_full;
+    ReleaseSRWLockShared(&g_lock);
+}
+
 }  // namespace
 
+#ifdef OPF_SELFTEST
 bool MenuFileDiscover(const GameModule& game, MenuFileDiscovery* out)
 {
     const char* why = "";
@@ -337,19 +343,8 @@ void MenuFileTestSetFns(void* loader, void* opNew)
     if (!g_pend) g_pend = new std::unordered_map<std::string, Entry>();
 }
 
-void MenuFileTestStats(MenuFileStats* s)
-{
-    s->hits = g_hits.load();
-    s->misses = g_misses.load();
-    s->stored = g_stored.load();
-    s->passed = g_passed.load();
-    s->compared = g_compared.load();
-    s->different = g_different.load();
-    AcquireSRWLockShared(&g_lock);
-    s->bytes = g_bytes;
-    s->full = g_full;
-    ReleaseSRWLockShared(&g_lock);
-}
+void MenuFileTestStats(MenuFileStats* s) { ReadStats(s); }
+#endif
 
 void SetMenuFileCache(int mode)
 {
@@ -379,16 +374,13 @@ void LogMenuFileCacheStats()
     static uint64_t lastHits = 0, lastDisk = 0, lastCompared = 0;
     const uint64_t hits = g_hits.load(), disk = g_diskCalls.load(), compared = g_compared.load();
     if (hits == lastHits && disk == lastDisk && compared == lastCompared) return;
-    LARGE_INTEGER f;
-    QueryPerformanceFrequency(&f);
-    const uint64_t freq = f.QuadPart ? static_cast<uint64_t>(f.QuadPart) : 1;
     MenuFileStats s{};
-    MenuFileTestStats(&s);
-    const uint64_t diskUs = QpcToMicroseconds(g_diskTicks.load(), freq), copyUs = QpcToMicroseconds(g_copyTicks.load(), freq);
+    ReadStats(&s);
+    const double diskMs = util::TicksToMs(g_diskTicks.load()), copyMs = util::TicksToMs(g_copyTicks.load());
     Log("[menufile] menu files from memory: %llu (total %llu, %.2f ms copying); read by the game: %llu (total %llu, %.2f ms, "
         "%llu not cached kinds); kept %llu files, %zu KB%s; verify: %llu compared, %llu different",
-        static_cast<unsigned long long>(hits - lastHits), static_cast<unsigned long long>(hits), copyUs / 1000.0,
-        static_cast<unsigned long long>(disk - lastDisk), static_cast<unsigned long long>(disk), diskUs / 1000.0,
+        static_cast<unsigned long long>(hits - lastHits), static_cast<unsigned long long>(hits), copyMs,
+        static_cast<unsigned long long>(disk - lastDisk), static_cast<unsigned long long>(disk), diskMs,
         static_cast<unsigned long long>(s.passed), static_cast<unsigned long long>(s.stored), s.bytes >> 10,
         s.full ? " (full)" : "", static_cast<unsigned long long>(s.compared), static_cast<unsigned long long>(s.different));
     lastHits = hits;

@@ -48,8 +48,7 @@
 // but the player (their controllers are AI controllers: stock). Start-up install (one call target, before game code),
 // then live (`RiddenHorseRemovalFix=0`: AActor::Destroy as stock). Not found (patterns, offsets that disagree) or
 // another mod's hook on the site: not installed, one log line.
-#include "common.h"
-#include "rollback_safe.h"
+#include "guard_common.h"
 
 #include <windows.h>
 
@@ -59,6 +58,10 @@
 
 namespace opf {
 namespace {
+
+using guard::FNameFn;
+using guard::kObjFlags;
+using ue::NameId;
 
 // Destroy_Actor's handler (exe+0x47282D0), from its second class test to the handle release (exe+0x4728490):
 //   call class; mov rdx,[rdi+10h]; mov rsi,[rsp+40h]; ... IsA ...; call class; ... IsA ...; jz +2; xor edi,edi;
@@ -186,11 +189,6 @@ constexpr const char* kAvSet = "48 89 5C 24 18 48 89 6C 24 20 56 57 41 57 48 83 
 
 constexpr uint32_t kDead = 0x60000000;  // the flag test the game's code uses on these objects (+8)
 constexpr size_t kStubSize = 32;
-// UE 5.3 reflection layouts (as FurnitureStandUpFix / WeaponCameraStateFix): UObjectBase ClassPrivate +0x10, NamePrivate
-// +0x18; UStruct SuperStruct +0x40, ChildProperties +0x50; FField Next +0x18, NamePrivate +0x20; FProperty ElementSize
-// +0x34, Offset_Internal +0x44.
-constexpr size_t kObjFlags = 0x08, kObjClass = 0x10, kObjName = 0x18, kStructSuper = 0x40, kStructProps = 0x50;
-constexpr size_t kFieldNext = 0x18, kFieldName = 0x20, kPropElementSize = 0x34, kPropOffset = 0x44;
 constexpr int kMaxLogged = 20;
 constexpr uint32_t kCtrlPawn = 0x2D8;  // AController::Pawn (UE 5.3 layout of this build; read only for log lines)
 // AActor::RootComponent and the component's world location (3 doubles; the layout NpcCreationPacing finds in this build):
@@ -198,12 +196,6 @@ constexpr uint32_t kCtrlPawn = 0x2D8;  // AController::Pawn (UE 5.3 layout of th
 constexpr uint32_t kRootComp = 0x1A0, kCompLocation = 0x280;
 constexpr double kSnapWarnUnits = 500.0;  // 5 m
 
-struct NameId {
-    uint32_t index = 0, number = 0;
-    bool operator==(const NameId& o) const { return index == o.index && number == o.number; }
-    bool valid() const { return index != 0; }
-};
-using FNameFn = NameId* (*)(NameId* out, const wchar_t* name, int findType);
 using DestroyFn = bool (*)(void* actor, bool netForce, bool modifyLevel);
 using RequestFn = uint8_t (*)(void* comp, bool quick);
 using WeakGetFn = uint8_t* (*)(const void* weak);
@@ -228,6 +220,7 @@ std::atomic<uint64_t> g_calls{0}, g_player{0}, g_requested{0}, g_swapped{0}, g_k
 // a kept case (game thread writes, the monitor thread's stats line reads): did the player controller reach the rider?
 std::atomic<uint8_t*> g_keptPc{nullptr}, g_keptRider{nullptr};
 uint64_t g_loggedPlayer = 0;
+#ifdef OPF_SELFTEST
 bool g_testFailTravelWrite = false, g_testFailRestore = false;  // self-test only: the install's failure paths
 struct TestWriteCtx {
     uint8_t* site0 = nullptr;
@@ -250,6 +243,7 @@ bool TestWriteCode(void* at, std::span<const uint8_t> bytes)
     }
     return WriteCode(at, bytes);
 }
+#endif
 int g_logged = 0;
 
 bool Fail(const char* why)
@@ -258,38 +252,14 @@ bool Fail(const char* why)
     return false;
 }
 
-template <class T> bool Rd(const void* p, T* v)
-{
-    if (!p) return false;
-    __try {
-        memcpy(v, p, sizeof(T));
-        return true;
-    } __except (EXCEPTION_EXECUTE_HANDLER) {
-        return false;
-    }
-}
-uint8_t* Ptr(const uint8_t* p, size_t off)
-{
-    uint8_t* v = nullptr;
-    return p && Rd(p + off, &v) ? v : nullptr;
-}
+template <class T> bool Rd(const void* p, T* v) { return util::SafeRead(p, *v); }
+uint8_t* Ptr(const uint8_t* p, size_t off) { return guard::ReadPtrRaw(p, off); }
 bool Alive(const uint8_t* obj)
 {
     uint32_t flags = 0;
     return obj && Rd(obj + kObjFlags, &flags) && (flags & kDead) == 0;
 }
-NameId NameOf(const uint8_t* obj)
-{
-    NameId n;
-    if (obj) Rd(obj + kObjName, &n);
-    return n;
-}
-NameId Lookup(const wchar_t* text)
-{
-    NameId n;
-    if (s.fname) s.fname(&n, text, 0);  // FNAME_Find
-    return n;
-}
+NameId Lookup(const wchar_t* text) { return guard::LookupFName(s.fname, text); }
 void Names()
 {
     if (s.namesTried) return;
@@ -300,36 +270,12 @@ void Names()
         Log("[riddenhorse] the names PlayerController / Rider are not known to the game (%u / %u): nothing to do",
             s.pcName.index, s.riderName.index);
 }
-// the object's class or a parent is named `name`
-bool ClassNamed(const uint8_t* obj, const NameId& name)
-{
-    if (!obj || !name.valid()) return false;
-    const uint8_t* c = Ptr(obj, kObjClass);
-    for (int depth = 0; c && depth < 32; ++depth, c = Ptr(c, kStructSuper))
-        if (NameOf(c) == name) return true;
-    return false;
-}
-bool IsA(const uint8_t* obj, const uint8_t* cls)
-{
-    const uint8_t* c = obj ? Ptr(obj, kObjClass) : nullptr;
-    for (int depth = 0; c && cls && depth < 32; ++depth, c = Ptr(c, kStructSuper))
-        if (c == cls) return true;
-    return false;
-}
-// a pointer property `name` of the struct or a parent: its offset, or 0
+bool ClassNamed(const uint8_t* obj, const NameId& name) { return ue::IsA(obj, name); }
+bool IsA(const uint8_t* obj, const uint8_t* cls) { return guard::IsClassPtr(obj, cls, 32); }
 uint32_t PropOffset(const uint8_t* st, const NameId& name)
 {
-    for (int depth = 0; st && depth < 32; ++depth, st = Ptr(st, kStructSuper)) {
-        const uint8_t* f = Ptr(st, kStructProps);
-        for (int k = 0; f && k < 2048; ++k, f = Ptr(f, kFieldNext)) {
-            NameId fn;
-            if (!Rd(f + kFieldName, &fn) || !(fn == name)) continue;
-            int32_t off = -1, size = -1;
-            if (!Rd(f + kPropOffset, &off) || !Rd(f + kPropElementSize, &size) || size != 8) return 0;
-            return off > 0 && off < 0x4000 ? static_cast<uint32_t>(off) : 0;
-        }
-    }
-    return 0;
+    const int32_t off = ue::PropOffset(st, name, 8, /*walkSuper=*/true, 0x4000);
+    return off > 0 ? static_cast<uint32_t>(off) : 0;
 }
 // the horse's Rider (the character riding it), or null; the offset is the horse class's own Rider property
 struct Pos {
@@ -562,37 +508,20 @@ void TravelWrap(uint8_t* actor, uint32_t reason)
 
 namespace {
 
-void BuildJump(uint8_t* out, const void* target)
-{
-    static const uint8_t head[] = {0xFF, 0x25, 0x00, 0x00, 0x00, 0x00};  // jmp [rip+0]
-    memcpy(out, head, sizeof head);
-    const uint64_t t = reinterpret_cast<uint64_t>(target);
-    memcpy(out + sizeof head, &t, 8);
-}
+void BuildJump(uint8_t* out, const void* target) { x64::Emitter(out, kStubSize).jmpAbs(target); }
 
 // mov rdx,rsi (the combat-set handler's add/remove flag, movzx esi,r8b at its head); jmp [rip+0]
 void BuildCombatStub(uint8_t* out, const void* target)
 {
-    static const uint8_t head[] = {0x48, 0x8B, 0xD6, 0xFF, 0x25, 0x00, 0x00, 0x00, 0x00};
-    memcpy(out, head, sizeof head);
-    const uint64_t t = reinterpret_cast<uint64_t>(target);
-    memcpy(out + sizeof head, &t, 8);
+    x64::Emitter(out, kStubSize).bytes({0x48, 0x8B, 0xD6}).jmpAbs(target);
 }
 
 void BuildStub(uint8_t* out, const void* target)
 {
-    static const uint8_t head[] = {0x49, 0x89, 0xF9, 0xFF, 0x25, 0x00, 0x00, 0x00, 0x00};  // mov r9,rdi; jmp [rip+0]
-    memcpy(out, head, sizeof head);
-    const uint64_t t = reinterpret_cast<uint64_t>(target);
-    memcpy(out + sizeof head, &t, 8);
+    x64::Emitter(out, kStubSize).bytes({0x49, 0x89, 0xF9}).jmpAbs(target);  // mov r9,rdi; jmp [rip+0]
 }
 
-uint32_t Disp(const uint8_t* p)
-{
-    uint32_t v = 0;
-    memcpy(&v, p, 4);
-    return v;
-}
+uint32_t Disp(const uint8_t* p) { return util::ReadUnaligned<uint32_t>(p); }
 
 // Sites 5-8 (S-066 third part): the three actor-value handlers' uses of [pawn+0x7E8]. One unit: all found and consistent,
 // or the part is off (one log line) and sites 1-4 install alone.
@@ -823,14 +752,18 @@ bool InstallRiddenHorseRemovalFix(bool beforeGameCode, bool enabled)
         patchSites[k] = rollback::PatchSite::MakeCode(sites[k], patch[k], 5);
     }
     rollback::RollbackOps ops{};
+#ifdef OPF_SELFTEST
     if (g_testFailTravelWrite || g_testFailRestore) {
         g_testWriteCtx = TestWriteCtx{sites[0], sites[1], g_testFailTravelWrite, g_testFailRestore, false};
         ops.writeCode = &TestWriteCode;
     }
+#endif
     const rollback::RollbackOutcome ro = rollback::ApplyPatchTransaction(
         std::span<const rollback::PatchSite>(patchSites, static_cast<size_t>(nSites)),
         stub, {}, /*liveExposed=*/!beforeGameCode, "riddenhorse", ops);
+#ifdef OPF_SELFTEST
     g_testWriteCtx = TestWriteCtx{};
+#endif
     if (!ro.applied) {
         const char* const what = ro.failedSite < static_cast<size_t>(nSites) ? kWhat[ro.failedSite] : "a call";
         if (ro.canClearOriginals) {
@@ -874,6 +807,8 @@ void SetRiddenHorseRemovalFix(bool enabled)
 {
     if (s.installed && !s.half) s.on.store(enabled, std::memory_order_relaxed);  // a half install stays off
 }
+
+#ifdef OPF_SELFTEST
 void RiddenHorseTestFailInstall(bool travelWrite, bool restore)
 {
     g_testFailTravelWrite = travelWrite;
@@ -942,6 +877,7 @@ bool RiddenHorseRemovalState(RiddenHorseInfo* out, RiddenHorseStats* stats)
     }
     return s.installed && !s.half;
 }
+#endif  // OPF_SELFTEST
 
 void LogRiddenHorseRemovalStats()
 {
@@ -974,6 +910,7 @@ void LogRiddenHorseRemovalStats()
         static_cast<unsigned long long>(g_calls.load()));
 }
 
+#ifdef OPF_SELFTEST
 // ---- self-test hooks ----
 void RiddenHorseTestSetup(const RiddenHorseTestFakes* f)
 {
@@ -1028,5 +965,6 @@ void RiddenHorseTestAvFakes2(void* avChanged, void* avEnc)
 }
 const void* RiddenHorseTestAvChangedAddress() { return reinterpret_cast<const void*>(&AvChanged); }
 const void* RiddenHorseTestAvEncAddress() { return reinterpret_cast<const void*>(&AvEnc); }
+#endif  // OPF_SELFTEST
 
 }  // namespace opf

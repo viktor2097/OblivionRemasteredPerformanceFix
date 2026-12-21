@@ -31,7 +31,10 @@
 //     with full multi-site rollback verification (memcmp-verified restore; incomplete rollback keeps
 //     relay and original target pointers permanently alive).
 #include "common.h"
-#include "../core/rollback_safe.h"
+#include "detour.h"
+#include "pattern.h"
+#include "rollback_safe.h"
+#include "util.h"
 
 #include <atomic>
 #include <cstdint>
@@ -224,8 +227,6 @@ std::atomic<uint64_t> g_skippedUnavailable{0};
 std::atomic<uint64_t> g_skippedDetaching{0};
 uint64_t g_lastLoggedSum = 0;
 
-bool Rel32Fits(int64_t rel) { return rel == static_cast<int32_t>(rel); }
-
 bool HasValidPeHeader(const uint8_t* base)
 {
     if (!base) return false;
@@ -245,12 +246,9 @@ bool RdataWideEquals(const Section& rdata, const uint8_t* ptr, const wchar_t* ex
 
 uint8_t* FindUniqueText(const GameModule& game, const char* patText, const char* what, const char** why)
 {
-    const auto hits = FindAll(game.text, ParsePattern(patText));
-    if (hits.size() != 1) {
-        if (why) *why = what;
-        return nullptr;
-    }
-    return hits[0];
+    uint8_t* const hit = pat::FindUnique(game.text, patText);
+    if (!hit && why) *why = what;
+    return hit;
 }
 
 void RecordInit(ThreadKind kind)
@@ -667,19 +665,16 @@ bool InstallSites(const ResolvedSites& sites, const InstallOps& ops, uint8_t** o
         if (why) *why = "no near executable memory for ReserveWorker relay";
         return false;
     }
-    const int64_t rel = relay - (sites.reserveLea + 7);
-    if (!Rel32Fits(rel)) {
+    if (!util::FitsRel32(sites.reserveLea + 7, relay)) {
         (void)freeFn(relay);
         if (why) *why = "ReserveWorker relay out of rel32 reach";
         return false;
     }
 
-    uint8_t relayCode[kRelaySize] = {0xFF, 0x25, 0x00, 0x00, 0x00, 0x00, 0, 0, 0, 0, 0, 0, 0, 0, 0xCC, 0xCC};
-    void* const reserveHookAddr = reinterpret_cast<void*>(&ReserveWorkerRunHook);
-    memcpy(relayCode + 6, &reserveHookAddr, sizeof reserveHookAddr);
-    memcpy(relay, relayCode, sizeof relayCode);
+    x64::Emitter em(relay, kRelaySize);
+    em.jmpAbs(reinterpret_cast<void*>(&ReserveWorkerRunHook)).alignCC(16);
 
-    if (!rollback::SealExecMemoryOrFree(relay, kRelaySize, "threadcaches", ops.rb)) {
+    if (!em.ok() || !rollback::SealExecMemoryOrFree(relay, kRelaySize, "threadcaches", ops.rb)) {
         if (why) *why = "VirtualProtect/FlushInstructionCache failed on ReserveWorker relay";
         return false;
     }
@@ -688,8 +683,7 @@ bool InstallSites(const ResolvedSites& sites, const InstallOps& ops, uint8_t** o
     PublishRuntimeTargets(sites);
 
     uint8_t newDispBytes[4] = {};
-    const int32_t rel32 = static_cast<int32_t>(rel);
-    memcpy(newDispBytes, &rel32, 4);
+    util::WriteUnaligned<int32_t>(newDispBytes, static_cast<int32_t>(relay - (sites.reserveLea + 7)));
 
     const rollback::PatchSite patchSites[3] = {
         rollback::PatchSite::MakePointer(sites.oblivionRunSlot, reinterpret_cast<void*>(&OblivionThreadRunHook)),
@@ -719,6 +713,7 @@ bool InstallSites(const ResolvedSites& sites, const InstallOps& ops, uint8_t** o
 
 // ---- Public API ----
 
+#ifdef OPF_SELFTEST
 bool EngineThreadCachesDiscover(const GameModule& game, EngineThreadCachesInfo* out, const char** why)
 {
     ResolvedSites sites{};
@@ -726,6 +721,7 @@ bool EngineThreadCachesDiscover(const GameModule& game, EngineThreadCachesInfo* 
     if (out) *out = sites.info;
     return true;
 }
+#endif
 
 bool InstallEngineThreadCaches(bool beforeGameCode)
 {
@@ -831,6 +827,7 @@ void LogEngineThreadCachesStats()
         static_cast<unsigned long long>(s.skippedDetaching));
 }
 
+#ifdef OPF_SELFTEST
 // ---- Self-test support (never called by production paths) ----
 
 void* EngineThreadCachesTestRelay() { return g_installedRelay; }
@@ -1119,5 +1116,6 @@ uint32_t EngineThreadCachesTestRollbackHardening()
     g_processDetaching.store(saved.detaching, std::memory_order_release);
     return failMask;
 }
+#endif  // OPF_SELFTEST
 
 }  // namespace opf

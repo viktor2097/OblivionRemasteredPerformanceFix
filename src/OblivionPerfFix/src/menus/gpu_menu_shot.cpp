@@ -65,7 +65,9 @@
 // heap), a 1x1 trigger staging texture; modes 2/3 also a 31.6 MB read-back buffer (system memory). SaveThumbnailAsync's
 // read-back for the caches is a full-size staging texture per screenshot, released after its delivery (as for saves).
 #include "common.h"
+#include "detour.h"
 #include "rollback_safe.h"
+#include "util.h"
 
 #include <d3d12.h>
 #include <dxgi1_4.h>
@@ -335,12 +337,8 @@ int SvcState() { return static_cast<int>(g_svc.word.load(std::memory_order_acqui
 std::atomic<uint64_t> s_svcDelivered{0}, s_svcDropped{0}, s_svcLate{0}, s_gtFrames{0};
 std::atomic<uint64_t> g_lastGtFrameTicks{0};
 
-uint64_t Ticks() { LARGE_INTEGER t; QueryPerformanceCounter(&t); return static_cast<uint64_t>(t.QuadPart); }
-double Ms(uint64_t ticks)
-{
-    static const double perMs = [] { LARGE_INTEGER f; QueryPerformanceFrequency(&f); return static_cast<double>(f.QuadPart) / 1000.0; }();
-    return static_cast<double>(ticks) / perMs;
-}
+uint64_t Ticks() { return util::NowTicks(); }
+double Ms(uint64_t ticks) { return util::TicksToMs(ticks); }
 uint32_t Align256(uint32_t v) { return (v + 255u) & ~255u; }
 
 void SwitchOff(const char* why)
@@ -1921,24 +1919,23 @@ uint8_t* MakeThunk(void* target)
 {
     uint8_t* const region = AllocNearGame(16);
     if (!region) return nullptr;
-    const uint8_t jmpAbs[6] = {0xFF, 0x25, 0, 0, 0, 0};
-    memcpy(region, jmpAbs, sizeof jmpAbs);
-    memcpy(region + sizeof jmpAbs, &target, sizeof target);
-    if (!rollback::SealExecMemoryOrFree(region, 16, "gpushot")) return nullptr;
+    x64::Emitter em(region, 16);
+    em.jmpAbs(target).alignCC(16);
+    if (!em.ok() || !rollback::SealExecMemoryOrFree(region, 16, "gpushot")) return nullptr;
     return region;
 }
 
-uint8_t* FindUnique(const Section& s, const char* pattern, size_t anchor, int* count)
+uint8_t* FindUnique(const Section& s, const char* pattern, size_t anchor = 0)
 {
     const Pattern full = ParsePattern(pattern);
     Pattern tail;
     tail.bytes.assign(full.bytes.begin() + static_cast<std::ptrdiff_t>(anchor), full.bytes.end());
     tail.care.assign(full.care.begin() + static_cast<std::ptrdiff_t>(anchor), full.care.end());
     uint8_t* hit = nullptr;
-    *count = 0;
+    int count = 0;
     for (uint8_t* h : FindAll(s, tail))
-        if (h - anchor >= s.begin && MatchesAt(h - anchor, full)) { hit = h - anchor; ++*count; }
-    return *count == 1 ? hit : nullptr;
+        if (h - anchor >= s.begin && MatchesAt(h - anchor, full)) { hit = h - anchor; ++count; }
+    return count == 1 ? hit : nullptr;
 }
 
 }  // namespace
@@ -1947,8 +1944,7 @@ uint8_t* FindUnique(const Section& s, const char* pattern, size_t anchor, int* c
 const char* GpuMenuShotDiscover(const GameModule& game, GpuMenuShotSites* out)
 {
     Sites s;
-    int n = 0;
-    s.copyTexture = FindUnique(game.text, kCopyTexture, kCopyAnchor, &n);
+    s.copyTexture = FindUnique(game.text, kCopyTexture, kCopyAnchor);
     if (!s.copyTexture) return "FD3D12CommandContext::RHICopyTexture";
     s.transition = RipTarget(s.copyTexture + kCallTransition, 1, 5);
     s.addBarrier = RipTarget(s.copyTexture + kCallAddBarrier, 1, 5);
@@ -1973,25 +1969,25 @@ const char* GpuMenuShotDiscover(const GameModule& game, GpuMenuShotSites* out)
         return "RHICopyTexture's command list offsets (+0xA8, +0x28, +0x170, +0x20)";
     if (FindAll(game.text, ParsePattern(kDirtyCompute)).size() != 1) return "the context's state-cache flags (TransitionComputeState)";
     if (FindAll(game.text, ParsePattern(kSetResource)).size() != 1) return "UTexture::SetResource";
-    s.handler = FindUnique(game.text, kHandler, 0x1A, &n);
+    s.handler = FindUnique(game.text, kHandler, 0x1A);
     if (!s.handler) return "the backdrop's screenshot handler";
     s.createTexCall = s.handler + kHandlerCreateTexCall;
     s.createTex = RipTarget(s.createTexCall, 1, 5);
     if (s.createTexCall[0] != 0xE8 || !game.text.Contains(s.createTex)) return "the handler's CreateTexture2DFromImage call";
-    s.service = FindUnique(game.text, kService, 0, &n);
+    s.service = FindUnique(game.text, kService);
     if (!s.service) return "Altar's screenshot service";
     s.serviceDelegate = RipTarget(s.service + kServiceDelegateLea, 3, 7);
     s.arrayCopy = RipTarget(s.service + kServiceCopy, 1, 5);
     s.broadcast = RipTarget(s.service + kServiceBroadcast, 1, 5);
     if (!game.text.Contains(s.arrayCopy) || !game.text.Contains(s.broadcast) || !game.data.Contains(s.serviceDelegate))
         return "the screenshot service's calls";
-    s.execAdj = FindUnique(game.text, kExecAdj, 0, &n);
+    s.execAdj = FindUnique(game.text, kExecAdj);
     if (!s.execAdj) return "the adjusting UObject delegate's ExecuteIfSafe";
     // Optional: the leftover save-thumbnail bindings (shot130q). The callback must remove itself from the engine delegate
     // the service binds to (the leftover's Remove then finds nothing there but a handle it checks at run time).
     s.leftoverWhy = nullptr;
-    s.saveCallback = FindUnique(game.text, kLeftoverCallback, kLeftoverAnchor, &n);
-    s.saveFunction = FindUnique(game.text, kSaveFunction, kSaveFunctionAnchor, &n);
+    s.saveCallback = FindUnique(game.text, kLeftoverCallback, kLeftoverAnchor);
+    s.saveFunction = FindUnique(game.text, kSaveFunction, kSaveFunctionAnchor);
     if (!s.saveCallback) s.leftoverWhy = "the save's thumbnail callback";
     else if (!s.saveFunction) s.leftoverWhy = "the save function's idle check";
     else if (RipTarget(s.saveCallback + kLcDelegateLea, 3, 7) != s.serviceDelegate) s.leftoverWhy = "the callback's delegate";
@@ -2818,6 +2814,7 @@ void DeliverService()
 }  // namespace
 
 // Self-test: the delivery with a made-up service, array copy and weak look-up (no game code runs). Returns a bit per failed case.
+#ifdef OPF_SELFTEST
 namespace {
 uint8_t t_svcObj[0x3B0];
 std::atomic<int> t_copies{0}, t_frees{0};
@@ -3008,6 +3005,7 @@ int GpuMenuShotDeliveryTest()
     g_st.engineFree = freeWas;
     return bad;
 }
+#endif  // OPF_SELFTEST
 
 // Game thread, mode 2: after the game's own read (SDR FColor, before ProcessScreenShots' alpha loop), compare with the GPU result.
 
@@ -3193,6 +3191,7 @@ void LogGpuMenuShotStats()
             static_cast<unsigned long long>(s_probeAhead.load(std::memory_order_relaxed)));
 }
 
+#ifdef OPF_SELFTEST
 // Self-test (spareup2 review S3-4): UpScreenStep, the behind-the-screen decision, driven frame by frame on made-up samples (MB).
 // A bit per failed case (0 = all passed). Pure: g_ups is not touched.
 int GpuMenuShotUpScreenTest()
@@ -3723,5 +3722,6 @@ const unsigned char* GpuMenuShotShaderBlob(size_t* size)
     if (size) *size = sizeof kGpuMenuShotCs;
     return kGpuMenuShotCs;
 }
+#endif  // OPF_SELFTEST
 
 }  // namespace opf

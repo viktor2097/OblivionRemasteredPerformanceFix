@@ -67,6 +67,7 @@
 // game's walk runs; the registry's set is computed beside it and every component the walk really changes must be in it: a
 // missing one is logged with its own, its owner's and its mesh's names), UnfreezeWalkProbe = 1 logs a line per restore call.
 #include "common.h"
+#include "menu_ue_common.h"
 #include "rollback_safe.h"
 
 #include <atomic>
@@ -166,8 +167,11 @@ std::atomic<uint64_t> s_skipped{0}, s_walks{0}, s_calls{0}, s_regWalks{0}, s_fal
 const char* g_lastFallback = "";
 // UnfreezeClothCarry (dlgclose3)
 uint32_t g_worldOff = 0, g_sceneOff = 0, g_allowOff = 0, g_regFlagOff = 0, g_ownerOff = 0, g_xfOff = 0;  // 0 = not found: no carry
+#ifdef OPF_SELFTEST
 bool (*g_hasKept)() = &CreateAheadHasKept;                // self-test: faked
 bool (*g_isKept)(const void* actor) = &CreateAheadIsKept;
+const uint32_t* g_testFades = nullptr;  // self-test: the fade-to-game count
+#endif
 std::atomic<int> g_carry{0};
 std::atomic<bool> g_carryReady{false};  // offsets found, the walk's call redirected and the fade-to-game hook in
 bool g_walkPatched = false;
@@ -176,7 +180,6 @@ uint32_t g_fadeSeen = 0;
 bool g_fadeKnown = false;
 uint64_t g_levelsSeen = 0;  // dlgclose4: the world and its level list at the last unfreeze (a change = a load in between)
 std::atomic<uint64_t> s_loadFade{0}, s_loadLevels{0}, s_loadMode{0};
-const uint32_t* g_testFades = nullptr;  // self-test: the fade-to-game count
 std::atomic<uint64_t> s_carried{0}, s_carryLoads{0}, s_keptLeft{0}, s_carryUnfreezes{0}, s_carryMoved{0};
 
 // ---- the registry (weak pointers to the components that held / could make a legacy clothing simulation) ----
@@ -200,7 +203,7 @@ SRWLOCK g_regLock = SRWLOCK_INIT;
 template <typename T> T ReadAt(const uint8_t* p, size_t off)
 {
     T v{};
-    __try { memcpy(&v, p + off, sizeof v); } __except (EXCEPTION_EXECUTE_HANDLER) { v = T{}; }
+    (void)util::SafeReadAt(p, static_cast<ptrdiff_t>(off), v);
     return v;
 }
 
@@ -213,15 +216,7 @@ bool LegacyCloth(uint8_t* comp)
 }
 
 // UnfreezeClothCarry: the component's cloth state now (built = RecreateClothingActors would make / has made cloth actors with it)
-bool ReadXf(const uint8_t* comp, uint8_t* out)
-{
-    __try {
-        memcpy(out, comp + g_xfOff, kXfLen);
-        return true;
-    } __except (EXCEPTION_EXECUTE_HANDLER) {
-        return false;
-    }
-}
+bool ReadXf(const uint8_t* comp, uint8_t* out) { return util::SafeCopyRead(out, comp + g_xfOff, kXfLen); }
 ClothState Snapshot(uint8_t* comp)
 {
     ClothState st{};
@@ -256,7 +251,11 @@ bool KeptOwner(uint8_t* comp)
 {
     if (!g_ownerOff) return false;
     const uint8_t* const a = ReadAt<const uint8_t*>(comp, g_ownerOff);
+#ifdef OPF_SELFTEST
     return a && g_isKept(a);
+#else
+    return a && CreateAheadIsKept(a);
+#endif
 }
 
 void RegAdd(uint8_t* comp, const ClothState& st)
@@ -309,7 +308,11 @@ bool WalkLeaves(uint8_t* comp)
 {
     if (!g_carryNow && !g_ownerOff) return false;
     if (!LegacyCloth(comp)) return false;  // the no-op: as the game (review dlgclose3 nit 4: tested before the kept scan)
+#ifdef OPF_SELFTEST
     const bool kept = g_ownerOff && g_hasKept();
+#else
+    const bool kept = g_ownerOff && CreateAheadHasKept();
+#endif
     if (!g_carryNow && !kept) return false;
     if (kept && KeptOwner(comp)) {
         s_keptLeft.fetch_add(1, std::memory_order_relaxed);
@@ -474,18 +477,26 @@ bool GateDecide(uint8_t* world)
     {   // UnfreezeClothCarry: only after an in-game menu or a conversation (no loading screen ended since the last unfreeze)
         bool hooked = false;
         uint32_t fades = 0;
+#ifdef OPF_SELFTEST
         if (g_testFades) {
             hooked = true;
             fades = *g_testFades;
         } else {
             fades = FadeToGameCalls(&hooked);
         }
+#else
+        fades = FadeToGameCalls(&hooked);
+#endif
         // a load since the last unfreeze (then everything is rebuilt as the game): a loading screen's fade-to-game; the world or
         // its level list changed (live check d4: entering a small interior, the unfreeze inside came before its fade-to-game);
         // Altar's loading mode at this unfreeze (the unfreeze at a transition's start, before the level change)
         const uint64_t sig = LevelsSig(world);
         int32_t named = 0, fmode = 0;
+#ifdef OPF_SELFTEST
         const bool loadingMode = !g_testFades && ReadMenuFreeze(&named, &fmode) && fmode != 0;
+#else
+        const bool loadingMode = ReadMenuFreeze(&named, &fmode) && fmode != 0;
+#endif
         const bool fadeLoad = !hooked || !g_fadeKnown || fades != g_fadeSeen;
         const bool levelLoad = sig == 0 || sig != g_levelsSeen;
         const bool load = fadeLoad || levelLoad || loadingMode;
@@ -512,7 +523,11 @@ bool GateDecide(uint8_t* world)
     s_regWalks.fetch_add(1, std::memory_order_relaxed);
     s_skipped.fetch_add(1, std::memory_order_relaxed);
     const int n = g_numTargets;
+#ifdef OPF_SELFTEST
     const bool kept = g_ownerOff && g_hasKept();
+#else
+    const bool kept = g_ownerOff && CreateAheadHasKept();
+#endif
     for (int i = 0; i < n; ++i) {
         uint8_t* const c = g_targets[i].comp;
         if (kept && KeptOwner(c)) {  // CreateAheadMenuKeep (review dlgclose2 finding 2)
@@ -668,28 +683,22 @@ bool InstallUnfreezeClothSkip(bool beforeGameCode, int mode, bool probe, int car
     uint8_t* const recStub = region + 32;
     uint8_t* const gateStub = region + 48;
     uint8_t* const walkStub = region + 72;
-    const int64_t relR = recStub - (s.recreate + 5), relG = gateStub - (s.gate + 5), relW = walkStub - (s.walkCall + 5);
-    if (relR != static_cast<int32_t>(relR) || relG != static_cast<int32_t>(relG) || relW != static_cast<int32_t>(relW)) {
+    if (!util::FitsRel32(s.recreate + 5, recStub) || !util::FitsRel32(s.gate + 5, gateStub) || !util::FitsRel32(s.walkCall + 5, walkStub)) {
         FreeOwnCode(region);
         return Fail("stub out of reach");
     }
-    const uint8_t jmpAbs[6] = {0xFF, 0x25, 0, 0, 0, 0};
     // region+0: the 8 relocated bytes + jmp back; +32: jmp RecreateHook; +48: mov rcx,rax + jmp GateDecide; +72: jmp WalkCallHook
-    memcpy(region, s.recreate, 8);
-    memcpy(region + 8, jmpAbs, 6);
-    uint8_t* const back = s.recreate + 8;
-    memcpy(region + 14, &back, 8);
-    memcpy(recStub, jmpAbs, 6);
-    void* const rh = reinterpret_cast<void*>(&RecreateHook);
-    memcpy(recStub + 6, &rh, 8);
-    gateStub[0] = 0x48; gateStub[1] = 0x8B; gateStub[2] = 0xC8;  // mov rcx,rax (the world)
-    memcpy(gateStub + 3, jmpAbs, 6);
-    void* const gh = reinterpret_cast<void*>(&GateDecide);
-    memcpy(gateStub + 9, &gh, 8);
-    memcpy(walkStub, jmpAbs, 6);
-    void* const wh = reinterpret_cast<void*>(&WalkCallHook);
-    memcpy(walkStub + 6, &wh, 8);
-    if (!rollback::SealExecMemoryOrFree(region, 96, "unfreeze")) return Fail("stub protection");
+    x64::Emitter em(region, 96);
+    em.bytes(s.recreate, 8)
+        .jmpAbs(s.recreate + 8)
+        .alignCC(32)
+        .jmpAbs(reinterpret_cast<void*>(&RecreateHook))
+        .alignCC(16)
+        .bytes({0x48, 0x8B, 0xC8})  // mov rcx,rax (the world)
+        .jmpAbs(reinterpret_cast<void*>(&GateDecide))
+        .alignCC(8)
+        .jmpAbs(reinterpret_cast<void*>(&WalkCallHook));
+    if (!em.ok() || !rollback::SealExecMemoryOrFree(region, 96, "unfreeze")) return Fail("stub protection");
     g_recreateOrig = reinterpret_cast<RecreateFn>(region);
     g_getMesh = reinterpret_cast<GetMeshFn>(s.getMesh);
     g_makeWeak = reinterpret_cast<MakeWeakFn>(s.makeWeak);
@@ -711,15 +720,10 @@ bool InstallUnfreezeClothSkip(bool beforeGameCode, int mode, bool probe, int car
     g_xfOff = s.xfOff;
     g_mode.store(mode);
     g_carry.store(carry ? 1 : 0);
-    uint8_t jr[5] = {0xE9};
-    const int32_t r32 = static_cast<int32_t>(relR);
-    memcpy(jr + 1, &r32, 4);
-    uint8_t gc[7] = {0xE8, 0, 0, 0, 0, 0x84, 0xC0};  // call stub; test al,al (the game's je follows)
-    const int32_t g32 = static_cast<int32_t>(relG);
-    memcpy(gc + 1, &g32, 4);
-    uint8_t wc[5] = {0xE8};
-    const int32_t w32 = static_cast<int32_t>(relW);
-    memcpy(wc + 1, &w32, 4);
+    uint8_t jr[5] = {0xE9}, gc[7] = {0xE8, 0, 0, 0, 0, 0x84, 0xC0}, wc[5] = {0xE8};
+    util::WriteUnaligned<int32_t>(jr + 1, static_cast<int32_t>(recStub - (s.recreate + 5)));
+    util::WriteUnaligned<int32_t>(gc + 1, static_cast<int32_t>(gateStub - (s.gate + 5)));
+    util::WriteUnaligned<int32_t>(wc + 1, static_cast<int32_t>(walkStub - (s.walkCall + 5)));
     const rollback::PatchSite sites[3] = {
         rollback::PatchSite::MakeCode(s.recreate, jr, sizeof jr),
         rollback::PatchSite::MakeCode(s.gate, gc, sizeof gc),
@@ -811,6 +815,7 @@ void LogUnfreezeClothStats()
     memcpy(lastC, c, sizeof c);
 }
 
+#ifdef OPF_SELFTEST
 // ---- self-test ----
 void UnfreezeClothTestSetup(const UnfreezeClothTestFns& f)
 {
@@ -865,4 +870,5 @@ void UnfreezeClothTestRecreate(uint8_t* comp) { RecreateHook(comp); }
 bool UnfreezeClothTestSeen() { return g_seen.load(); }
 int UnfreezeClothTestRegistry() { return g_numReg; }
 uint64_t UnfreezeClothTestFallbacks() { return s_fallbacks.load(); }
+#endif
 }  // namespace opf

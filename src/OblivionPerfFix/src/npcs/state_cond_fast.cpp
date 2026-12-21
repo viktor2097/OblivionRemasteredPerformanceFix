@@ -1,18 +1,13 @@
 // StateCondFast:
 // Eliminates UObject::FindFunctionChecked + UObject::ProcessEvent + FFrame + execCheckCondition reflection
-// overhead on Altar's per-frame NPC StateMachine transitions (UVStateBase::GetNextState exe+0x459A630 and
-// FVStateConditionList::Check exe+0x459A2F0 — ~592 ms/23.7s = 5.7% of active GameThread CPU in Vanilla).
-//
-// v2 upgrades:
-//  1. 2-way set-associative 512x2 = 1024-slot class cache (32 B/slot -> BOTH ways fit in ONE 64 B cache line),
-//     eliminating direct-mapped slot collisions (~31k/min -> ~50 once per session).
-//  2. __forceinline zero-frame hot path + __declspec(noinline) cold miss / Blueprint / verify paths (eliminates
-//     168-byte stack frame, __security_cookie, and 9 callee-saved register spills on every condition check).
-//  3. Hooks UVStateBase::GetNextState (6 .rdata vtable slots) to inline FVStateConditionList::Check and prefetch
-//     upcoming transitions' condition arrays and UVStateCondition* objects, hiding L3/DRAM pointer-chase stalls.
+// overhead on Altar's per-frame NPC StateMachine transitions (UVStateBase::GetNextState and FVStateConditionList::Check).
+// Uses a 2-way set-associative 512x2 = 1024-slot per-thread class cache + transition lookahead prefetching.
 // Live modes ([Fixes] StateCondFast): 0 = stock, 1 = fast (default), 2 = live verify vs ProcessEvent.
 #include "common.h"
-#include "../core/rollback_safe.h"
+#include "npc_common.h"
+#include "pattern.h"
+#include "rollback_safe.h"
+#include "util.h"
 
 #include <atomic>
 #include <cstdint>
@@ -23,17 +18,14 @@
 namespace opf {
 namespace {
 
-// FVStateConditionList::Check (build 19115871 exe+0x459A2F0)
 constexpr char kCheckSig[] =
     "48 89 5C 24 08 48 89 6C 24 10 48 89 74 24 18 57 41 56 41 57 48 83 EC 40 "
     "83 79 10 01 4C 8B FA 48 8B E9 0F 8C C1 00 00 00 48 8B 59 08 4C 63 71 10";
 
-// UVStateBase::GetNextState (build 19115871 exe+0x459A630)
 constexpr char kGetNextStateSig[] =
     "48 89 5C 24 08 48 89 6C 24 10 48 89 74 24 18 57 48 83 EC 20 "
     "48 8B 79 60 48 8B F1 48 63 41 68 48 8D 2C 40 48 C1 E5 04 48 03 EF";
 
-// UVStateCondition::execCheckCondition exact prologue/vcall/epilogue verification (no global .text scan needed!)
 constexpr uint8_t kExecPrologue[38] = {
     0x48, 0x89, 0x5C, 0x24, 0x10, 0x48, 0x89, 0x74, 0x24, 0x18, 0x48, 0x89, 0x7C, 0x24, 0x20, 0x41,
     0x56, 0x48, 0x83, 0xEC, 0x20, 0x33, 0xFF, 0x4D, 0x8B, 0xF0, 0x48, 0x89, 0x7C, 0x24, 0x30, 0x48,
@@ -42,37 +34,36 @@ constexpr uint8_t kExecPrologue[38] = {
 constexpr uint8_t kExecVcall2C0[6] = {0xFF, 0x90, 0xC0, 0x02, 0x00, 0x00};
 constexpr uint8_t kExecEpilogue[10] = {0x41, 0x88, 0x06, 0x48, 0x83, 0xC4, 0x20, 0x41, 0x5E, 0xC3};
 
-inline bool IsNativeExecCheckCondition(const uint8_t* fn)
-{
-    const Section& text = Game().text;
-    if (!fn || fn < text.begin || fn + 0x9B > text.end) return false;
-    return memcmp(fn, kExecPrologue, sizeof(kExecPrologue)) == 0 &&
-           memcmp(fn + 0x7C, kExecVcall2C0, sizeof(kExecVcall2C0)) == 0 &&
-           memcmp(fn + 0x91, kExecEpilogue, sizeof(kExecEpilogue)) == 0;
-}
-
-// UObject::ProcessEvent (exe+0x10F3EA0)
 constexpr char kProcessEventSig[] =
     "40 55 56 57 41 54 41 55 41 56 41 57 48 81 EC 10 01 00 00 48 8D 6C 24 30 "
     "48 89 9D 38 01 00 00 48 8B 05 ?? ?? ?? ?? 48 33 C5 48 89 85 D0 00 00 00 "
     "4D 8B E0 48 8B F2 4C 8B F9";
 
-using CheckListFn     = uint8_t (*)(const uint8_t* list, const void* state);
-using GetNextStateFn  = void* (*)(uint8_t* state);
-using CanEnterFn      = uint8_t (*)(uint8_t* nextState, const void* curState);
-using FindFuncChkFn   = uint8_t* (*)(uint8_t* obj, uint64_t fname);
-using FindClassFuncFn = uint8_t* (*)(const uint8_t* uclass, uint64_t fname, int32_t includeSuper);
-using ProcessEventFn  = void (*)(uint8_t* obj, uint8_t* ufunc, void* parms);
-using CheckImplFn     = uint8_t (*)(uint8_t* cond, const void* state);
+inline bool IsNativeExecCheckCondition(const uint8_t* fn)
+{
+    const Section& text = Game().text;
+    if (!fn || fn < text.begin || fn + 0x9B > text.end) return false;
+    return memcmp(fn, kExecPrologue, sizeof kExecPrologue) == 0 &&
+           memcmp(fn + 0x7C, kExecVcall2C0, sizeof kExecVcall2C0) == 0 &&
+           memcmp(fn + 0x91, kExecEpilogue, sizeof kExecEpilogue) == 0;
+}
 
-CheckListFn     g_origCheck = nullptr;
-GetNextStateFn  g_origGetNextState = nullptr;
-FindFuncChkFn   g_findFuncChecked = nullptr;
+using CheckListFn = uint8_t (*)(const uint8_t* list, const void* state);
+using GetNextStateFn = void* (*)(uint8_t* state);
+using CanEnterFn = uint8_t (*)(uint8_t* nextState, const void* curState);
+using FindFuncChkFn = uint8_t* (*)(uint8_t* obj, uint64_t fname);
+using FindClassFuncFn = uint8_t* (*)(const uint8_t* uclass, uint64_t fname, int32_t includeSuper);
+using ProcessEventFn = void (*)(uint8_t* obj, uint8_t* ufunc, void* parms);
+using CheckImplFn = uint8_t (*)(uint8_t* cond, const void* state);
+
+CheckListFn g_origCheck = nullptr;
+GetNextStateFn g_origGetNextState = nullptr;
+FindFuncChkFn g_findFuncChecked = nullptr;
 FindClassFuncFn g_findClassFunc = nullptr;
 const uint64_t* g_checkCondNamePtr = nullptr;
-const void*     g_uobjectProcessEvent = nullptr;
-uint8_t*        g_relay = nullptr;
-bool            g_installed = false;
+const void* g_uobjectProcessEvent = nullptr;
+uint8_t* g_relay = nullptr;
+bool g_installed = false;
 std::atomic<int> g_mode{1};
 
 std::atomic<uint64_t> s_lists{0}, s_direct{0}, s_bp{0}, s_null{0}, s_destroyed{0}, s_cacheMiss{0};
@@ -81,11 +72,11 @@ std::atomic<uint32_t> s_bpDiagLogged{0};
 
 struct ClassCacheSlot {
     const uint8_t* cls = nullptr;
-    uint32_t       internalIndex = 0;
-    uint8_t        directNative = 0;
-    uint8_t        pad[3]{};
-    uint64_t       fname = 0;
-    uint8_t*       fn = nullptr;
+    uint32_t internalIndex = 0;
+    uint8_t directNative = 0;
+    uint8_t pad[3]{};
+    uint64_t fname = 0;
+    uint8_t* fn = nullptr;
 };
 static_assert(sizeof(ClassCacheSlot) == 32, "2 ways must fit in one 64-byte cache line");
 
@@ -94,12 +85,12 @@ struct alignas(64) ClassCacheSet {
 };
 static_assert(sizeof(ClassCacheSet) == 64, "ClassCacheSet must be exactly 64 bytes");
 
-constexpr size_t kCacheSets = 512;  // 512 sets x 2 ways = 1024 slots (32 KiB L1D-friendly)
+constexpr size_t kCacheSets = 512;
 constexpr size_t kCacheMask = kCacheSets - 1;
 
 struct TlsState {
     ClassCacheSet sets[kCacheSets]{};
-    uint8_t       replaceWay[kCacheSets]{};
+    uint8_t replaceWay[kCacheSets]{};
     uint64_t lists = 0, direct = 0, bp = 0, nulls = 0, destroyed = 0, miss = 0, gns = 0;
     uint32_t flushCtr = 0;
 
@@ -123,15 +114,10 @@ inline TlsState& Tls()
     return t;
 }
 
-inline uint32_t U32(const uint8_t* p) { uint32_t v; memcpy(&v, p, 4); return v; }
-inline int32_t  I32(const uint8_t* p) { int32_t v; memcpy(&v, p, 4); return v; }
-inline uint64_t U64(const uint8_t* p) { uint64_t v; memcpy(&v, p, 8); return v; }
-inline uint8_t* Ptr(const uint8_t* p) { uint8_t* v; memcpy(&v, p, 8); return v; }
-
 struct CheckParms {
     const void* state;
-    uint8_t     ret;
-    uint8_t     pad[7];
+    uint8_t ret;
+    uint8_t pad[7];
 };
 
 __declspec(noinline) ClassCacheSlot* ResolveClassSlow(
@@ -143,10 +129,10 @@ __declspec(noinline) ClassCacheSlot* ResolveClassSlow(
     if (!fn) fn = g_findFuncChecked(cond, fname);
     uint8_t directNative = 0;
     if (fn) {
-        const uint32_t fflags = U32(fn + 0xB0);
-        const int32_t scriptNum = I32(fn + 0x68);
-        const uint8_t* evGraph = Ptr(fn + 0xC8);
-        const uint8_t* nativeFunc = Ptr(fn + 0xD8);
+        const uint32_t fflags = util::ReadUnaligned<uint32_t>(fn + 0xB0);
+        const int32_t scriptNum = util::ReadUnaligned<int32_t>(fn + 0x68);
+        const uint8_t* evGraph = util::ReadUnaligned<const uint8_t*>(fn + 0xC8);
+        const uint8_t* nativeFunc = util::ReadUnaligned<const uint8_t*>(fn + 0xD8);
         auto** vt = *reinterpret_cast<void***>(cond);
         const bool flagsOk = (fflags & 0x00008440u) == 0x00000400u;
         const bool execOk = IsNativeExecCheckCondition(nativeFunc);
@@ -180,12 +166,10 @@ __declspec(noinline) bool EvalBlueprintOrVerifySlow(
     const void* state, TlsState& tls)
 {
     if (directNative) {
-        // mode == 2 live verification
-        const uint32_t objFlags = U32(cond + 0x08);
+        const uint32_t objFlags = util::ReadUnaligned<uint32_t>(cond + 0x08);
         uint8_t raw = 0;
         if ((objFlags & 0x60000000u) != 0u) {
             ++tls.destroyed;
-            raw = 0;
         } else {
             auto** vt = *reinterpret_cast<void***>(cond);
             raw = reinterpret_cast<CheckImplFn>(vt[0x2C0 / 8])(cond, state);
@@ -218,20 +202,13 @@ __declspec(noinline) bool EvalBlueprintOrVerifySlow(
 
 __forceinline bool EvalOneFast(const uint8_t* entry, const void* state, int mode, TlsState& tls)
 {
-    uint8_t* const cond = Ptr(entry + 0x08);
-    if (!cond) {
-        ++tls.nulls;
-        return false;
-    }
-    const uint8_t* const cls = Ptr(cond + 0x10);
-    if (!cls) {
-        ++tls.nulls;
-        return false;
-    }
+    uint8_t* const cond = util::ReadUnaligned<uint8_t*>(entry + 0x08);
+    if (!cond) { ++tls.nulls; return false; }
+    const uint8_t* const cls = util::ReadUnaligned<const uint8_t*>(cond + 0x10);
+    if (!cls) { ++tls.nulls; return false; }
     const uint8_t negate = entry[0x00];
-    const uint32_t clsIdx = U32(cls + 0x0C);
-    const uint64_t clsName = U64(cls + 0x18);
-    // Mix upper and lower bits of cls pointer cleanly into 9-bit set index (0..511)
+    const uint32_t clsIdx = util::ReadUnaligned<uint32_t>(cls + 0x0C);
+    const uint64_t clsName = util::ReadUnaligned<uint64_t>(cls + 0x18);
     const uint64_t k = reinterpret_cast<uintptr_t>(cls) >> 6;
     const size_t setIdx = static_cast<size_t>((k ^ (k >> 9) ^ (k >> 18)) * 11400714819323198485ull >> 55) & kCacheMask;
     ClassCacheSet& set = tls.sets[setIdx];
@@ -247,7 +224,7 @@ __forceinline bool EvalOneFast(const uint8_t* entry, const void* state, int mode
 
     if (hit->directNative && mode == 1) {
         ++tls.direct;
-        const uint32_t objFlags = U32(cond + 0x08);
+        const uint32_t objFlags = util::ReadUnaligned<uint32_t>(cond + 0x08);
         uint8_t raw = 0;
         if ((objFlags & 0x60000000u) == 0u) {
             auto** vt = *reinterpret_cast<void***>(cond);
@@ -262,115 +239,87 @@ __forceinline bool EvalOneFast(const uint8_t* entry, const void* state, int mode
 
 __forceinline uint8_t CheckListFast(const uint8_t* list, const void* state, int mode, TlsState& tls)
 {
-    const int32_t num = I32(list + 0x10);
+    const int32_t num = util::ReadUnaligned<int32_t>(list + 0x10);
     if (num < 1) return 1;
-
     ++tls.lists;
     const uint8_t op = list[0x00];
-    const uint8_t* const data = Ptr(list + 0x08);
-    if (op == 0) {
-        for (int32_t i = 0; i < num; ++i) {
-            if (i + 1 < num) {
-                const uint8_t* nextCond = Ptr(data + static_cast<size_t>(i + 1) * 0x10u + 0x08);
-                if (nextCond) _mm_prefetch(reinterpret_cast<const char*>(nextCond), _MM_HINT_T0);
-            }
-            if (!EvalOneFast(data + static_cast<size_t>(i) * 0x10u, state, mode, tls)) return 0;
+    const uint8_t* const data = util::ReadUnaligned<const uint8_t*>(list + 0x08);
+    if (op != 0 && op != 1) return 0;
+    for (int32_t i = 0; i < num; ++i) {
+        if (i + 1 < num) {
+            if (const uint8_t* nextCond = util::ReadUnaligned<const uint8_t*>(data + static_cast<size_t>(i + 1) * 0x10u + 0x08))
+                _mm_prefetch(reinterpret_cast<const char*>(nextCond), _MM_HINT_T0);
         }
-        return 1;
+        const bool ok = EvalOneFast(data + static_cast<size_t>(i) * 0x10u, state, mode, tls);
+        if (op == 0 && !ok) return 0;
+        if (op == 1 && ok) return 1;
     }
-    if (op == 1) {
-        for (int32_t i = 0; i < num; ++i) {
-            if (i + 1 < num) {
-                const uint8_t* nextCond = Ptr(data + static_cast<size_t>(i + 1) * 0x10u + 0x08);
-                if (nextCond) _mm_prefetch(reinterpret_cast<const char*>(nextCond), _MM_HINT_T0);
-            }
-            if (EvalOneFast(data + static_cast<size_t>(i) * 0x10u, state, mode, tls)) return 1;
-        }
-        return 0;
-    }
-    return 0;
+    return op == 0 ? 1 : 0;
 }
 
 uint8_t HookCheckConditionList(const uint8_t* list, const void* state)
 {
     const int mode = g_mode.load(std::memory_order_relaxed);
-    if (mode == 0 || !list) {
-        return g_origCheck(list, state);
-    }
+    if (mode == 0 || !list) return g_origCheck(list, state);
     TlsState& tls = Tls();
     if (++tls.flushCtr >= 4096u) tls.Flush();
     return CheckListFast(list, state, mode, tls);
 }
 
-// Hook for UVStateBase::GetNextState (exe+0x459A630): exact transition loop with lookahead prefetching
-// of the next transition's condition array and first UVStateCondition* object.
 void* HookGetNextState(uint8_t* state)
 {
     const int mode = g_mode.load(std::memory_order_relaxed);
-    if (mode == 0 || !state) {
-        return g_origGetNextState(state);
-    }
-    const int32_t count = I32(state + 0x68);
+    if (mode == 0 || !state) return g_origGetNextState(state);
+    const int32_t count = util::ReadUnaligned<int32_t>(state + 0x68);
     if (count <= 0) return nullptr;
-    const uint8_t* const trBase = Ptr(state + 0x60);
+    const uint8_t* const trBase = util::ReadUnaligned<const uint8_t*>(state + 0x60);
     if (!trBase) return nullptr;
 
     TlsState& tls = Tls();
     ++tls.gns;
     if (++tls.flushCtr >= 4096u) tls.Flush();
 
-    // Prefetch the first up to 3 transitions' condition TArray headers & first cond pointers
     const int32_t preN = count < 3 ? count : 3;
     for (int32_t p = 0; p < preN; ++p) {
         const uint8_t* const trP = trBase + static_cast<size_t>(p) * 0x30u;
-        if (I32(trP + 0x20) > 0) {
-            const uint8_t* const arr = Ptr(trP + 0x18);
-            if (arr) _mm_prefetch(reinterpret_cast<const char*>(arr), _MM_HINT_T0);
+        if (util::ReadUnaligned<int32_t>(trP + 0x20) > 0) {
+            if (const uint8_t* arr = util::ReadUnaligned<const uint8_t*>(trP + 0x18))
+                _mm_prefetch(reinterpret_cast<const char*>(arr), _MM_HINT_T0);
         }
     }
 
     for (int32_t i = 0; i < count; ++i) {
         const uint8_t* const tr = trBase + static_cast<size_t>(i) * 0x30u;
-        // Prefetch next transition's first UVStateCondition* object while evaluating transition i
         if (i + 1 < count) {
             const uint8_t* const trNext = tr + 0x30u;
-            if (I32(trNext + 0x20) > 0) {
-                const uint8_t* const arrNext = Ptr(trNext + 0x18);
-                if (arrNext) {
-                    const uint8_t* const condNext = Ptr(arrNext + 0x08);
-                    if (condNext) _mm_prefetch(reinterpret_cast<const char*>(condNext), _MM_HINT_T0);
+            if (util::ReadUnaligned<int32_t>(trNext + 0x20) > 0) {
+                if (const uint8_t* arrNext = util::ReadUnaligned<const uint8_t*>(trNext + 0x18)) {
+                    if (const uint8_t* condNext = util::ReadUnaligned<const uint8_t*>(arrNext + 0x08))
+                        _mm_prefetch(reinterpret_cast<const char*>(condNext), _MM_HINT_T0);
                 }
             }
             if (i + 2 < count) {
                 const uint8_t* const tr2 = tr + 0x60u;
-                if (I32(tr2 + 0x20) > 0) {
-                    const uint8_t* const arr2 = Ptr(tr2 + 0x18);
-                    if (arr2) _mm_prefetch(reinterpret_cast<const char*>(arr2), _MM_HINT_T0);
+                if (util::ReadUnaligned<int32_t>(tr2 + 0x20) > 0) {
+                    if (const uint8_t* arr2 = util::ReadUnaligned<const uint8_t*>(tr2 + 0x18))
+                        _mm_prefetch(reinterpret_cast<const char*>(arr2), _MM_HINT_T0);
                 }
             }
         }
 
         const uint8_t trMode = tr[0x08];
         const uint8_t* const condList = tr + 0x10u;
-        uint8_t* const nextState = Ptr(tr + 0x28u);
-
+        uint8_t* const nextState = util::ReadUnaligned<uint8_t*>(tr + 0x28u);
+        auto canEnter = [&]() -> bool {
+            if (!nextState) return false;
+            auto** vt = *reinterpret_cast<void***>(nextState);
+            return reinterpret_cast<CanEnterFn>(vt[0x2F8 / 8])(nextState, state) != 0;
+        };
         if (trMode == 0) {
-            // CheckList AND nextState->CanEnter(state)
-            if (CheckListFast(condList, state, mode, tls)) {
-                if (nextState) {
-                    auto** vt = *reinterpret_cast<void***>(nextState);
-                    if (reinterpret_cast<CanEnterFn>(vt[0x2F8 / 8])(nextState, state)) return nextState;
-                }
-            }
+            if (CheckListFast(condList, state, mode, tls) && canEnter()) return nextState;
         } else if (trMode == 1) {
-            // CheckList OR nextState->CanEnter(state)
-            if (CheckListFast(condList, state, mode, tls)) return nextState;
-            if (nextState) {
-                auto** vt = *reinterpret_cast<void***>(nextState);
-                if (reinterpret_cast<CanEnterFn>(vt[0x2F8 / 8])(nextState, state)) return nextState;
-            }
+            if (CheckListFast(condList, state, mode, tls) || canEnter()) return nextState;
         } else if (trMode == 2) {
-            // CheckList only
             if (CheckListFast(condList, state, mode, tls)) return nextState;
         }
     }
@@ -388,37 +337,33 @@ bool InstallStateCondFast(bool beforeGameCode)
     const auto chkHits = FindAll(game.text, ParsePattern(kCheckSig));
     const auto peHits = FindAll(game.text, ParsePattern(kProcessEventSig));
     if (chkHits.size() != 1 || peHits.size() != 1) {
-        Log("[statecond] signature mismatch (chk=%zu pe=%zu): unavailable",
-            chkHits.size(), peHits.size());
+        Log("[statecond] signature mismatch (chk=%zu pe=%zu): unavailable", chkHits.size(), peHits.size());
         return false;
     }
     uint8_t* const chkFn = chkHits[0];
     uint8_t* const peFn = peHits[0];
 
-    // Resolve GCheckConditionName at chkFn+0x5C (`48 8B 15 rel32`) and FindFunctionChecked at chkFn+0x76 (`E8 rel32`)
     if (chkFn + 0x80 > game.text.end ||
-        chkFn[0x5C] != 0x48 || chkFn[0x5D] != 0x8B || chkFn[0x5E] != 0x15 ||
-        chkFn[0x76] != 0xE8) {
+        chkFn[0x5C] != 0x48 || chkFn[0x5D] != 0x8B || chkFn[0x5E] != 0x15 || chkFn[0x76] != 0xE8) {
         Log("[statecond] FVStateConditionList::Check layout mismatch: unavailable");
         return false;
     }
     uint8_t* const namePtr = RipTarget(chkFn + 0x5C, 3, 7);
-    uint8_t* const findChkFn = RipTarget(chkFn + 0x76, 1, 5);
-    if (!game.text.Contains(findChkFn) || findChkFn + 0x22 > game.text.end || findChkFn[0x1C] != 0xE8) {
+    uint8_t* const findChkFn = pat::FollowCall(chkFn + 0x76);
+    if (!findChkFn || !game.text.Contains(findChkFn) || findChkFn + 0x22 > game.text.end || findChkFn[0x1C] != 0xE8) {
         Log("[statecond] FindFunctionChecked layout mismatch: unavailable");
         return false;
     }
-    uint8_t* const findClsFn = RipTarget(findChkFn + 0x1C, 1, 5);
-    if (!game.text.Contains(findClsFn)) {
+    uint8_t* const findClsFn = pat::FollowCall(findChkFn + 0x1C);
+    if (!findClsFn || !game.text.Contains(findClsFn)) {
         Log("[statecond] FindFunctionByName out of range: unavailable");
         return false;
     }
 
-    // Locate all E8/E9 call/jmp sites targeting chkFn (expected 4: 1 jmp thunk + 3 calls in UVStateBase::GetNextState)
     uint8_t* sites[8] = {};
     int numSites = 0;
     for (uint8_t* p = game.text.begin; p + 5 <= game.text.end; ++p) {
-        if ((p[0] == 0xE8 || p[0] == 0xE9) && RipTarget(p, 1, 5) == chkFn) {
+        if ((p[0] == 0xE8 || p[0] == 0xE9) && util::ReadRel32(p + 1) == chkFn) {
             if (numSites < 8) sites[numSites++] = p;
         }
     }
@@ -434,25 +379,14 @@ bool InstallStateCondFast(bool beforeGameCode)
     }
     rollback::PatchSite patchSites[8]{};
     for (int i = 0; i < numSites; ++i) {
-        const int64_t rel = relay - (sites[i] + 5);
-        if (rel != static_cast<int32_t>(rel)) {
+        if (!npc::MakeRel5Patch(sites[i], sites[i][0], relay, &patchSites[i])) {
             FreeOwnCode(relay);
             Log("[statecond] relay out of reach for site %d/%d", i + 1, numSites);
             return false;
         }
-        uint8_t patch[5];
-        patch[0] = sites[i][0]; // preserve E8 call vs E9 tail-jmp
-        const int32_t r32 = static_cast<int32_t>(rel);
-        memcpy(patch + 1, &r32, 4);
-        patchSites[i] = rollback::PatchSite::MakeCode(sites[i], patch, sizeof patch);
     }
-    const uint8_t jmpAbs[6] = {0xFF, 0x25, 0, 0, 0, 0};
-    memcpy(relay, jmpAbs, 6);
-    const void* targetFn = reinterpret_cast<const void*>(&HookCheckConditionList);
-    memcpy(relay + 6, &targetFn, 8);
-    if (!rollback::SealExecMemoryOrFree(relay, 32, "statecond")) {
-        return false;
-    }
+    npc::WriteJumpStub(relay, reinterpret_cast<const void*>(&HookCheckConditionList));
+    if (!rollback::SealExecMemoryOrFree(relay, 32, "statecond")) return false;
 
     g_origCheck = reinterpret_cast<CheckListFn>(chkFn);
     g_findFuncChecked = reinterpret_cast<FindFuncChkFn>(findChkFn);
@@ -476,46 +410,35 @@ bool InstallStateCondFast(bool beforeGameCode)
         Log("[statecond] patch transaction failed at site %zu/%d", ro.failedSite, numSites);
         return false;
     }
-    const int patched = numSites;
 
-    // Optional v2: hook UVStateBase::GetNextState vtable slots in .rdata for lookahead transition/cond prefetching
     int vslotsPatched = 0;
-    uint8_t* gnsFn = nullptr;
-    const auto gnsHits = FindAll(game.text, ParsePattern(kGetNextStateSig));
-    if (gnsHits.size() == 1) {
-        gnsFn = gnsHits[0];
-        // Verify the 3 calls to chkFn (at +0x4B, +0x58, +0x6D) and CanEnter vcall (+0x85: FF 90 F8 02 00 00)
-        const uint8_t kVcall2F8[6] = {0xFF, 0x90, 0xF8, 0x02, 0x00, 0x00};
-        if (gnsFn + 0x90 <= game.text.end && memcmp(gnsFn + 0x85, kVcall2F8, 6) == 0) {
-            std::vector<rollback::PatchSite> vslotSites;
-            for (uint8_t* p = game.rdata.begin; p + 8 <= game.rdata.end; p += 8) {
-                void* v = nullptr;
-                memcpy(&v, p, 8);
-                if (v == gnsFn) {
-                    vslotSites.push_back(rollback::PatchSite::MakePointerWithOrig(
-                        reinterpret_cast<void**>(p), gnsFn, reinterpret_cast<void*>(&HookGetNextState)));
-                }
-            }
-            if (!vslotSites.empty()) {
-                g_origGetNextState = reinterpret_cast<GetNextStateFn>(gnsFn);
-                const rollback::RollbackOutcome vRo = rollback::ApplyPatchTransaction(
-                    vslotSites, nullptr, {}, /*liveExposed=*/!beforeGameCode, "statecond");
-                if (vRo.applied) {
-                    vslotsPatched = static_cast<int>(vslotSites.size());
-                } else {
-                    if (vRo.canClearOriginals) g_origGetNextState = nullptr;
-                    Log("[statecond] optional GetNextState vtable hook rolled back at slot %zu/%zu",
-                        vRo.failedSite, vslotSites.size());
-                }
+    uint8_t* const gnsFn = pat::FindUnique(game.text, kGetNextStateSig);
+    static constexpr uint8_t kVcall2F8[6] = {0xFF, 0x90, 0xF8, 0x02, 0x00, 0x00};
+    if (gnsFn && gnsFn + 0x90 <= game.text.end && memcmp(gnsFn + 0x85, kVcall2F8, 6) == 0) {
+        std::vector<rollback::PatchSite> vslotSites;
+        for (void** slot : npc::FindRdataSlots(game, gnsFn)) {
+            vslotSites.push_back(rollback::PatchSite::MakePointerWithOrig(
+                slot, gnsFn, reinterpret_cast<void*>(&HookGetNextState)));
+        }
+        if (!vslotSites.empty()) {
+            g_origGetNextState = reinterpret_cast<GetNextStateFn>(gnsFn);
+            const rollback::RollbackOutcome vRo = rollback::ApplyPatchTransaction(
+                vslotSites, nullptr, {}, /*liveExposed=*/!beforeGameCode, "statecond");
+            if (vRo.applied) {
+                vslotsPatched = static_cast<int>(vslotSites.size());
+            } else {
+                if (vRo.canClearOriginals) g_origGetNextState = nullptr;
+                Log("[statecond] optional GetNextState vtable hook rolled back at slot %zu/%zu",
+                    vRo.failedSite, vslotSites.size());
             }
         }
     }
 
     g_installed = true;
     Log("[statecond] v2 installed: Check exe+0x%X (%d/%d sites), GetNextState exe+0x%X (%d vslots), ProcessEvent exe+0x%X, 2-way 1024-slot cache",
-        static_cast<unsigned>(chkFn - game.base), patched, numSites,
-        gnsFn ? static_cast<unsigned>(gnsFn - game.base) : 0u, vslotsPatched,
-        static_cast<unsigned>(peFn - game.base));
+        static_cast<unsigned>(npc::RvaOf(game, chkFn)), numSites, numSites,
+        static_cast<unsigned>(npc::RvaOf(game, gnsFn)), vslotsPatched,
+        static_cast<unsigned>(npc::RvaOf(game, peFn)));
     return true;
 }
 

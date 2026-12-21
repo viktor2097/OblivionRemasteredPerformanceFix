@@ -34,7 +34,10 @@
 // moves by the same wait (at most the bound); nothing piles up. "Short of memory" is MemoryRelief's RAM/commit state: with
 // MemoryRelief=0 there is no memory check (the engine's own low-memory GC timer is off in this game: threshold 0).
 #include "common.h"
-#include "../core/rollback_safe.h"
+#include "detour.h"
+#include "pattern.h"
+#include "rollback_safe.h"
+#include "util.h"
 
 #include <algorithm>
 #include <atomic>
@@ -250,20 +253,6 @@ struct Stats {
 int g_passLogs = 0;
 constexpr int kMaxPassLogs = 400;
 
-uint64_t QpcUs()
-{
-    static const double perUs = [] { LARGE_INTEGER f; QueryPerformanceFrequency(&f); return static_cast<double>(f.QuadPart) / 1e6; }();
-    LARGE_INTEGER t;
-    QueryPerformanceCounter(&t);
-    return static_cast<uint64_t>(static_cast<double>(t.QuadPart) / perUs);
-}
-
-void AtomicMax(std::atomic<uint64_t>& a, uint64_t v)
-{
-    uint64_t c = a.load(std::memory_order_relaxed);
-    while (v > c && !a.compare_exchange_weak(c, v, std::memory_order_relaxed)) {}
-}
-
 int BusyNow(uint64_t frame)
 {
     int b = 0;
@@ -287,8 +276,8 @@ void EndHold(Why why, uint64_t nowUs)
     const uint64_t us = nowUs > g_holdStartUs ? nowUs - g_holdStartUs : 0;
     s.frames.fetch_add(g_holdFrames, std::memory_order_relaxed);
     s.us.fetch_add(us, std::memory_order_relaxed);
-    AtomicMax(s.maxFrames, g_holdFrames);
-    AtomicMax(s.maxUs, us);
+    util::AtomicMax(s.maxFrames, g_holdFrames);
+    util::AtomicMax(s.maxUs, us);
     s.why[why].fetch_add(1, std::memory_order_relaxed);
     if (g_passLogs < kMaxPassLogs) {
         ++g_passLogs;
@@ -510,8 +499,7 @@ const volatile uint64_t* FindGFrameCounter()
 // StreamRegisterGranularity's AddToWorld hook: the call's own time in QPC ticks
 void GcPassAfterBusyNoteAdd(int64_t qpcTicks)
 {
-    static const double perUs = [] { LARGE_INTEGER f; QueryPerformanceFrequency(&f); return static_cast<double>(f.QuadPart) / 1e6; }();
-    if (qpcTicks > 0 && static_cast<double>(qpcTicks) / perUs >= static_cast<double>(kAddWorkUs)) GcPassAfterBusyNoteStream(0);
+    if (qpcTicks > 0 && util::TicksToUs(static_cast<uint64_t>(qpcTicks)) >= static_cast<double>(kAddWorkUs)) GcPassAfterBusyNoteStream(0);
 }
 
 namespace {
@@ -532,33 +520,29 @@ const char* LayoutWhy(uint32_t full, uint32_t tsl, uint32_t slot, uint32_t flagC
 // The 6 bytes written at the site: call [rip+rel32] with rel32 = slot - (site + 6); false = out of reach
 bool MakeCall(const uint8_t* site, const uint8_t* slot, uint8_t out[6])
 {
-    const int64_t d = slot - (site + 6);
-    if (d != static_cast<int32_t>(d)) return false;
-    const int32_t rel = static_cast<int32_t>(d);
+    if (!util::FitsRel32(site + 6, slot)) return false;
     out[0] = 0xFF;
     out[1] = 0x15;
-    memcpy(out + 2, &rel, 4);
+    util::WriteUnaligned<int32_t>(out + 2, static_cast<int32_t>(slot - (site + 6)));
     return true;
 }
 
 bool Discover(const GameModule& game, Found* f, const char** why)
 {
-    const auto fs = FindAll(game.text, ParsePattern(kFunc));
-    const auto ss = FindAll(game.text, ParsePattern(kSite));
-    if (fs.size() != 1 || ss.size() != 1) { *why = "ConditionalCollectGarbage's start or timer path not found once"; return false; }
-    uint8_t* const func = fs[0] - kEntryLen;  // the body from byte 11; the entry is checked below
-    uint8_t* const site = ss[0];
+    uint8_t* const fBody = pat::FindUnique(game.text, kFunc);
+    uint8_t* const site = pat::FindUnique(game.text, kSite);
+    if (!fBody || !site) { *why = "ConditionalCollectGarbage's start or timer path not found once"; return false; }
+    uint8_t* const func = fBody - kEntryLen;  // the body from byte 11; the entry is checked below
     if (!game.text.Contains(func) || site < func || site - func > 0x400 || PrimaryFunction(game, site) != func) {
         *why = "the timer path is not inside ConditionalCollectGarbage";
         return false;
     }
     if (!EntryOk(func)) { *why = "ConditionalCollectGarbage's entry is neither the game's nor a hook's jump"; return false; }
-    uint32_t full, tsl, slot, flagCmp, flagClear;
-    memcpy(&full, func + kEntryLen + kFuncFull, 4);
-    memcpy(&tsl, func + kEntryLen + kFuncTsl, 4);
-    memcpy(&slot, site + kSiteCall + 2, 4);
-    memcpy(&flagCmp, site + kSiteFlagCmp + 2, 4);
-    memcpy(&flagClear, site + kSiteFlagClear + 2, 4);
+    const uint32_t full = util::ReadUnaligned<uint32_t>(func + kEntryLen + kFuncFull);
+    const uint32_t tsl = util::ReadUnaligned<uint32_t>(func + kEntryLen + kFuncTsl);
+    const uint32_t slot = util::ReadUnaligned<uint32_t>(site + kSiteCall + 2);
+    const uint32_t flagCmp = util::ReadUnaligned<uint32_t>(site + kSiteFlagCmp + 2);
+    const uint32_t flagClear = util::ReadUnaligned<uint32_t>(site + kSiteFlagClear + 2);
     if (const char* bad = LayoutWhy(full, tsl, slot, flagCmp, flagClear)) { *why = bad; return false; }
     uint8_t* const purge = RipTarget(site + kSitePurge, 1, 5);
     if (!game.text.Contains(purge) || !MatchesAt(purge, ParsePattern(kPurge))) {
@@ -668,23 +652,16 @@ bool InstallGcPassAfterBusy(bool beforeGameCode, int key, bool sharedUse)
         return false;
     }
     auto makeRelCall = [](const uint8_t* site, const uint8_t* to, uint8_t out[5]) {
-        const int64_t r = to - (site + 5);
-        if (r != static_cast<int32_t>(r)) return false;
-        const int32_t r32 = static_cast<int32_t>(r);
+        if (!util::FitsRel32(site + 5, to)) return false;
         out[0] = 0xE8;
-        memcpy(out + 1, &r32, 4);
+        util::WriteUnaligned<int32_t>(out + 1, static_cast<int32_t>(to - (site + 5)));
         return true;
     };
-    void* const hook = reinterpret_cast<void*>(&GcPassAfterBusyInterval);
-    memcpy(mem, &hook, sizeof hook);
-    auto writeStub = [](uint8_t* at, void* target) -> uint8_t* {
-        const uint8_t jmpAbs[6] = {0xFF, 0x25, 0, 0, 0, 0};
-        memcpy(at, jmpAbs, 6);
-        memcpy(at + 6, &target, sizeof target);
-        return at;
-    };
-    uint8_t* const purgeStub = writeStub(mem + 16, reinterpret_cast<void*>(&PurgeSliceHook));
-    uint8_t* const softStub = writeStub(mem + 32, reinterpret_cast<void*>(&SoftGcForceHook));
+    util::WriteUnaligned<void*>(mem, reinterpret_cast<void*>(&GcPassAfterBusyInterval));
+    uint8_t* const purgeStub = mem + 16;
+    uint8_t* const softStub = mem + 32;
+    x64::Emitter(purgeStub, 16).jmpAbs(reinterpret_cast<void*>(&PurgeSliceHook));
+    x64::Emitter(softStub, 16).jmpAbs(reinterpret_cast<void*>(&SoftGcForceHook));
     uint8_t pb[5]{};
     const bool purgeRelOk = f.purgeCallSite && f.purgeFn && makeRelCall(f.purgeCallSite, purgeStub, pb);
     uint8_t sb[5]{};
@@ -701,7 +678,7 @@ bool InstallGcPassAfterBusy(bool beforeGameCode, int key, bool sharedUse)
     g_env.frameCounter = reinterpret_cast<const uint64_t*>(f.frameCounter);
     g_env.asyncVar = reinterpret_cast<const int32_t*>(f.asyncVar);
     g_env.asyncFn = reinterpret_cast<BoolFn*>(f.asyncFnPtr);
-    g_env.now = &QpcUs;
+    g_env.now = &util::NowUs;
     g_env.frame = &NpcPacingFrameState;
     g_env.menu = &ReadMenuFreeze;
     g_lowMemFlag = f.lowMemFlag;
@@ -794,6 +771,7 @@ uint8_t* FindIncrementalPurgePending(const GameModule& game)
     return Discover(game, &f, &why) ? f.purge : nullptr;
 }
 
+#ifdef OPF_SELFTEST
 // ---- self-test ----
 bool GcPassAfterBusyTestDiscover(const GameModule& game, uint32_t rva[7], uint32_t off[3])
 {
@@ -904,5 +882,6 @@ void GcPassAfterBusyTestCounts(uint64_t out[16])
     for (int i = 0; i < kWhyN; ++i) out[5 + i] = s.why[i];
     out[13] = s.busy[0]; out[14] = s.busy[1]; out[15] = s.busy[3];
 }
+#endif
 
 }  // namespace opf

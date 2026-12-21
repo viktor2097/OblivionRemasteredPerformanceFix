@@ -1,46 +1,8 @@
-// GpuMemoryRecord ([General] GpuMemoryRecord, default 0; start-up only; diagnostics for GPU crash reports, worker pubdiagD,
-// 2026-11-28, S-082 / issue #54).
-//
-// Why: #54's GPU crashes are DXGI_ERROR_DEVICE_HUNG with a DRED page fault, always inside one 5.6 MB window of GPU virtual
-// addresses, and DRED lists no live and no recently freed allocation there. DRED keeps only a short list of freed objects, so
-// an object made early in the session and freed long before the fault is no longer known to it. This record keeps its own
-// list of the D3D12 heaps and resources the game (and its upscaler / frame generation libraries) make and free, so that the
-// GPU crash report can say what that address belonged to.
-//
-// What it records (the D3D12 device's own calls; nothing is changed, delayed or added to a call):
-//   committed and reserved resources (CreateCommittedResource / 1 / 2 / 3, CreateReservedResource / 1 / 2) and heaps
-//   (CreateHeap / 1): kind, size, buffer GPU VA, texture dimensions / format / flags, heap type, the creating call's caller
-//   frames (5), the time and engine frame of creation; the last Release marks it freed (time, frame, 2 caller frames); SetName
-//   copies the first 39 characters of a name (FidelityFX names its resources; UE does not in shipping builds). Placed
-//   resources (hundreds per second: the engine's transient allocator) get no entry: the first buffer placed in a heap teaches
-//   that heap's GPU VA range (buffer VA - heap offset), so a fault inside a heap is named by the heap.
-// Textures have no GPU VA in D3D12's API: they are kept with their size and creation order, which the report uses for the
-// "made between" estimate (Windows hands out a process's GPU VAs mostly in rising order).
-//
-// Table: 65,536 entries x 136 bytes (8.5 MiB) + an index of 131,072 words (0.5 MiB) + 1,024 names (40 KB), VirtualAlloc'd
-// once at start-up. The first 8,192 entries are kept for the whole session (the start-up allocations #54's address belongs
-// to); the rest are reused oldest first, never a live one (a full table counts the creations it could not record). One SRW
-// lock: exclusive on a recorded creation or free (a few dozen per second outside loading), shared on a placed creation's heap
-// look-up and on the final Release of an object that is not in the table.
-//
-// How it attaches before the device exists: the exe delay-loads d3d12.dll and imports D3D12CreateDevice by ordinal (#101);
-// that import slot, and the exe's GetProcAddress import (for callers that ask for "D3D12CreateDevice" by name, such as AMD's
-// AGS library linked into the exe), return a wrapper that calls the real function and, on success, patches the new device's
-// vtable (the D3D12 runtime's device, heap and resource vtables are shared by every object of their class; the originals are
-// kept per vtable). The delay slot's first call goes through the stock delay-load helper unchanged. Fallback: once the
-// monitor thread knows the game's adapter, D3D12CreateDevice on it returns the game's device (the late route; the report then
-// says how late it attached).
-//
-// The report (memory_monitor.cpp's DRED part calls GpuMemoryRecordReport with the page-fault VA, so it goes wherever the
-// [gpucrash] report goes: the log, and OblivionPerfFix-crash.txt through CrashReport): every recorded range that ever held
-// the address (newest first, at most 8; alive or freed), the nearest recorded ranges below and above it, the VA-less objects
-// made between those two, the objects freed in the last 10 s, and the record's own counts. Also, with or without the record:
-// the GPU and its driver version; with the record on, also the upscaler / frame generation / overlay libraries loaded, with
-// their file versions and whether each is in Windows, the game folder or elsewhere (never a path).
-//
-// Not covered: memory the driver or the runtime allocates for itself (no D3D12 object) and swap-chain buffers (made by DXGI).
+// GpuMemoryRecord ([General] GpuMemoryRecord=0 default): tracks D3D12 committed/reserved resources and heaps
+// (GPU VA, size, callstacks, names, frees) so GPU crash reports can attribute DRED page-fault addresses.
 #include "common.h"
-#include "rollback_safe.h"
+#include "detour.h"
+#include "util.h"
 
 #include <d3d12.h>
 #include <dxgi1_4.h>
@@ -54,110 +16,66 @@
 extern "C" IMAGE_DOS_HEADER __ImageBase;
 
 namespace opf {
-IDXGIAdapter3* GameAdapter();  // memory_monitor.cpp: the game's GPU once it renders (not AddRef'd)
+IDXGIAdapter3* GameAdapter();
 
 namespace {
 
-// ID3D12Device vtable slots (d3d12.h order: IUnknown 0-2, ID3D12Object 3-6, ID3D12Device 7-43, Device1 44-46, Device2 47,
-// Device3 48-50, Device4 51-56, Device5 57-64, Device6 65, Device7 66-67, Device8 68-72, Device9 73-75, Device10 76-78)
 constexpr int kSlotCommitted = 27, kSlotHeap = 28, kSlotPlaced = 29, kSlotReserved = 30, kSlotCommitted1 = 53, kSlotHeap1 = 54,
-              kSlotReserved1 = 55, kSlotCommitted2 = 69, kSlotPlaced1 = 70, kSlotCommitted3 = 76, kSlotPlaced2 = 77,
-              kSlotReserved2 = 78;
-constexpr int kSlotRelease = 2, kSlotSetName = 6;
-constexpr int kDevSlots = 79;
-
+              kSlotReserved1 = 55, kSlotCommitted2 = 69, kSlotPlaced1 = 70, kSlotCommitted3 = 76, kSlotPlaced2 = 77, kSlotReserved2 = 78;
+constexpr int kSlotRelease = 2, kSlotSetName = 6, kDevSlots = 79;
 constexpr uint32_t kEntries = 65536, kEarly = 8192, kIndexBits = 17, kIndexSize = 1u << kIndexBits, kNames = 1024;
 constexpr int kCreateFrames = 5, kFreeFrames = 2;
 
 enum : uint8_t { kEmpty = 0, kLive = 1, kFreed = 2, kFreedUnseen = 3 };
 enum : uint8_t { kCommitted = 1, kReserved = 2, kHeap = 3 };
 
-struct Entry {  // 136 bytes
-    uint64_t obj;        // the object's interface pointer (the key while alive)
-    uint64_t va;         // GPU VA of the range (buffers; heaps once a buffer was placed in them); 0 = not known
-    uint64_t size;       // bytes of the range (buffers: width rounded up to 64 KB; textures: GetResourceAllocationInfo)
-    uint64_t createQpc, freeQpc;
-    uint32_t createFrame, freeFrame;
-    uint32_t width, height;
-    uint32_t flags;      // resource flags (resources), heap flags (heaps)
-    uint32_t seq;        // creation order (1, 2, ...)
-    uint16_t depth, format;
-    uint16_t name;       // 0 = none, else g_names index + 1
+struct Entry {
+    uint64_t obj, va, size, createQpc, freeQpc;
+    uint32_t createFrame, freeFrame, width, height, flags, seq;
+    uint16_t depth, format, name;
     uint8_t kind, dim, heapType, mips, state, pad;
     void* create[kCreateFrames];
     void* free[kFreeFrames];
 };
-static_assert(sizeof(Entry) == 136, "entry size");
+static_assert(sizeof(Entry) == 136);
 
 Entry* g_e = nullptr;
-uint32_t* g_index = nullptr;  // entry index + 1 of a live object, open addressing on the pointer; 0 = empty
+uint32_t* g_index = nullptr;
 char (*g_names)[40] = nullptr;
-uint32_t g_nameCount = 0;  // under g_lock
-SRWLOCK g_lock = SRWLOCK_INIT;
-uint32_t g_early = 0, g_cursor = 0;  // under g_lock
+uint32_t g_nameCount = 0, g_early = 0, g_cursor = 0;
+SRWLOCK g_lock = SRWLOCK_INIT, g_patchLock = SRWLOCK_INIT;
 std::atomic<uint32_t> g_seq{0};
-std::atomic<uint64_t> g_recorded{0}, g_frees{0}, g_reused{0}, g_dropped{0}, g_placed{0}, g_heapVa{0}, g_unseen{0};
-std::atomic<uint64_t> g_otherDevices{0};
-std::atomic<uint64_t> g_hookTicks{0}, g_hookCalls{0};  // QPC ticks spent in the record's own part of the hooks, and calls
+std::atomic<uint64_t> g_recorded{0}, g_frees{0}, g_reused{0}, g_dropped{0}, g_placed{0}, g_heapVa{0}, g_unseen{0}, g_otherDevices{0};
+std::atomic<uint64_t> g_hookTicks{0}, g_hookCalls{0};
 bool g_installed = false;
 std::atomic<bool> g_attached{false};
-std::atomic<int> g_route{0};  // 1 delay import, 2 GetProcAddress, 3 late (monitor), 4 self-test
-uint64_t g_attachQpc = 0;
-LARGE_INTEGER g_freq{};
-uint64_t g_qpc0 = 0;      // QPC at install
-double g_up0 = 0;         // process up seconds at install
+std::atomic<int> g_route{0};
+uint64_t g_attachQpc = 0, g_qpc0 = 0;
+double g_up0 = 0;
 const volatile uint64_t* g_gframe = nullptr;
+uintptr_t g_selfLo = 0, g_selfHi = 0, g_k32Lo = 0, g_k32Hi = 0, g_ntLo = 0, g_ntHi = 0;
 
-uint64_t Qpc()
-{
-    LARGE_INTEGER t;
-    QueryPerformanceCounter(&t);
-    return static_cast<uint64_t>(t.QuadPart);
-}
-// the time of the record's own part of a hook (the stats line's cost)
 struct HookTimer {
-    uint64_t t0 = Qpc();
+    uint64_t t0 = util::NowTicks();
     HookTimer() = default;
     HookTimer(const HookTimer&) = delete;
     HookTimer& operator=(const HookTimer&) = delete;
-    ~HookTimer()
-    {
-        g_hookTicks.fetch_add(Qpc() - t0, std::memory_order_relaxed);
-        g_hookCalls.fetch_add(1, std::memory_order_relaxed);
-    }
+    ~HookTimer() { g_hookTicks.fetch_add(util::NowTicks() - t0, std::memory_order_relaxed); g_hookCalls.fetch_add(1, std::memory_order_relaxed); }
 };
-double QpcSeconds(int64_t d) { return static_cast<double>(d) / static_cast<double>(g_freq.QuadPart ? g_freq.QuadPart : 1); }
+
+double QpcSeconds(int64_t d) { return static_cast<double>(d) / static_cast<double>(util::QpcFreq()); }
 double ProcSeconds(uint64_t qpc) { return g_up0 + QpcSeconds(static_cast<int64_t>(qpc - g_qpc0)); }
-uint32_t FrameNow()
-{
-    if (!g_gframe) return 0;
-    __try {
-        return static_cast<uint32_t>(*g_gframe);
-    } __except (EXCEPTION_EXECUTE_HANDLER) {
-        return 0;
-    }
-}
+uint32_t FrameNow() { return static_cast<uint32_t>(util::SafeReadOr<uint64_t>(const_cast<const uint64_t*>(g_gframe), 0)); }
+bool OwnFrame(const void* pc) { const auto a = reinterpret_cast<uintptr_t>(pc); return a >= g_selfLo && a < g_selfHi; }
+bool ThreadStartFrame(const void* pc) { const auto a = reinterpret_cast<uintptr_t>(pc); return (a >= g_k32Lo && a < g_k32Hi) || (a >= g_ntLo && a < g_ntHi); }
 
-uintptr_t g_selfLo = 0, g_selfHi = 0;
-bool OwnFrame(const void* pc) { return reinterpret_cast<uintptr_t>(pc) >= g_selfLo && reinterpret_cast<uintptr_t>(pc) < g_selfHi; }
-
-uintptr_t g_k32Lo = 0, g_k32Hi = 0, g_ntLo = 0, g_ntHi = 0;  // kernel32 / ntdll (a thread's start frames)
-bool ThreadStartFrame(const void* pc)
-{
-    const auto a = reinterpret_cast<uintptr_t>(pc);
-    return (a >= g_k32Lo && a < g_k32Hi) || (a >= g_ntLo && a < g_ntHi);
-}
-
-// The caller's frames: our hook's own frames skipped; when only a thread start follows them (an object made by our own code,
-// e.g. a lab drill or a keep of ours), our outermost frames instead (they print as OPF+RVA)
 void Frames(void** out, int want)
 {
     void* raw[24];
     const USHORT n = RtlCaptureStackBackTrace(1, 24, raw, nullptr);
     int k = 0;
     while (k < n && OwnFrame(raw[k])) ++k;
-    int from = k;
-    if (k > 0 && (k >= n || ThreadStartFrame(raw[k]))) from = k > want ? k - want : 0;
+    const int from = (k > 0 && (k >= n || ThreadStartFrame(raw[k]))) ? (k > want ? k - want : 0) : k;
     int m = 0;
     for (int i = from; i < n && m < want; ++i) out[m++] = raw[i];
     for (int i = m; i < want; ++i) out[i] = nullptr;
@@ -165,20 +83,16 @@ void Frames(void** out, int want)
 
 uint32_t Slot(uint64_t obj) { return static_cast<uint32_t>(((obj >> 4) * 0x9E3779B97F4A7C15ull) >> (64 - kIndexBits)); }
 
-// under g_lock (shared is enough): the live entry of obj, or UINT32_MAX; *at: its index slot
 uint32_t FindLive(uint64_t obj, uint32_t* at = nullptr)
 {
     for (uint32_t i = Slot(obj), k = 0; k < kIndexSize; ++k, i = (i + 1) & (kIndexSize - 1)) {
         const uint32_t v = g_index[i];
         if (!v) return UINT32_MAX;
-        if (g_e[v - 1].obj == obj) {
-            if (at) *at = i;
-            return v - 1;
-        }
+        if (g_e[v - 1].obj == obj) { if (at) *at = i; return v - 1; }
     }
     return UINT32_MAX;
 }
-// exclusive: remove index slot at (backward shift, no tombstones)
+
 void IndexRemove(uint32_t at)
 {
     uint32_t hole = at;
@@ -186,24 +100,18 @@ void IndexRemove(uint32_t at)
         const uint32_t v = g_index[i];
         if (!v) break;
         const uint32_t home = Slot(g_e[v - 1].obj);
-        // v may stay only if its home lies in (hole, i] (cyclically)
         const bool stays = hole <= i ? (home > hole && home <= i) : (home > hole || home <= i);
-        if (!stays) {
-            g_index[hole] = v;
-            hole = i;
-        }
+        if (!stays) { g_index[hole] = v; hole = i; }
     }
     g_index[hole] = 0;
 }
+
 void IndexInsert(uint64_t obj, uint32_t entry)
 {
     for (uint32_t i = Slot(obj);; i = (i + 1) & (kIndexSize - 1))
-        if (!g_index[i]) {
-            g_index[i] = entry + 1;
-            return;
-        }
+        if (!g_index[i]) { g_index[i] = entry + 1; return; }
 }
-// exclusive: a free entry (the early part first, then the oldest reusable), or UINT32_MAX
+
 uint32_t TakeEntry()
 {
     if (g_early < kEarly) return g_early++;
@@ -228,40 +136,22 @@ void Record(const NewObject& n)
 {
     void* frames[kCreateFrames];
     Frames(frames, kCreateFrames);
-    const uint64_t now = Qpc();
+    const uint64_t now = util::NowTicks();
     const uint32_t frame = FrameNow();
     AcquireSRWLockExclusive(&g_lock);
     uint32_t at = 0;
-    const uint32_t old = FindLive(n.obj, &at);
-    if (old != UINT32_MAX) {  // the pointer is in use again: the earlier object's last Release was not seen
-        g_e[old].state = kFreedUnseen;
-        g_e[old].freeQpc = now;
-        g_e[old].freeFrame = frame;
+    if (const uint32_t old = FindLive(n.obj, &at); old != UINT32_MAX) {
+        g_e[old].state = kFreedUnseen; g_e[old].freeQpc = now; g_e[old].freeFrame = frame;
         IndexRemove(at);
         g_unseen.fetch_add(1, std::memory_order_relaxed);
     }
     const uint32_t i = TakeEntry();
-    if (i == UINT32_MAX) {
-        ReleaseSRWLockExclusive(&g_lock);
-        g_dropped.fetch_add(1, std::memory_order_relaxed);
-        return;
-    }
+    if (i == UINT32_MAX) { ReleaseSRWLockExclusive(&g_lock); g_dropped.fetch_add(1, std::memory_order_relaxed); return; }
     Entry& e = g_e[i];
-    e = Entry{};
-    e.obj = n.obj;
-    e.va = n.va;
-    e.size = n.size;
-    e.createQpc = now;
-    e.createFrame = frame;
-    e.width = n.width;
-    e.height = n.height;
-    e.flags = n.flags;
-    e.depth = n.depth;
-    e.format = n.format;
-    e.kind = n.kind;
-    e.dim = n.dim;
-    e.heapType = n.heapType;
-    e.mips = n.mips;
+    e = {};
+    e.obj = n.obj; e.va = n.va; e.size = n.size; e.createQpc = now; e.createFrame = frame;
+    e.width = n.width; e.height = n.height; e.flags = n.flags; e.depth = n.depth; e.format = n.format;
+    e.kind = n.kind; e.dim = n.dim; e.heapType = n.heapType; e.mips = n.mips;
     e.seq = g_seq.fetch_add(1, std::memory_order_relaxed) + 1;
     memcpy(e.create, frames, sizeof frames);
     e.state = kLive;
@@ -270,7 +160,6 @@ void Record(const NewObject& n)
     g_recorded.fetch_add(1, std::memory_order_relaxed);
 }
 
-// a final Release of obj; seqBefore: the creation counter before that Release (an object made at that address since is newer)
 void Freed(uint64_t obj, uint32_t seqBefore)
 {
     AcquireSRWLockShared(&g_lock);
@@ -279,16 +168,14 @@ void Freed(uint64_t obj, uint32_t seqBefore)
     if (!known) return;
     void* frames[kFreeFrames];
     Frames(frames, kFreeFrames);
-    const uint64_t now = Qpc();
+    const uint64_t now = util::NowTicks();
     const uint32_t frame = FrameNow();
     AcquireSRWLockExclusive(&g_lock);
     uint32_t at = 0;
     const uint32_t i = FindLive(obj, &at);
     if (i != UINT32_MAX && g_e[i].seq <= seqBefore) {
         Entry& e = g_e[i];
-        e.state = kFreed;
-        e.freeQpc = now;
-        e.freeFrame = frame;
+        e.state = kFreed; e.freeQpc = now; e.freeFrame = frame;
         memcpy(e.free, frames, sizeof frames);
         IndexRemove(at);
         g_frees.fetch_add(1, std::memory_order_relaxed);
@@ -300,13 +187,9 @@ void Named(uint64_t obj, LPCWSTR name)
 {
     if (!name || !name[0]) return;
     AcquireSRWLockExclusive(&g_lock);
-    const uint32_t i = FindLive(obj);
-    if (i != UINT32_MAX) {
+    if (const uint32_t i = FindLive(obj); i != UINT32_MAX) {
         uint32_t n = g_e[i].name;
-        if (!n && g_nameCount < kNames) {
-            n = ++g_nameCount;
-            g_e[i].name = static_cast<uint16_t>(n);
-        }
+        if (!n && g_nameCount < kNames) { n = ++g_nameCount; g_e[i].name = static_cast<uint16_t>(n); }
         if (n) {
             int k = 0;
             for (; k < 39 && name[k]; ++k) g_names[n - 1][k] = name[k] >= 32 && name[k] < 127 ? static_cast<char>(name[k]) : '?';
@@ -316,7 +199,6 @@ void Named(uint64_t obj, LPCWSTR name)
     ReleaseSRWLockExclusive(&g_lock);
 }
 
-// placed buffer: the heap's VA base, the first time
 void Placed(uint64_t heap, uint64_t bufferVa, uint64_t offset)
 {
     g_placed.fetch_add(1, std::memory_order_relaxed);
@@ -327,88 +209,57 @@ void Placed(uint64_t heap, uint64_t bufferVa, uint64_t offset)
     ReleaseSRWLockShared(&g_lock);
     if (!learn) return;
     AcquireSRWLockExclusive(&g_lock);
-    const uint32_t j = FindLive(heap);
-    if (j != UINT32_MAX && !g_e[j].va) {
+    if (const uint32_t j = FindLive(heap); j != UINT32_MAX && !g_e[j].va) {
         g_e[j].va = bufferVa - offset;
         g_heapVa.fetch_add(1, std::memory_order_relaxed);
     }
     ReleaseSRWLockExclusive(&g_lock);
 }
 
-// ---------------------------------------------------------------------------------------------------------------- hooks
-using CommittedFn = HRESULT(STDMETHODCALLTYPE*)(ID3D12Device*, const D3D12_HEAP_PROPERTIES*, D3D12_HEAP_FLAGS, const D3D12_RESOURCE_DESC*,
-                                                D3D12_RESOURCE_STATES, const D3D12_CLEAR_VALUE*, REFIID, void**);
+using CommittedFn = HRESULT(STDMETHODCALLTYPE*)(ID3D12Device*, const D3D12_HEAP_PROPERTIES*, D3D12_HEAP_FLAGS, const D3D12_RESOURCE_DESC*, D3D12_RESOURCE_STATES, const D3D12_CLEAR_VALUE*, REFIID, void**);
 using HeapFn = HRESULT(STDMETHODCALLTYPE*)(ID3D12Device*, const D3D12_HEAP_DESC*, REFIID, void**);
-using PlacedFn = HRESULT(STDMETHODCALLTYPE*)(ID3D12Device*, ID3D12Heap*, UINT64, const D3D12_RESOURCE_DESC*, D3D12_RESOURCE_STATES,
-                                             const D3D12_CLEAR_VALUE*, REFIID, void**);
-using ReservedFn = HRESULT(STDMETHODCALLTYPE*)(ID3D12Device*, const D3D12_RESOURCE_DESC*, D3D12_RESOURCE_STATES, const D3D12_CLEAR_VALUE*,
-                                               REFIID, void**);
-using Committed1Fn = HRESULT(STDMETHODCALLTYPE*)(ID3D12Device*, const D3D12_HEAP_PROPERTIES*, D3D12_HEAP_FLAGS, const D3D12_RESOURCE_DESC*,
-                                                 D3D12_RESOURCE_STATES, const D3D12_CLEAR_VALUE*, void*, REFIID, void**);
+using PlacedFn = HRESULT(STDMETHODCALLTYPE*)(ID3D12Device*, ID3D12Heap*, UINT64, const D3D12_RESOURCE_DESC*, D3D12_RESOURCE_STATES, const D3D12_CLEAR_VALUE*, REFIID, void**);
+using ReservedFn = HRESULT(STDMETHODCALLTYPE*)(ID3D12Device*, const D3D12_RESOURCE_DESC*, D3D12_RESOURCE_STATES, const D3D12_CLEAR_VALUE*, REFIID, void**);
+using Committed1Fn = HRESULT(STDMETHODCALLTYPE*)(ID3D12Device*, const D3D12_HEAP_PROPERTIES*, D3D12_HEAP_FLAGS, const D3D12_RESOURCE_DESC*, D3D12_RESOURCE_STATES, const D3D12_CLEAR_VALUE*, void*, REFIID, void**);
 using Heap1Fn = HRESULT(STDMETHODCALLTYPE*)(ID3D12Device*, const D3D12_HEAP_DESC*, void*, REFIID, void**);
-using Reserved1Fn = HRESULT(STDMETHODCALLTYPE*)(ID3D12Device*, const D3D12_RESOURCE_DESC*, D3D12_RESOURCE_STATES, const D3D12_CLEAR_VALUE*,
-                                                void*, REFIID, void**);
-using Committed2Fn = HRESULT(STDMETHODCALLTYPE*)(ID3D12Device*, const D3D12_HEAP_PROPERTIES*, D3D12_HEAP_FLAGS, const D3D12_RESOURCE_DESC1*,
-                                                 D3D12_RESOURCE_STATES, const D3D12_CLEAR_VALUE*, void*, REFIID, void**);
-using Placed1Fn = HRESULT(STDMETHODCALLTYPE*)(ID3D12Device*, ID3D12Heap*, UINT64, const D3D12_RESOURCE_DESC1*, D3D12_RESOURCE_STATES,
-                                              const D3D12_CLEAR_VALUE*, REFIID, void**);
-using Committed3Fn = HRESULT(STDMETHODCALLTYPE*)(ID3D12Device*, const D3D12_HEAP_PROPERTIES*, D3D12_HEAP_FLAGS, const D3D12_RESOURCE_DESC1*,
-                                                 UINT, const D3D12_CLEAR_VALUE*, void*, UINT32, const void*, REFIID, void**);
-using Placed2Fn = HRESULT(STDMETHODCALLTYPE*)(ID3D12Device*, ID3D12Heap*, UINT64, const D3D12_RESOURCE_DESC1*, UINT, const D3D12_CLEAR_VALUE*,
-                                              UINT32, const void*, REFIID, void**);
-using Reserved2Fn = HRESULT(STDMETHODCALLTYPE*)(ID3D12Device*, const D3D12_RESOURCE_DESC*, UINT, const D3D12_CLEAR_VALUE*, void*, UINT32,
-                                                const void*, REFIID, void**);
+using Reserved1Fn = HRESULT(STDMETHODCALLTYPE*)(ID3D12Device*, const D3D12_RESOURCE_DESC*, D3D12_RESOURCE_STATES, const D3D12_CLEAR_VALUE*, void*, REFIID, void**);
+using Committed2Fn = HRESULT(STDMETHODCALLTYPE*)(ID3D12Device*, const D3D12_HEAP_PROPERTIES*, D3D12_HEAP_FLAGS, const D3D12_RESOURCE_DESC1*, D3D12_RESOURCE_STATES, const D3D12_CLEAR_VALUE*, void*, REFIID, void**);
+using Placed1Fn = HRESULT(STDMETHODCALLTYPE*)(ID3D12Device*, ID3D12Heap*, UINT64, const D3D12_RESOURCE_DESC1*, D3D12_RESOURCE_STATES, const D3D12_CLEAR_VALUE*, REFIID, void**);
+using Committed3Fn = HRESULT(STDMETHODCALLTYPE*)(ID3D12Device*, const D3D12_HEAP_PROPERTIES*, D3D12_HEAP_FLAGS, const D3D12_RESOURCE_DESC1*, UINT, const D3D12_CLEAR_VALUE*, void*, UINT32, const void*, REFIID, void**);
+using Placed2Fn = HRESULT(STDMETHODCALLTYPE*)(ID3D12Device*, ID3D12Heap*, UINT64, const D3D12_RESOURCE_DESC1*, UINT, const D3D12_CLEAR_VALUE*, UINT32, const void*, REFIID, void**);
+using Reserved2Fn = HRESULT(STDMETHODCALLTYPE*)(ID3D12Device*, const D3D12_RESOURCE_DESC*, UINT, const D3D12_CLEAR_VALUE*, void*, UINT32, const void*, REFIID, void**);
 using ReleaseFn = ULONG(STDMETHODCALLTYPE*)(IUnknown*);
 using SetNameFn = HRESULT(STDMETHODCALLTYPE*)(ID3D12Object*, LPCWSTR);
 
-// one device vtable (the D3D12 runtime's; a wrapping overlay's device would be a second one)
-struct DevVt {
-    std::atomic<void**> vt{nullptr};
-    void* orig[kDevSlots] = {};
-};
-DevVt g_dev[2];
-// heap / resource vtables (Release and SetName), up to 8 classes
-struct ObjVt {
-    std::atomic<void**> vt{nullptr};
-    ReleaseFn release = nullptr;
-    SetNameFn setName = nullptr;
-};
-ObjVt g_obj[8];
-SRWLOCK g_patchLock = SRWLOCK_INIT;
+struct DevVt { std::atomic<void**> vt{nullptr}; void* orig[kDevSlots] = {}; } g_dev[2];
+struct ObjVt { std::atomic<void**> vt{nullptr}; ReleaseFn release = nullptr; SetNameFn setName = nullptr; } g_obj[8];
 
 void* DevOrig(void* device, int slot)
 {
-    void** vt = *static_cast<void***>(device);
-    for (DevVt& d : g_dev)
-        if (d.vt.load(std::memory_order_acquire) == vt) return d.orig[slot];
-    return vt[slot];  // not a patched vtable (cannot happen: the hooks are only in patched ones)
+    void** const vt = *static_cast<void***>(device);
+    for (DevVt& d : g_dev) if (d.vt.load(std::memory_order_acquire) == vt) return d.orig[slot];
+    return vt[slot];
 }
 const ObjVt* ObjOrig(void* obj)
 {
-    void** vt = *static_cast<void***>(obj);
-    for (const ObjVt& o : g_obj)
-        if (o.vt.load(std::memory_order_acquire) == vt) return &o;
+    void** const vt = *static_cast<void***>(obj);
+    for (const ObjVt& o : g_obj) if (o.vt.load(std::memory_order_acquire) == vt) return &o;
     return nullptr;
 }
 
 ULONG STDMETHODCALLTYPE ReleaseHook(IUnknown* u)
 {
-    const ObjVt* o = ObjOrig(u);
+    const ObjVt* const o = ObjOrig(u);
     const uint32_t seq = g_seq.load(std::memory_order_relaxed);
     const ULONG r = o->release(u);
-    if (r == 0) {
-        HookTimer timer;
-        Freed(reinterpret_cast<uint64_t>(u), seq);
-    }
+    if (r == 0) { HookTimer timer; Freed(reinterpret_cast<uint64_t>(u), seq); }
     return r;
 }
+
 HRESULT STDMETHODCALLTYPE SetNameHook(ID3D12Object* obj, LPCWSTR name)
 {
-    const ObjVt* o = ObjOrig(obj);
-    __try {
-        Named(reinterpret_cast<uint64_t>(obj), name);
-    } __except (EXCEPTION_EXECUTE_HANDLER) {
-    }
+    const ObjVt* const o = ObjOrig(obj);
+    __try { Named(reinterpret_cast<uint64_t>(obj), name); } __except (EXCEPTION_EXECUTE_HANDLER) {}
     return o->setName(obj, name);
 }
 
@@ -416,15 +267,13 @@ bool Patch(void** vt, int slot, void* hook)
 {
     if (vt[slot] == hook) return true;
     const rollback::PatchSite site = rollback::PatchSite::MakePointer(&vt[slot], hook);
-    return rollback::ApplyPatchTransaction(
-        std::span<const rollback::PatchSite>(&site, 1), nullptr, {}, /*liveExposed=*/true, "gpumem").applied;
+    return rollback::ApplyPatchTransaction(std::span<const rollback::PatchSite>(&site, 1), nullptr, {}, /*liveExposed=*/true, "gpumem").applied;
 }
 
-// a heap's or resource's class: Release and SetName go through the record (once per vtable)
 void LearnObject(void* obj)
 {
     if (ObjOrig(obj)) return;
-    void** vt = *static_cast<void***>(obj);
+    void** const vt = *static_cast<void***>(obj);
     AcquireSRWLockExclusive(&g_patchLock);
     bool known = false;
     for (ObjVt& o : g_obj) known = known || o.vt.load(std::memory_order_relaxed) == vt;
@@ -434,7 +283,7 @@ void LearnObject(void* obj)
             if (o.vt.load(std::memory_order_relaxed)) continue;
             o.release = reinterpret_cast<ReleaseFn>(vt[kSlotRelease]);
             o.setName = reinterpret_cast<SetNameFn>(vt[kSlotSetName]);
-            o.vt.store(vt, std::memory_order_release);  // the originals first, then the slots
+            o.vt.store(vt, std::memory_order_release);
             if (!Patch(vt, kSlotRelease, reinterpret_cast<void*>(&ReleaseHook)) || !Patch(vt, kSlotSetName, reinterpret_cast<void*>(&SetNameHook)))
                 Log("[gpumem] an object class's Release / SetName could not be patched: its frees are not seen");
             placed = true;
@@ -445,177 +294,80 @@ void LearnObject(void* obj)
     ReleaseSRWLockExclusive(&g_patchLock);
 }
 
-bool IsResourceIid(REFIID r)
-{
-    return IsEqualIID(r, __uuidof(ID3D12Resource)) || IsEqualIID(r, __uuidof(ID3D12Resource1)) || IsEqualIID(r, __uuidof(ID3D12Resource2));
-}
+bool IsResourceIid(REFIID r) { return IsEqualIID(r, __uuidof(ID3D12Resource)) || IsEqualIID(r, __uuidof(ID3D12Resource1)) || IsEqualIID(r, __uuidof(ID3D12Resource2)); }
 bool IsHeapIid(REFIID r) { return IsEqualIID(r, __uuidof(ID3D12Heap)) || IsEqualIID(r, __uuidof(ID3D12Heap1)); }
-
 uint64_t Align64K(uint64_t v) { return (v + 0xFFFF) & ~0xFFFFull; }
+D3D12_RESOURCE_DESC FromDesc1(const D3D12_RESOURCE_DESC1* d1) { D3D12_RESOURCE_DESC d{}; memcpy(&d, d1, sizeof d); return d; }
 
 void CreatedGuarded(ID3D12Device* d, uint8_t kind, HRESULT hr, REFIID riid, void** ppv, const D3D12_HEAP_PROPERTIES* props, const D3D12_RESOURCE_DESC* desc)
 {
     if (FAILED(hr) || !ppv || !*ppv || !desc || !IsResourceIid(riid)) return;
     __try {
         NewObject n;
-        n.obj = reinterpret_cast<uint64_t>(*ppv);
-        n.kind = kind;
-        n.dim = static_cast<uint8_t>(desc->Dimension);
-        n.flags = static_cast<uint32_t>(desc->Flags);
-        n.format = static_cast<uint16_t>(desc->Format);
+        n.obj = reinterpret_cast<uint64_t>(*ppv); n.kind = kind; n.dim = static_cast<uint8_t>(desc->Dimension);
+        n.flags = static_cast<uint32_t>(desc->Flags); n.format = static_cast<uint16_t>(desc->Format);
         n.heapType = props ? static_cast<uint8_t>(props->Type) : 0;
         if (desc->Dimension == D3D12_RESOURCE_DIMENSION_BUFFER) {
             n.size = Align64K(desc->Width);
             n.va = static_cast<ID3D12Resource*>(*ppv)->GetGPUVirtualAddress();
         } else {
-            n.width = static_cast<uint32_t>(desc->Width);
-            n.height = desc->Height;
-            n.depth = desc->DepthOrArraySize;
+            n.width = static_cast<uint32_t>(desc->Width); n.height = desc->Height; n.depth = desc->DepthOrArraySize;
             n.mips = static_cast<uint8_t>(desc->MipLevels);
             n.size = d->GetResourceAllocationInfo(0, 1, desc).SizeInBytes;
         }
         LearnObject(*ppv);
         Record(n);
-    } __except (EXCEPTION_EXECUTE_HANDLER) {
-    }
+    } __except (EXCEPTION_EXECUTE_HANDLER) {}
 }
 void Created(ID3D12Device* d, uint8_t kind, HRESULT hr, REFIID riid, void** ppv, const D3D12_HEAP_PROPERTIES* props, const D3D12_RESOURCE_DESC* desc)
-{
-    HookTimer timer;  // the record's own part (the stats line's cost)
-    CreatedGuarded(d, kind, hr, riid, ppv, props, desc);
-}
+{ HookTimer t; CreatedGuarded(d, kind, hr, riid, ppv, props, desc); }
+
 void CreatedHeapGuarded(HRESULT hr, REFIID riid, void** ppv, const D3D12_HEAP_DESC* desc)
 {
     if (FAILED(hr) || !ppv || !*ppv || !desc || !IsHeapIid(riid)) return;
     __try {
         NewObject n;
-        n.obj = reinterpret_cast<uint64_t>(*ppv);
-        n.kind = kHeap;
-        n.size = desc->SizeInBytes;
-        n.flags = static_cast<uint32_t>(desc->Flags);
-        n.heapType = static_cast<uint8_t>(desc->Properties.Type);
+        n.obj = reinterpret_cast<uint64_t>(*ppv); n.kind = kHeap; n.size = desc->SizeInBytes;
+        n.flags = static_cast<uint32_t>(desc->Flags); n.heapType = static_cast<uint8_t>(desc->Properties.Type);
         LearnObject(*ppv);
         Record(n);
-    } __except (EXCEPTION_EXECUTE_HANDLER) {
-    }
+    } __except (EXCEPTION_EXECUTE_HANDLER) {}
 }
-void CreatedHeap(HRESULT hr, REFIID riid, void** ppv, const D3D12_HEAP_DESC* desc)
-{
-    HookTimer timer;  // the record's own part (the stats line's cost)
-    CreatedHeapGuarded(hr, riid, ppv, desc);
-}
+void CreatedHeap(HRESULT hr, REFIID riid, void** ppv, const D3D12_HEAP_DESC* desc) { HookTimer t; CreatedHeapGuarded(hr, riid, ppv, desc); }
+
 void CreatedPlacedGuarded(HRESULT hr, REFIID riid, void** ppv, ID3D12Heap* heap, UINT64 offset, D3D12_RESOURCE_DIMENSION dim)
 {
     if (FAILED(hr) || !ppv || !*ppv) return;
-    if (dim != D3D12_RESOURCE_DIMENSION_BUFFER || !IsResourceIid(riid)) {
-        g_placed.fetch_add(1, std::memory_order_relaxed);
-        return;
-    }
-    __try {
-        Placed(reinterpret_cast<uint64_t>(heap), static_cast<ID3D12Resource*>(*ppv)->GetGPUVirtualAddress(), offset);
-    } __except (EXCEPTION_EXECUTE_HANDLER) {
-    }
+    if (dim != D3D12_RESOURCE_DIMENSION_BUFFER || !IsResourceIid(riid)) { g_placed.fetch_add(1, std::memory_order_relaxed); return; }
+    __try { Placed(reinterpret_cast<uint64_t>(heap), static_cast<ID3D12Resource*>(*ppv)->GetGPUVirtualAddress(), offset); } __except (EXCEPTION_EXECUTE_HANDLER) {}
 }
 void CreatedPlaced(HRESULT hr, REFIID riid, void** ppv, ID3D12Heap* heap, UINT64 offset, D3D12_RESOURCE_DIMENSION dim)
-{
-    HookTimer timer;  // the record's own part (the stats line's cost)
-    CreatedPlacedGuarded(hr, riid, ppv, heap, offset, dim);
-}
-D3D12_RESOURCE_DESC FromDesc1(const D3D12_RESOURCE_DESC1* d1)
-{
-    D3D12_RESOURCE_DESC d{};
-    memcpy(&d, d1, sizeof d);  // DESC1 = DESC + SamplerFeedbackMipRegion at the end
-    return d;
-}
+{ HookTimer t; CreatedPlacedGuarded(hr, riid, ppv, heap, offset, dim); }
 
-HRESULT STDMETHODCALLTYPE CommittedHook(ID3D12Device* d, const D3D12_HEAP_PROPERTIES* p, D3D12_HEAP_FLAGS f, const D3D12_RESOURCE_DESC* desc,
-                                        D3D12_RESOURCE_STATES s, const D3D12_CLEAR_VALUE* c, REFIID r, void** ppv)
-{
-    const HRESULT hr = reinterpret_cast<CommittedFn>(DevOrig(d, kSlotCommitted))(d, p, f, desc, s, c, r, ppv);
-    Created(d, kCommitted, hr, r, ppv, p, desc);
-    return hr;
-}
-HRESULT STDMETHODCALLTYPE Committed1Hook(ID3D12Device* d, const D3D12_HEAP_PROPERTIES* p, D3D12_HEAP_FLAGS f, const D3D12_RESOURCE_DESC* desc,
-                                         D3D12_RESOURCE_STATES s, const D3D12_CLEAR_VALUE* c, void* ses, REFIID r, void** ppv)
-{
-    const HRESULT hr = reinterpret_cast<Committed1Fn>(DevOrig(d, kSlotCommitted1))(d, p, f, desc, s, c, ses, r, ppv);
-    Created(d, kCommitted, hr, r, ppv, p, desc);
-    return hr;
-}
-HRESULT STDMETHODCALLTYPE Committed2Hook(ID3D12Device* d, const D3D12_HEAP_PROPERTIES* p, D3D12_HEAP_FLAGS f, const D3D12_RESOURCE_DESC1* desc,
-                                         D3D12_RESOURCE_STATES s, const D3D12_CLEAR_VALUE* c, void* ses, REFIID r, void** ppv)
-{
-    const HRESULT hr = reinterpret_cast<Committed2Fn>(DevOrig(d, kSlotCommitted2))(d, p, f, desc, s, c, ses, r, ppv);
-    if (desc) {
-        const D3D12_RESOURCE_DESC d0 = FromDesc1(desc);
-        Created(d, kCommitted, hr, r, ppv, p, &d0);
-    }
-    return hr;
-}
-HRESULT STDMETHODCALLTYPE Committed3Hook(ID3D12Device* d, const D3D12_HEAP_PROPERTIES* p, D3D12_HEAP_FLAGS f, const D3D12_RESOURCE_DESC1* desc,
-                                         UINT layout, const D3D12_CLEAR_VALUE* c, void* ses, UINT32 nf, const void* fmts, REFIID r, void** ppv)
-{
-    const HRESULT hr = reinterpret_cast<Committed3Fn>(DevOrig(d, kSlotCommitted3))(d, p, f, desc, layout, c, ses, nf, fmts, r, ppv);
-    if (desc) {
-        const D3D12_RESOURCE_DESC d0 = FromDesc1(desc);
-        Created(d, kCommitted, hr, r, ppv, p, &d0);
-    }
-    return hr;
-}
-HRESULT STDMETHODCALLTYPE ReservedHook(ID3D12Device* d, const D3D12_RESOURCE_DESC* desc, D3D12_RESOURCE_STATES s, const D3D12_CLEAR_VALUE* c,
-                                       REFIID r, void** ppv)
-{
-    const HRESULT hr = reinterpret_cast<ReservedFn>(DevOrig(d, kSlotReserved))(d, desc, s, c, r, ppv);
-    Created(d, kReserved, hr, r, ppv, nullptr, desc);
-    return hr;
-}
-HRESULT STDMETHODCALLTYPE Reserved1Hook(ID3D12Device* d, const D3D12_RESOURCE_DESC* desc, D3D12_RESOURCE_STATES s, const D3D12_CLEAR_VALUE* c,
-                                        void* ses, REFIID r, void** ppv)
-{
-    const HRESULT hr = reinterpret_cast<Reserved1Fn>(DevOrig(d, kSlotReserved1))(d, desc, s, c, ses, r, ppv);
-    Created(d, kReserved, hr, r, ppv, nullptr, desc);
-    return hr;
-}
-HRESULT STDMETHODCALLTYPE Reserved2Hook(ID3D12Device* d, const D3D12_RESOURCE_DESC* desc, UINT layout, const D3D12_CLEAR_VALUE* c, void* ses,
-                                        UINT32 nf, const void* fmts, REFIID r, void** ppv)
-{
-    const HRESULT hr = reinterpret_cast<Reserved2Fn>(DevOrig(d, kSlotReserved2))(d, desc, layout, c, ses, nf, fmts, r, ppv);
-    Created(d, kReserved, hr, r, ppv, nullptr, desc);
-    return hr;
-}
+HRESULT STDMETHODCALLTYPE CommittedHook(ID3D12Device* d, const D3D12_HEAP_PROPERTIES* p, D3D12_HEAP_FLAGS f, const D3D12_RESOURCE_DESC* desc, D3D12_RESOURCE_STATES s, const D3D12_CLEAR_VALUE* c, REFIID r, void** ppv)
+{ const HRESULT hr = reinterpret_cast<CommittedFn>(DevOrig(d, kSlotCommitted))(d, p, f, desc, s, c, r, ppv); Created(d, kCommitted, hr, r, ppv, p, desc); return hr; }
+HRESULT STDMETHODCALLTYPE Committed1Hook(ID3D12Device* d, const D3D12_HEAP_PROPERTIES* p, D3D12_HEAP_FLAGS f, const D3D12_RESOURCE_DESC* desc, D3D12_RESOURCE_STATES s, const D3D12_CLEAR_VALUE* c, void* ses, REFIID r, void** ppv)
+{ const HRESULT hr = reinterpret_cast<Committed1Fn>(DevOrig(d, kSlotCommitted1))(d, p, f, desc, s, c, ses, r, ppv); Created(d, kCommitted, hr, r, ppv, p, desc); return hr; }
+HRESULT STDMETHODCALLTYPE Committed2Hook(ID3D12Device* d, const D3D12_HEAP_PROPERTIES* p, D3D12_HEAP_FLAGS f, const D3D12_RESOURCE_DESC1* desc, D3D12_RESOURCE_STATES s, const D3D12_CLEAR_VALUE* c, void* ses, REFIID r, void** ppv)
+{ const HRESULT hr = reinterpret_cast<Committed2Fn>(DevOrig(d, kSlotCommitted2))(d, p, f, desc, s, c, ses, r, ppv); if (desc) { const auto d0 = FromDesc1(desc); Created(d, kCommitted, hr, r, ppv, p, &d0); } return hr; }
+HRESULT STDMETHODCALLTYPE Committed3Hook(ID3D12Device* d, const D3D12_HEAP_PROPERTIES* p, D3D12_HEAP_FLAGS f, const D3D12_RESOURCE_DESC1* desc, UINT layout, const D3D12_CLEAR_VALUE* c, void* ses, UINT32 nf, const void* fmts, REFIID r, void** ppv)
+{ const HRESULT hr = reinterpret_cast<Committed3Fn>(DevOrig(d, kSlotCommitted3))(d, p, f, desc, layout, c, ses, nf, fmts, r, ppv); if (desc) { const auto d0 = FromDesc1(desc); Created(d, kCommitted, hr, r, ppv, p, &d0); } return hr; }
+HRESULT STDMETHODCALLTYPE ReservedHook(ID3D12Device* d, const D3D12_RESOURCE_DESC* desc, D3D12_RESOURCE_STATES s, const D3D12_CLEAR_VALUE* c, REFIID r, void** ppv)
+{ const HRESULT hr = reinterpret_cast<ReservedFn>(DevOrig(d, kSlotReserved))(d, desc, s, c, r, ppv); Created(d, kReserved, hr, r, ppv, nullptr, desc); return hr; }
+HRESULT STDMETHODCALLTYPE Reserved1Hook(ID3D12Device* d, const D3D12_RESOURCE_DESC* desc, D3D12_RESOURCE_STATES s, const D3D12_CLEAR_VALUE* c, void* ses, REFIID r, void** ppv)
+{ const HRESULT hr = reinterpret_cast<Reserved1Fn>(DevOrig(d, kSlotReserved1))(d, desc, s, c, ses, r, ppv); Created(d, kReserved, hr, r, ppv, nullptr, desc); return hr; }
+HRESULT STDMETHODCALLTYPE Reserved2Hook(ID3D12Device* d, const D3D12_RESOURCE_DESC* desc, UINT layout, const D3D12_CLEAR_VALUE* c, void* ses, UINT32 nf, const void* fmts, REFIID r, void** ppv)
+{ const HRESULT hr = reinterpret_cast<Reserved2Fn>(DevOrig(d, kSlotReserved2))(d, desc, layout, c, ses, nf, fmts, r, ppv); Created(d, kReserved, hr, r, ppv, nullptr, desc); return hr; }
 HRESULT STDMETHODCALLTYPE HeapHook(ID3D12Device* d, const D3D12_HEAP_DESC* desc, REFIID r, void** ppv)
-{
-    const HRESULT hr = reinterpret_cast<HeapFn>(DevOrig(d, kSlotHeap))(d, desc, r, ppv);
-    CreatedHeap(hr, r, ppv, desc);
-    return hr;
-}
+{ const HRESULT hr = reinterpret_cast<HeapFn>(DevOrig(d, kSlotHeap))(d, desc, r, ppv); CreatedHeap(hr, r, ppv, desc); return hr; }
 HRESULT STDMETHODCALLTYPE Heap1Hook(ID3D12Device* d, const D3D12_HEAP_DESC* desc, void* ses, REFIID r, void** ppv)
-{
-    const HRESULT hr = reinterpret_cast<Heap1Fn>(DevOrig(d, kSlotHeap1))(d, desc, ses, r, ppv);
-    CreatedHeap(hr, r, ppv, desc);
-    return hr;
-}
-HRESULT STDMETHODCALLTYPE PlacedHook(ID3D12Device* d, ID3D12Heap* h, UINT64 off, const D3D12_RESOURCE_DESC* desc, D3D12_RESOURCE_STATES s,
-                                     const D3D12_CLEAR_VALUE* c, REFIID r, void** ppv)
-{
-    const HRESULT hr = reinterpret_cast<PlacedFn>(DevOrig(d, kSlotPlaced))(d, h, off, desc, s, c, r, ppv);
-    if (desc) CreatedPlaced(hr, r, ppv, h, off, desc->Dimension);
-    return hr;
-}
-HRESULT STDMETHODCALLTYPE Placed1Hook(ID3D12Device* d, ID3D12Heap* h, UINT64 off, const D3D12_RESOURCE_DESC1* desc, D3D12_RESOURCE_STATES s,
-                                      const D3D12_CLEAR_VALUE* c, REFIID r, void** ppv)
-{
-    const HRESULT hr = reinterpret_cast<Placed1Fn>(DevOrig(d, kSlotPlaced1))(d, h, off, desc, s, c, r, ppv);
-    if (desc) CreatedPlaced(hr, r, ppv, h, off, desc->Dimension);
-    return hr;
-}
-HRESULT STDMETHODCALLTYPE Placed2Hook(ID3D12Device* d, ID3D12Heap* h, UINT64 off, const D3D12_RESOURCE_DESC1* desc, UINT layout,
-                                      const D3D12_CLEAR_VALUE* c, UINT32 nf, const void* fmts, REFIID r, void** ppv)
-{
-    const HRESULT hr = reinterpret_cast<Placed2Fn>(DevOrig(d, kSlotPlaced2))(d, h, off, desc, layout, c, nf, fmts, r, ppv);
-    if (desc) CreatedPlaced(hr, r, ppv, h, off, desc->Dimension);
-    return hr;
-}
+{ const HRESULT hr = reinterpret_cast<Heap1Fn>(DevOrig(d, kSlotHeap1))(d, desc, ses, r, ppv); CreatedHeap(hr, r, ppv, desc); return hr; }
+HRESULT STDMETHODCALLTYPE PlacedHook(ID3D12Device* d, ID3D12Heap* h, UINT64 off, const D3D12_RESOURCE_DESC* desc, D3D12_RESOURCE_STATES s, const D3D12_CLEAR_VALUE* c, REFIID r, void** ppv)
+{ const HRESULT hr = reinterpret_cast<PlacedFn>(DevOrig(d, kSlotPlaced))(d, h, off, desc, s, c, r, ppv); if (desc) CreatedPlaced(hr, r, ppv, h, off, desc->Dimension); return hr; }
+HRESULT STDMETHODCALLTYPE Placed1Hook(ID3D12Device* d, ID3D12Heap* h, UINT64 off, const D3D12_RESOURCE_DESC1* desc, D3D12_RESOURCE_STATES s, const D3D12_CLEAR_VALUE* c, REFIID r, void** ppv)
+{ const HRESULT hr = reinterpret_cast<Placed1Fn>(DevOrig(d, kSlotPlaced1))(d, h, off, desc, s, c, r, ppv); if (desc) CreatedPlaced(hr, r, ppv, h, off, desc->Dimension); return hr; }
+HRESULT STDMETHODCALLTYPE Placed2Hook(ID3D12Device* d, ID3D12Heap* h, UINT64 off, const D3D12_RESOURCE_DESC1* desc, UINT layout, const D3D12_CLEAR_VALUE* c, UINT32 nf, const void* fmts, REFIID r, void** ppv)
+{ const HRESULT hr = reinterpret_cast<Placed2Fn>(DevOrig(d, kSlotPlaced2))(d, h, off, desc, layout, c, nf, fmts, r, ppv); if (desc) CreatedPlaced(hr, r, ppv, h, off, desc->Dimension); return hr; }
 
 int TopInterface(ID3D12Device* device, void** vt)
 {
@@ -638,13 +390,11 @@ const char* RouteName(int r)
          : r == 3 ? "attached late (the game's adapter, monitor thread)" : r == 4 ? "attached by the self-test" : "not attached";
 }
 
-// patches a device's vtable (once per vtable)
 void Attach(ID3D12Device* device, int route)
 {
     if (!device || !g_installed) return;
-    void** vt = *reinterpret_cast<void***>(device);
-    for (DevVt& d : g_dev)
-        if (d.vt.load(std::memory_order_acquire) == vt) return;
+    void** const vt = *reinterpret_cast<void***>(device);
+    for (DevVt& d : g_dev) if (d.vt.load(std::memory_order_acquire) == vt) return;
     AcquireSRWLockExclusive(&g_patchLock);
     DevVt* slot = nullptr;
     bool known = false;
@@ -657,10 +407,9 @@ void Attach(ID3D12Device* device, int route)
         ReleaseSRWLockExclusive(&g_patchLock);
         return;
     }
-    const int top = TopInterface(device, vt);
-    const int last = top >= 10 ? 78 : top >= 8 ? 72 : top >= 4 ? 56 : 43;
+    const int top = TopInterface(device, vt), last = top >= 10 ? 78 : top >= 8 ? 72 : top >= 4 ? 56 : 43;
     for (int i = 0; i < kDevSlots; ++i) slot->orig[i] = i <= last ? vt[i] : nullptr;
-    slot->vt.store(vt, std::memory_order_release);  // the originals first, then the slots
+    slot->vt.store(vt, std::memory_order_release);
     bool ok = Patch(vt, kSlotCommitted, reinterpret_cast<void*>(&CommittedHook)) && Patch(vt, kSlotHeap, reinterpret_cast<void*>(&HeapHook)) &&
               Patch(vt, kSlotPlaced, reinterpret_cast<void*>(&PlacedHook)) && Patch(vt, kSlotReserved, reinterpret_cast<void*>(&ReservedHook));
     if (ok && top >= 4)
@@ -672,22 +421,16 @@ void Attach(ID3D12Device* device, int route)
         ok = Patch(vt, kSlotCommitted3, reinterpret_cast<void*>(&Committed3Hook)) && Patch(vt, kSlotPlaced2, reinterpret_cast<void*>(&Placed2Hook)) &&
              Patch(vt, kSlotReserved2, reinterpret_cast<void*>(&Reserved2Hook));
     const bool first = slot == &g_dev[0];
-    if (first) {
-        g_attachQpc = Qpc();
-        g_route.store(route, std::memory_order_relaxed);
-        g_attached.store(true, std::memory_order_release);
-    }
+    if (first) { g_attachQpc = util::NowTicks(); g_route.store(route, std::memory_order_relaxed); g_attached.store(true, std::memory_order_release); }
     ReleaseSRWLockExclusive(&g_patchLock);
     Log("[gpumem] %s: D3D12 device class %d (interfaces up to ID3D12Device%d), %s %.1f s after the game started",
-        ok ? "recording" : "PARTLY recording (a slot could not be written)", first ? 1 : 2, top, RouteName(route), ProcSeconds(Qpc()));
+        ok ? "recording" : "PARTLY recording (a slot could not be written)", first ? 1 : 2, top, RouteName(route), ProcSeconds(util::NowTicks()));
 }
 
-// the device creation routes
 using CreateDeviceFn = HRESULT(WINAPI*)(IUnknown*, D3D_FEATURE_LEVEL, REFIID, void**);
-void** g_delaySlot = nullptr;
-std::atomic<CreateDeviceFn> g_delayOrig{nullptr};  // the stock delay-load thunk until it ran, then the real function
-std::atomic<CreateDeviceFn> g_gpaReal{nullptr};
 using GpaFn = FARPROC(WINAPI*)(HMODULE, LPCSTR);
+void** g_delaySlot = nullptr;
+std::atomic<CreateDeviceFn> g_delayOrig{nullptr}, g_gpaReal{nullptr};
 GpaFn g_realGpa = nullptr;
 
 void AttachResult(HRESULT hr, void** ppv, int route)
@@ -695,12 +438,8 @@ void AttachResult(HRESULT hr, void** ppv, int route)
     if (FAILED(hr) || !ppv || !*ppv) return;
     __try {
         ID3D12Device* d = nullptr;
-        if (SUCCEEDED(static_cast<IUnknown*>(*ppv)->QueryInterface(IID_PPV_ARGS(&d))) && d) {
-            Attach(d, route);
-            d->Release();
-        }
-    } __except (EXCEPTION_EXECUTE_HANDLER) {
-    }
+        if (SUCCEEDED(static_cast<IUnknown*>(*ppv)->QueryInterface(IID_PPV_ARGS(&d))) && d) { Attach(d, route); d->Release(); }
+    } __except (EXCEPTION_EXECUTE_HANDLER) {}
 }
 
 bool InD3d12(const void* p)
@@ -714,25 +453,23 @@ bool InD3d12(const void* p)
 
 HRESULT WINAPI DelayCreateDevice(IUnknown* adapter, D3D_FEATURE_LEVEL fl, REFIID riid, void** ppv)
 {
-    const CreateDeviceFn orig = g_delayOrig.load(std::memory_order_acquire);
-    const HRESULT hr = orig(adapter, fl, riid, ppv);
-    // the stock delay-load helper resolved the import and wrote the real function into the slot: keep it, and the hook
+    const HRESULT hr = g_delayOrig.load(std::memory_order_acquire)(adapter, fl, riid, ppv);
     if (g_delaySlot && *g_delaySlot != reinterpret_cast<void*>(&DelayCreateDevice) && InD3d12(*g_delaySlot)) {
         g_delayOrig.store(reinterpret_cast<CreateDeviceFn>(*g_delaySlot), std::memory_order_release);
-        const rollback::PatchSite site = rollback::PatchSite::MakePointer(
-            g_delaySlot, reinterpret_cast<void*>(&DelayCreateDevice));
-        (void)rollback::ApplyPatchTransaction(
-            std::span<const rollback::PatchSite>(&site, 1), nullptr, {}, /*liveExposed=*/true, "gpumem-delay");
+        const rollback::PatchSite site = rollback::PatchSite::MakePointer(g_delaySlot, reinterpret_cast<void*>(&DelayCreateDevice));
+        (void)rollback::ApplyPatchTransaction(std::span<const rollback::PatchSite>(&site, 1), nullptr, {}, /*liveExposed=*/true, "gpumem-delay");
     }
     AttachResult(hr, ppv, 1);
     return hr;
 }
+
 HRESULT WINAPI GpaCreateDevice(IUnknown* adapter, D3D_FEATURE_LEVEL fl, REFIID riid, void** ppv)
 {
     const HRESULT hr = g_gpaReal.load(std::memory_order_acquire)(adapter, fl, riid, ppv);
     AttachResult(hr, ppv, 2);
     return hr;
 }
+
 FARPROC WINAPI GpaHook(HMODULE m, LPCSTR name)
 {
     FARPROC r = g_realGpa(m, name);
@@ -744,7 +481,6 @@ FARPROC WINAPI GpaHook(HMODULE m, LPCSTR name)
     return r;
 }
 
-// the delay-import slot of dll's ordinal (or name)
 void** FindDelaySlot(uint8_t* base, const char* dll, uint16_t ordinal, const char* name)
 {
     __try {
@@ -757,15 +493,12 @@ void** FindDelaySlot(uint8_t* base, const char* dll, uint16_t ordinal, const cha
             const auto* names = reinterpret_cast<const IMAGE_THUNK_DATA64*>(base + desc->ImportNameTableRVA);
             for (size_t i = 0; names[i].u1.AddressOfData; ++i) {
                 const bool hit = IMAGE_SNAP_BY_ORDINAL64(names[i].u1.Ordinal)
-                                     ? IMAGE_ORDINAL64(names[i].u1.Ordinal) == ordinal
-                                     : strcmp(reinterpret_cast<const char*>(
-                                                  reinterpret_cast<const IMAGE_IMPORT_BY_NAME*>(base + names[i].u1.AddressOfData)->Name),
-                                              name) == 0;
+                    ? IMAGE_ORDINAL64(names[i].u1.Ordinal) == ordinal
+                    : strcmp(reinterpret_cast<const char*>(reinterpret_cast<const IMAGE_IMPORT_BY_NAME*>(base + names[i].u1.AddressOfData)->Name), name) == 0;
                 if (hit) return reinterpret_cast<void**>(base + desc->ImportAddressTableRVA) + i;
             }
         }
-    } __except (EXCEPTION_EXECUTE_HANDLER) {
-    }
+    } __except (EXCEPTION_EXECUTE_HANDLER) {}
     return nullptr;
 }
 
@@ -773,7 +506,7 @@ constexpr size_t kTableBytes = sizeof(Entry) * kEntries + sizeof(uint32_t) * kIn
 bool AllocTables()
 {
     if (g_e) return true;
-    auto* p = static_cast<uint8_t*>(VirtualAlloc(nullptr, kTableBytes, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE));
+    auto* const p = static_cast<uint8_t*>(VirtualAlloc(nullptr, kTableBytes, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE));
     if (!p) return false;
     g_e = reinterpret_cast<Entry*>(p);
     g_index = reinterpret_cast<uint32_t*>(p + sizeof(Entry) * kEntries);
@@ -783,8 +516,7 @@ bool AllocTables()
 
 void InitClock()
 {
-    QueryPerformanceFrequency(&g_freq);
-    g_qpc0 = Qpc();
+    g_qpc0 = util::NowTicks();
     FILETIME created, exited, kernel, user, now;
     if (GetProcessTimes(GetCurrentProcess(), &created, &exited, &kernel, &user)) {
         GetSystemTimeAsFileTime(&now);
@@ -806,57 +538,47 @@ void InitClock()
         }
 }
 
-// ---------------------------------------------------------------------------------------------------------------- system facts
-// The GPU, its driver and the graphics libraries loaded, taken by the monitor thread (the report only prints them).
 char g_sys[2][1600];
 std::atomic<int> g_sysCur{-1};
 DWORD g_sysModules = 0;
-char g_gpuLine[320] = "";
 
 void FileVersion(HMODULE m, char* out, size_t size)
 {
     __try {
-        HRSRC r = FindResourceW(m, MAKEINTRESOURCEW(1), MAKEINTRESOURCEW(16));  // RT_VERSION
+        HRSRC r = FindResourceW(m, MAKEINTRESOURCEW(1), MAKEINTRESOURCEW(16));
         HGLOBAL g = r ? LoadResource(m, r) : nullptr;
         const auto* p = g ? static_cast<const uint8_t*>(LockResource(g)) : nullptr;
         const DWORD n = r ? SizeofResource(m, r) : 0;
         for (DWORD i = 0; p && i + 52 <= n; i += 4) {
-            uint32_t sig;
-            memcpy(&sig, p + i, 4);
-            if (sig != 0xFEEF04BD) continue;
-            uint32_t ms, ls;
-            memcpy(&ms, p + i + 8, 4);
-            memcpy(&ls, p + i + 12, 4);
+            if (util::ReadUnaligned<uint32_t>(p + i) != 0xFEEF04BD) continue;
+            const uint32_t ms = util::ReadUnaligned<uint32_t>(p + i + 8), ls = util::ReadUnaligned<uint32_t>(p + i + 12);
             sprintf_s(out, size, "%u.%u.%u.%u", ms >> 16, ms & 0xFFFF, ls >> 16, ls & 0xFFFF);
             return;
         }
-    } __except (EXCEPTION_EXECUTE_HANDLER) {
-    }
+    } __except (EXCEPTION_EXECUTE_HANDLER) {}
     strcpy_s(out, size, "no version");
 }
 
-// graphics-related libraries: upscalers, frame generation, overlays and wrappers, the D3D12 runtime, the GPU drivers
 bool Interesting(const char* lower)
 {
-    static const char* const keys[] = {"fidelityfx", "ffx", "fsr", "xess", "dlss", "nvngx", "sl.", "streamline", "optiscaler",
-                                       "reshade", "dxgi", "d3d12", "amdxc", "amd_ags", "atidxx", "nvwgf2um", "nvldumd", "igd12um",
-                                       "igxe", "dstorage", "gameoverlay", "rtss", "nvapi", "amdfrt", "winmm", "nukem", "dxvk",
-                                       "vkd3d", "libxell", "overlay", "oblivionperffix", "version.dll", "ue4ss", "obse"};
-    for (const char* k : keys)
-        if (strstr(lower, k)) return true;
+    static constexpr const char* keys[] = {"fidelityfx", "ffx", "fsr", "xess", "dlss", "nvngx", "sl.", "streamline", "optiscaler",
+                                           "reshade", "dxgi", "d3d12", "amdxc", "amd_ags", "atidxx", "nvwgf2um", "nvldumd", "igd12um",
+                                           "igxe", "dstorage", "gameoverlay", "rtss", "nvapi", "amdfrt", "winmm", "nukem", "dxvk",
+                                           "vkd3d", "libxell", "overlay", "oblivionperffix", "version.dll", "ue4ss", "obse"};
+    for (const char* k : keys) if (strstr(lower, k)) return true;
     return false;
 }
 
 void SnapshotSystem()
 {
-    if (!g_installed) return;  // the libraries only with GpuMemoryRecord on (GpuCrashReport alone names no other program)
-    static HMODULE mods[768];  // monitor thread only
+    if (!g_installed) return;
+    static HMODULE mods[768];
     DWORD needed = 0;
     if (!K32EnumProcessModules(GetCurrentProcess(), mods, sizeof mods, &needed)) return;
     if (needed == g_sysModules && g_sysCur.load() >= 0) return;
     g_sysModules = needed;
     const int next = g_sysCur.load() == 0 ? 1 : 0;
-    char* out = g_sys[next];
+    char* const out = g_sys[next];
     size_t len = 0;
     out[0] = 0;
     const DWORD count = needed / sizeof(HMODULE) < 768 ? needed / static_cast<DWORD>(sizeof(HMODULE)) : 768;
@@ -876,7 +598,6 @@ void SnapshotSystem()
         for (size_t k = 0; k < sizeof lower && name[k]; ++k) lower[k] = static_cast<char>(tolower(static_cast<unsigned char>(name[k])));
         lower[sizeof lower - 1] = 0;
         if (!Interesting(lower)) continue;
-        // where it is, never the path (it holds the Windows user name)
         const char* where = wl && _wcsnicmp(path, winDir, wl) == 0 ? "Windows"
                           : el && _wcsnicmp(path, exeDir, el) == 0 ? (wcschr(path + el + 1, L'\\') ? "game subfolder" : "game folder")
                                                                    : "elsewhere";
@@ -890,26 +611,20 @@ void SnapshotSystem()
     g_sysCur.store(next, std::memory_order_release);
 }
 
-// ---------------------------------------------------------------------------------------------------------------- report
-// the libraries line, split at ", " into lines under the log's 1024-character limit
 void LibraryLines(const char* all)
 {
-    if (!all[0]) {
-        Log("[gpucrash] graphics libraries loaded: none of note");
-        return;
-    }
+    if (!all[0]) { Log("[gpucrash] graphics libraries loaded: none of note"); return; }
     const size_t total = strlen(all);
-    int parts = 0;
-    for (size_t at = 0; at < total; ++parts) {
+    for (size_t at = 0, parts = 0; at < total; ++parts) {
         size_t end = total - at > 860 ? at + 860 : total;
-        if (end < total) {
+        if (end < total)
             for (size_t k = end; k > at + 100; --k)
                 if (all[k] == ',' && all[k + 1] == ' ') { end = k; break; }
-        }
         Log("[gpucrash] graphics libraries loaded%s: %.*s", parts ? " (continued)" : "", static_cast<int>(end - at), all + at);
         at = end < total ? end + 2 : end;
     }
 }
+
 const char* HeapTypeName(int t)
 {
     switch (t) {
@@ -922,31 +637,18 @@ const char* HeapTypeName(int t)
     }
 }
 
-struct ModName {
-    uintptr_t lo, hi;
-    char name[40];
-};
-ModName g_mods[24];
+struct ModName { uintptr_t lo, hi; char name[40]; } g_mods[24];
 int g_modCount = 0;
 
 void FrameText(const void* pc, char* out, size_t size)
 {
-    const uintptr_t a = reinterpret_cast<uintptr_t>(pc);
+    const auto a = reinterpret_cast<uintptr_t>(pc);
     const GameModule& g = Game();
-    const uintptr_t gb = reinterpret_cast<uintptr_t>(g.base);
-    if (gb && a >= gb && a < gb + g.sizeOfImage) {
-        sprintf_s(out, size, "exe+0x%llX", static_cast<unsigned long long>(a - gb));
-        return;
-    }
-    if (a >= g_selfLo && a < g_selfHi) {
-        sprintf_s(out, size, "OPF+0x%llX", static_cast<unsigned long long>(a - g_selfLo));
-        return;
-    }
+    const auto gb = reinterpret_cast<uintptr_t>(g.base);
+    if (gb && a >= gb && a < gb + g.sizeOfImage) { sprintf_s(out, size, "exe+0x%llX", static_cast<unsigned long long>(a - gb)); return; }
+    if (a >= g_selfLo && a < g_selfHi) { sprintf_s(out, size, "OPF+0x%llX", static_cast<unsigned long long>(a - g_selfLo)); return; }
     for (int i = 0; i < g_modCount; ++i)
-        if (a >= g_mods[i].lo && a < g_mods[i].hi) {
-            sprintf_s(out, size, "%s+0x%llX", g_mods[i].name, static_cast<unsigned long long>(a - g_mods[i].lo));
-            return;
-        }
+        if (a >= g_mods[i].lo && a < g_mods[i].hi) { sprintf_s(out, size, "%s+0x%llX", g_mods[i].name, static_cast<unsigned long long>(a - g_mods[i].lo)); return; }
     __try {
         MEMORY_BASIC_INFORMATION mbi{};
         if (VirtualQuery(pc, &mbi, sizeof mbi) && mbi.Type == MEM_IMAGE && mbi.AllocationBase) {
@@ -961,15 +663,12 @@ void FrameText(const void* pc, char* out, size_t size)
             }
             if (g_modCount < 24) {
                 ModName& m = g_mods[g_modCount++];
-                m.lo = reinterpret_cast<uintptr_t>(base);
-                m.hi = m.lo + nt->OptionalHeader.SizeOfImage;
-                strcpy_s(m.name, name);
+                m.lo = reinterpret_cast<uintptr_t>(base); m.hi = m.lo + nt->OptionalHeader.SizeOfImage; strcpy_s(m.name, name);
             }
             sprintf_s(out, size, "%s+0x%llX", name, static_cast<unsigned long long>(a - reinterpret_cast<uintptr_t>(base)));
             return;
         }
-    } __except (EXCEPTION_EXECUTE_HANDLER) {
-    }
+    } __except (EXCEPTION_EXECUTE_HANDLER) {}
     sprintf_s(out, size, "0x%llX", static_cast<unsigned long long>(a));
 }
 
@@ -989,25 +688,21 @@ void FramesText(void* const* f, int n, char* out, size_t size)
 
 double SizeMB(uint64_t b) { return static_cast<double>(b) / 1048576.0; }
 
-// one entry: what it is, when it was made and freed, by whom
 void Describe(const Entry& e, uint64_t nowQpc, char* out, size_t size)
 {
     char what[200];
-    const char* kind = e.kind == kHeap ? "heap" : e.kind == kReserved ? "reserved" : "committed";
+    const char* const kind = e.kind == kHeap ? "heap" : e.kind == kReserved ? "reserved" : "committed";
     if (e.kind == kHeap)
         sprintf_s(what, "heap %.2f MB (%s, heap flags 0x%X)", SizeMB(e.size), HeapTypeName(e.heapType), e.flags);
     else if (e.dim == D3D12_RESOURCE_DIMENSION_BUFFER)
-        sprintf_s(what, "%s buffer %.2f MB (%s heap, flags 0x%X)", kind, SizeMB(e.size), e.kind == kReserved ? "no" : HeapTypeName(e.heapType),
-                  e.flags);
+        sprintf_s(what, "%s buffer %.2f MB (%s heap, flags 0x%X)", kind, SizeMB(e.size), e.kind == kReserved ? "no" : HeapTypeName(e.heapType), e.flags);
     else
         sprintf_s(what, "%s texture%dD %ux%u x%u, %u mips, DXGI format %u, flags 0x%X, %.2f MB%s%s", kind, e.dim >= 2 ? e.dim - 1 : 0, e.width,
                   e.height, static_cast<unsigned>(e.depth), static_cast<unsigned>(e.mips), static_cast<unsigned>(e.format), e.flags, SizeMB(e.size),
                   e.kind == kCommitted ? ", " : "", e.kind == kCommitted ? HeapTypeName(e.heapType) : "");
-    char range[64] = "";
+    char range[64] = "", name[48] = "", made[256], gone[300] = "alive";
     if (e.va) sprintf_s(range, " [0x%llX-0x%llX)", static_cast<unsigned long long>(e.va), static_cast<unsigned long long>(e.va + e.size));
-    char name[48] = "";
     if (e.name && e.name <= kNames) sprintf_s(name, " \"%s\"", g_names[e.name - 1]);
-    char made[256], gone[300] = "alive";
     FramesText(e.create, kCreateFrames, made, sizeof made);
     if (e.state == kFreed || e.state == kFreedUnseen) {
         char by[180];
@@ -1016,33 +711,22 @@ void Describe(const Entry& e, uint64_t nowQpc, char* out, size_t size)
         sprintf_s(gone, "FREED at %.1f s (frame %u, %.1f s before this report) by %s", ProcSeconds(e.freeQpc), e.freeFrame,
                   QpcSeconds(static_cast<int64_t>(nowQpc - e.freeQpc)), by);
     }
-    sprintf_s(out, size, "#%u %s%s%s, made at %.1f s (frame %u) by %s; %s", e.seq, what, range, name, ProcSeconds(e.createQpc), e.createFrame,
-              made, gone);
+    sprintf_s(out, size, "#%u %s%s%s, made at %.1f s (frame %u) by %s; %s", e.seq, what, range, name, ProcSeconds(e.createQpc), e.createFrame, made, gone);
 }
 
-// the creator's module of an entry ("exe", "OPF", "name.dll"; "-" without frames)
 void CreatorModule(const Entry& e, char* out, size_t cap)
 {
-    if (!e.create[0]) {
-        strcpy_s(out, cap, "-");
-        return;
-    }
+    if (!e.create[0]) { strcpy_s(out, cap, "-"); return; }
     char f[64];
     FrameText(e.create[0], f, sizeof f);
-    char* plus = strchr(f, '+');
-    if (plus) *plus = 0;
+    if (char* plus = strchr(f, '+')) *plus = 0;
     strcpy_s(out, cap, f);
 }
 
-// The heaps / resources freed in the last 10 s, grouped by their creator's module: the counts per module, then up to 16
-// entries, the rarest creators first (one module's per-frame buffers, e.g. an overlay's, last), newest first in each
 void FreedRecently(uint64_t now, char* line, size_t lineCap)
 {
-    const uint64_t since = now - static_cast<uint64_t>(g_freq.QuadPart) * 10;
-    struct Group {
-        char mod[40];
-        int count;
-    };
+    const uint64_t since = now - util::QpcFreq() * 10;
+    struct Group { char mod[40]; int count; };
     static Group groups[16];
     static uint32_t recent[256];
     int ng = 0, nr = 0, all = 0;
@@ -1054,22 +738,14 @@ void FreedRecently(uint64_t now, char* line, size_t lineCap)
     }
     for (int a = 0; a < nr; ++a)
         for (int b = a + 1; b < nr; ++b)
-            if (g_e[recent[b]].freeQpc > g_e[recent[a]].freeQpc) {
-                const uint32_t t = recent[a];
-                recent[a] = recent[b];
-                recent[b] = t;
-            }
+            if (g_e[recent[b]].freeQpc > g_e[recent[a]].freeQpc) std::swap(recent[a], recent[b]);
     int groupOf[256];
     for (int k = 0; k < nr; ++k) {
         char mod[40];
         CreatorModule(g_e[recent[k]], mod, sizeof mod);
         int g = 0;
         while (g < ng && strcmp(groups[g].mod, mod) != 0) ++g;
-        if (g == ng && ng < 16) {
-            strcpy_s(groups[ng].mod, mod);
-            groups[ng].count = 0;
-            ++ng;
-        }
+        if (g == ng && ng < 16) { strcpy_s(groups[ng].mod, mod); groups[ng++].count = 0; }
         if (g == 16) g = 15;
         ++groups[g].count;
         groupOf[k] = g;
@@ -1082,16 +758,11 @@ void FreedRecently(uint64_t now, char* line, size_t lineCap)
         len += static_cast<size_t>(n);
     }
     Log("[gpucrash] freed in the last 10 s: %d recorded heaps / resources%s%s%s", all, ng ? " (by creator: " : "", counts, ng ? ")" : "");
-    // groups by count, smallest first
     int order[16];
     for (int g = 0; g < ng; ++g) order[g] = g;
     for (int a = 0; a < ng; ++a)
         for (int b = a + 1; b < ng; ++b)
-            if (groups[order[b]].count < groups[order[a]].count) {
-                const int t = order[a];
-                order[a] = order[b];
-                order[b] = t;
-            }
+            if (groups[order[b]].count < groups[order[a]].count) std::swap(order[a], order[b]);
     int shown = 0;
     for (int o = 0; o < ng && shown < 16; ++o)
         for (int k = 0; k < nr && shown < 16; ++k) {
@@ -1113,27 +784,14 @@ bool LockForReport()
     return true;
 }
 
-void SortBySeqDesc(uint32_t* v, int n)
-{
-    for (int a = 0; a < n; ++a)
-        for (int b = a + 1; b < n; ++b)
-            if (g_e[v[b]].seq > g_e[v[a]].seq) {
-                const uint32_t t = v[a];
-                v[a] = v[b];
-                v[b] = t;
-            }
-}
-
 void ReportLocked(uint64_t va)
 {
-    const uint64_t now = Qpc();
+    const uint64_t now = util::NowTicks();
     uint32_t used = 0, live = 0, withVa = 0;
     for (uint32_t i = 0; i < kEntries; ++i) {
         const Entry& e = g_e[i];
         if (e.state == kEmpty) continue;
-        ++used;
-        live += e.state == kLive;
-        withVa += e.va != 0;
+        ++used; live += e.state == kLive; withVa += e.va != 0;
     }
     const bool att = g_attached.load(std::memory_order_acquire);
     Log("[gpucrash] GPU memory record: %s; %u entries (%u alive, %u with a GPU VA), %llu made, %llu freed, %llu placed resources (%llu heaps' VA "
@@ -1147,7 +805,6 @@ void ReportLocked(uint64_t va)
             g_route.load() == 3 ? ": allocations made before that are not known" : "");
     char line[1000];
     if (va) {
-        // every range that ever held the address, newest first
         uint32_t hits[8];
         int nh = 0, total = 0;
         for (uint32_t i = 0; i < kEntries; ++i) {
@@ -1157,34 +814,30 @@ void ReportLocked(uint64_t va)
             if (nh < 8) hits[nh++] = i;
             else {
                 int oldest = 0;
-                for (int k = 1; k < 8; ++k)
-                    if (g_e[hits[k]].seq < g_e[hits[oldest]].seq) oldest = k;
+                for (int k = 1; k < 8; ++k) if (g_e[hits[k]].seq < g_e[hits[oldest]].seq) oldest = k;
                 if (e.seq > g_e[hits[oldest]].seq) hits[oldest] = i;
             }
         }
-        SortBySeqDesc(hits, nh);
+        for (int a = 0; a < nh; ++a)
+            for (int b = a + 1; b < nh; ++b)
+                if (g_e[hits[b]].seq > g_e[hits[a]].seq) std::swap(hits[a], hits[b]);
         if (total) Log("[gpucrash] VA 0x%llX: %d recorded range(s) held it%s", static_cast<unsigned long long>(va), total, total > nh ? " (the newest 8)" : "");
         for (int k = 0; k < nh; ++k) {
             Describe(g_e[hits[k]], now, line, sizeof line);
-            Log("[gpucrash] VA 0x%llX was inside (offset 0x%llX): %s", static_cast<unsigned long long>(va),
-                static_cast<unsigned long long>(va - g_e[hits[k]].va), line);
+            Log("[gpucrash] VA 0x%llX was inside (offset 0x%llX): %s", static_cast<unsigned long long>(va), static_cast<unsigned long long>(va - g_e[hits[k]].va), line);
         }
         if (!nh) Log("[gpucrash] VA 0x%llX is in no recorded range", static_cast<unsigned long long>(va));
-        // the nearest ranges below and above
         uint32_t below = UINT32_MAX, above = UINT32_MAX;
         for (uint32_t i = 0; i < kEntries; ++i) {
             const Entry& e = g_e[i];
             if (e.state == kEmpty || !e.va) continue;
-            if (e.va + e.size <= va &&
-                (below == UINT32_MAX || e.va + e.size > g_e[below].va + g_e[below].size ||
-                 (e.va + e.size == g_e[below].va + g_e[below].size && e.seq > g_e[below].seq)))
-                below = i;
+            if (e.va + e.size <= va && (below == UINT32_MAX || e.va + e.size > g_e[below].va + g_e[below].size ||
+                 (e.va + e.size == g_e[below].va + g_e[below].size && e.seq > g_e[below].seq))) below = i;
             if (e.va > va && (above == UINT32_MAX || e.va < g_e[above].va || (e.va == g_e[above].va && e.seq > g_e[above].seq))) above = i;
         }
         if (below != UINT32_MAX) {
             Describe(g_e[below], now, line, sizeof line);
-            Log("[gpucrash] nearest recorded range below (ends 0x%llX before the VA): %s",
-                static_cast<unsigned long long>(va - (g_e[below].va + g_e[below].size)), line);
+            Log("[gpucrash] nearest recorded range below (ends 0x%llX before the VA): %s", static_cast<unsigned long long>(va - (g_e[below].va + g_e[below].size)), line);
         }
         if (above != UINT32_MAX) {
             Describe(g_e[above], now, line, sizeof line);
@@ -1195,14 +848,12 @@ void ReportLocked(uint64_t va)
             const uint32_t s1 = g_e[below].seq < g_e[above].seq ? g_e[above].seq : g_e[below].seq;
             const uint64_t gap = g_e[above].va - (g_e[below].va + g_e[below].size);
             Log("[gpucrash] the gap there is 0x%llX bytes (%.2f MB); recorded objects without a known VA made between #%u and #%u that fit in it "
-                "(likely owners if the VAs were handed out in rising order; freed ones first):",
-                static_cast<unsigned long long>(gap), SizeMB(gap), s0, s1);
+                "(likely owners if the VAs were handed out in rising order; freed ones first):", static_cast<unsigned long long>(gap), SizeMB(gap), s0, s1);
             int shown = 0;
             for (int pass = 0; pass < 2 && shown < 8; ++pass)
                 for (uint32_t i = 0; i < kEntries && shown < 8; ++i) {
                     const Entry& e = g_e[i];
-                    if (e.state == kEmpty || e.va || e.seq <= s0 || e.seq >= s1 || e.size > gap) continue;
-                    if ((pass == 0) == (e.state == kLive)) continue;
+                    if (e.state == kEmpty || e.va || e.seq <= s0 || e.seq >= s1 || e.size > gap || (pass == 0) == (e.state == kLive)) continue;
                     Describe(e, now, line, sizeof line);
                     Log("[gpucrash]   %s", line);
                     ++shown;
@@ -1213,18 +864,14 @@ void ReportLocked(uint64_t va)
     FreedRecently(now, line, sizeof line);
 }
 
-
 }  // namespace
 
-// ---------------------------------------------------------------------------------------------------------------- public
 bool InstallGpuMemoryRecord(const wchar_t* iniPath)
 {
+    (void)iniPath;
     if (g_installed) return true;
     InitClock();
-    if (!AllocTables()) {
-        Log("[gpumem] GpuMemoryRecord: no memory for the table (%.1f MB): off", static_cast<double>(kTableBytes) / 1048576.0);
-        return false;
-    }
+    if (!AllocTables()) { Log("[gpumem] GpuMemoryRecord: no memory for the table (%.1f MB): off", static_cast<double>(kTableBytes) / 1048576.0); return false; }
     g_gframe = FindGFrameCounter();
     g_installed = true;
     const GameModule& game = Game();
@@ -1234,30 +881,17 @@ bool InstallGpuMemoryRecord(const wchar_t* iniPath)
         if (void** slot = FindDelaySlot(game.base, "d3d12.dll", 101, "D3D12CreateDevice")) {
             g_delaySlot = slot;
             g_delayOrig.store(reinterpret_cast<CreateDeviceFn>(*slot));
-            const rollback::PatchSite delaySite = rollback::PatchSite::MakePointer(
-                slot, reinterpret_cast<void*>(&DelayCreateDevice));
-            const rollback::RollbackOutcome ro = rollback::ApplyPatchTransaction(
-                std::span<const rollback::PatchSite>(&delaySite, 1), nullptr, {}, liveExposed, "gpumem-delay");
+            const rollback::PatchSite delaySite = rollback::PatchSite::MakePointer(slot, reinterpret_cast<void*>(&DelayCreateDevice));
+            const rollback::RollbackOutcome ro = rollback::ApplyPatchTransaction(std::span<const rollback::PatchSite>(&delaySite, 1), nullptr, {}, liveExposed, "gpumem-delay");
             if (ro.applied) ++routes;
             else if (ro.canClearOriginals) g_delaySlot = nullptr;
         }
-        if (void** slot = FindImportSlot(game.base, "KERNEL32.dll", "GetProcAddress")) {
-            g_realGpa = reinterpret_cast<GpaFn>(*slot);
-            if (g_realGpa) {
-                const rollback::PatchSite gpaSite = rollback::PatchSite::MakePointer(
-                    slot, reinterpret_cast<void*>(&GpaHook));
-                const rollback::RollbackOutcome ro = rollback::ApplyPatchTransaction(
-                    std::span<const rollback::PatchSite>(&gpaSite, 1), nullptr, {}, liveExposed, "gpumem-gpa");
-                if (ro.applied) ++routes;
-            }
-        }
+        if (hook::InstallIatHook("gpumem-gpa", game.base, "KERNEL32.dll", "GetProcAddress", &GpaHook, &g_realGpa, liveExposed).ok) ++routes;
     }
     Log("[gpumem] GpuMemoryRecord on: %s; table of %u entries (%.1f MB), the first %u kept for the session",
         routes == 2 ? "both device-creation routes set (the d3d12.dll import #101 and GetProcAddress)"
-        : routes   ? "one device-creation route set"
-                   : "no device-creation route found: it attaches late (the game's adapter)",
+        : routes ? "one device-creation route set" : "no device-creation route found: it attaches late (the game's adapter)",
         kEntries, static_cast<double>(kTableBytes) / 1048576.0, kEarly);
-    (void)iniPath;
     return true;
 }
 
@@ -1275,7 +909,7 @@ void GpuMemoryRecordTick()
             if (create && SUCCEEDED(create(adapter, D3D_FEATURE_LEVEL_11_0, IID_PPV_ARGS(&d))) && d) {
                 const ULONG refs = d->AddRef();
                 d->Release();
-                if (refs > 2) Attach(d, 3);  // the game's device (else a new one: not used)
+                if (refs > 2) Attach(d, 3);
                 d->Release();
             }
         }
@@ -1285,10 +919,7 @@ void GpuMemoryRecordTick()
         const uint64_t t = g_hookTicks.load(), c = g_hookCalls.load(), m = g_recorded.load(), f = g_frees.load(), pl = g_placed.load();
         uint32_t live = 0, used = 0;
         AcquireSRWLockShared(&g_lock);
-        for (uint32_t i = 0; i < kEntries; ++i) {
-            used += g_e[i].state != kEmpty;
-            live += g_e[i].state == kLive;
-        }
+        for (uint32_t i = 0; i < kEntries; ++i) { used += g_e[i].state != kEmpty; live += g_e[i].state == kLive; }
         ReleaseSRWLockShared(&g_lock);
         Log("[gpumem] stats (60 s): %llu made, %llu freed, %llu placed; own time %.2f ms in %llu calls (%.2f us each); table %u used, %u alive, "
             "%llu reused, %llu not recorded, %llu frees not seen; %s",
@@ -1297,11 +928,7 @@ void GpuMemoryRecordTick()
             static_cast<unsigned long long>(c - lastCalls), c > lastCalls ? QpcSeconds(static_cast<int64_t>(t - lastTicks)) * 1e6 / static_cast<double>(c - lastCalls) : 0.0,
             used, live, static_cast<unsigned long long>(g_reused.load()), static_cast<unsigned long long>(g_dropped.load()),
             static_cast<unsigned long long>(g_unseen.load()), RouteName(g_attached.load() ? g_route.load() : 0));
-        lastTicks = t;
-        lastCalls = c;
-        lastMade = m;
-        lastFreed = f;
-        lastPlaced = pl;
+        lastTicks = t; lastCalls = c; lastMade = m; lastFreed = f; lastPlaced = pl;
     }
 }
 
@@ -1324,36 +951,27 @@ void GpuMemoryRecordReport(uint64_t faultVa)
     }
 }
 
-// What was at a fault VA, in one line for CrashReport's summary: the newest recorded range that held it (alive, or freed N s
-// before), else the nearest recorded ranges below / above. False: the record is off (out says how to switch it on).
 bool GpuMemoryRecordOwner(uint64_t va, char* out, size_t cap)
 {
     out[0] = 0;
-    if (!g_installed) {
-        strcpy_s(out, cap, "not known: GpuMemoryRecord is off (set GpuMemoryRecord=1 and the next report names it)");
-        return false;
-    }
+    if (!g_installed) { strcpy_s(out, cap, "not known: GpuMemoryRecord is off (set GpuMemoryRecord=1 and the next report names it)"); return false; }
     __try {
         const bool locked = LockForReport();
-        const uint64_t now = Qpc();
+        const uint64_t now = util::NowTicks();
         uint32_t best = UINT32_MAX, below = UINT32_MAX, above = UINT32_MAX;
         int held = 0;
         for (uint32_t i = 0; i < kEntries; ++i) {
             const Entry& e = g_e[i];
             if (e.state == kEmpty || !e.va) continue;
-            if (va >= e.va && va < e.va + e.size) {
-                ++held;
-                if (best == UINT32_MAX || e.seq > g_e[best].seq) best = i;
-            } else if (e.va + e.size <= va) {
-                if (below == UINT32_MAX || e.va + e.size > g_e[below].va + g_e[below].size) below = i;
-            } else if (e.va > va && (above == UINT32_MAX || e.va < g_e[above].va)) above = i;
+            if (va >= e.va && va < e.va + e.size) { ++held; if (best == UINT32_MAX || e.seq > g_e[best].seq) best = i; }
+            else if (e.va + e.size <= va) { if (below == UINT32_MAX || e.va + e.size > g_e[below].va + g_e[below].size) below = i; }
+            else if (e.va > va && (above == UINT32_MAX || e.va < g_e[above].va)) above = i;
         }
         auto brief = [&](const Entry& e, char* o, size_t oc) {
             const char* kind = e.kind == kHeap ? "heap" : e.kind == kReserved ? "reserved" : "committed";
             const char* what = e.kind == kHeap ? "" : e.dim == D3D12_RESOURCE_DIMENSION_BUFFER ? " buffer" : " texture";
-            char by[64] = "?";
+            char by[64] = "?", name[48] = "";
             if (e.create[0]) FrameText(e.create[0], by, sizeof by);
-            char name[48] = "";
             if (e.name && e.name <= kNames) sprintf_s(name, " \"%s\"", g_names[e.name - 1]);
             sprintf_s(o, oc, "%.2f MB %s%s%s (%s heap) made at %.1f s (frame %u) by %s", SizeMB(e.size), kind, what, name,
                       e.kind == kReserved ? "no" : HeapTypeName(e.heapType), ProcSeconds(e.createQpc), e.createFrame, by);
@@ -1363,8 +981,7 @@ bool GpuMemoryRecordOwner(uint64_t va, char* out, size_t cap)
             const Entry& e = g_e[best];
             brief(e, b, sizeof b);
             if (e.state == kLive)
-                sprintf_s(out, cap, "alive: %s; VA at offset 0x%llX (record #%u)%s", b, static_cast<unsigned long long>(va - e.va), e.seq,
-                          held > 1 ? "; older ranges held it before" : "");
+                sprintf_s(out, cap, "alive: %s; VA at offset 0x%llX (record #%u)%s", b, static_cast<unsigned long long>(va - e.va), e.seq, held > 1 ? "; older ranges held it before" : "");
             else
                 sprintf_s(out, cap, "freed %.1f s before (at %.1f s, frame %u): %s; VA at offset 0x%llX (record #%u)%s",
                           QpcSeconds(static_cast<int64_t>(now - e.freeQpc)), ProcSeconds(e.freeQpc), e.freeFrame, b,
@@ -1382,7 +999,7 @@ bool GpuMemoryRecordOwner(uint64_t va, char* out, size_t cap)
     return true;
 }
 
-// ---- self-test hooks ----
+#ifdef OPF_SELFTEST
 bool GpuMemoryRecordTestInstall()
 {
     if (g_installed) return true;
@@ -1391,11 +1008,7 @@ bool GpuMemoryRecordTestInstall()
     g_installed = true;
     return true;
 }
-void* GpuMemoryRecordTestWrap(void* realCreate)
-{
-    g_gpaReal.store(reinterpret_cast<CreateDeviceFn>(realCreate));
-    return reinterpret_cast<void*>(&GpaCreateDevice);
-}
+void* GpuMemoryRecordTestWrap(void* realCreate) { g_gpaReal.store(reinterpret_cast<CreateDeviceFn>(realCreate)); return reinterpret_cast<void*>(&GpaCreateDevice); }
 bool GpuMemoryRecordTestRoutes(uint8_t* exeBase, bool* delay, bool* gpa)
 {
     *delay = FindDelaySlot(exeBase, "d3d12.dll", 101, "D3D12CreateDevice") != nullptr;
@@ -1418,70 +1031,49 @@ int GpuMemoryRecordTestFind(const void* obj, uint64_t* va, uint64_t* size, char*
 bool GpuMemoryRecordTestAttached() { return g_attached.load(); }
 void GpuMemoryRecordTestAdd(const void* obj, uint64_t va, uint64_t size, bool buffer, bool freeNow)
 {
-    NewObject n;
-    n.obj = reinterpret_cast<uint64_t>(obj);
-    n.kind = kCommitted;
-    n.va = va;
-    n.size = size;
-    n.dim = static_cast<uint8_t>(buffer ? D3D12_RESOURCE_DIMENSION_BUFFER : D3D12_RESOURCE_DIMENSION_TEXTURE2D);
-    n.width = buffer ? 0 : 1024;
-    n.height = buffer ? 0 : 1024;
-    n.depth = buffer ? 0 : 1;
-    n.mips = buffer ? 0 : 1;
-    n.format = buffer ? 0 : 28;
-    n.heapType = D3D12_HEAP_TYPE_DEFAULT;
+    NewObject n{reinterpret_cast<uint64_t>(obj), va, size, buffer ? 0u : 1024u, buffer ? 0u : 1024u, 0,
+                static_cast<uint16_t>(buffer ? 0 : 1), static_cast<uint16_t>(buffer ? 0 : 28), kCommitted,
+                static_cast<uint8_t>(buffer ? D3D12_RESOURCE_DIMENSION_BUFFER : D3D12_RESOURCE_DIMENSION_TEXTURE2D),
+                D3D12_HEAP_TYPE_DEFAULT, static_cast<uint8_t>(buffer ? 0 : 1)};
     Record(n);
     if (freeNow) Freed(n.obj, g_seq.load());
 }
 void GpuMemoryRecordTestBench(int n, double* createNs, double* releaseMissNs, double* releaseHitNs)
 {
-    LARGE_INTEGER f, a, b;
-    QueryPerformanceFrequency(&f);
-    const double scale = 1e9 / static_cast<double>(f.QuadPart) / n;
-    const uint64_t fake = 0x7FF000000000ull;  // never dereferenced
-    QueryPerformanceCounter(&a);
+    const double scale = 1e9 / static_cast<double>(util::QpcFreq()) / n;
+    const uint64_t fake = 0x7FF000000000ull;
+    uint64_t a = util::NowTicks();
     for (int i = 0; i < n; ++i) GpuMemoryRecordTestAdd(reinterpret_cast<const void*>(fake + static_cast<uint64_t>(i) * 16), 0x7000000000ull + static_cast<uint64_t>(i) * 65536, 65536, true, false);
-    QueryPerformanceCounter(&b);
-    *createNs = static_cast<double>(b.QuadPart - a.QuadPart) * scale;
-    QueryPerformanceCounter(&a);
+    *createNs = static_cast<double>(util::NowTicks() - a) * scale;
+    a = util::NowTicks();
     for (int i = 0; i < n; ++i) Freed(fake + static_cast<uint64_t>(n + i) * 16, g_seq.load(std::memory_order_relaxed));
-    QueryPerformanceCounter(&b);
-    *releaseMissNs = static_cast<double>(b.QuadPart - a.QuadPart) * scale;
-    QueryPerformanceCounter(&a);
+    *releaseMissNs = static_cast<double>(util::NowTicks() - a) * scale;
+    a = util::NowTicks();
     for (int i = 0; i < n; ++i) Freed(fake + static_cast<uint64_t>(i) * 16, g_seq.load(std::memory_order_relaxed));
-    QueryPerformanceCounter(&b);
-    *releaseHitNs = static_cast<double>(b.QuadPart - a.QuadPart) * scale;
+    *releaseHitNs = static_cast<double>(util::NowTicks() - a) * scale;
 }
 void GpuMemoryRecordTestReset()
 {
     for (DevVt& d : g_dev) {
-        void** vt = d.vt.load();
-        if (!vt) continue;
-        const int slots[] = {kSlotCommitted, kSlotHeap, kSlotPlaced, kSlotReserved, kSlotCommitted1, kSlotHeap1, kSlotReserved1,
-                             kSlotCommitted2, kSlotPlaced1, kSlotCommitted3, kSlotPlaced2, kSlotReserved2};
-        for (int s : slots)
-            if (d.orig[s]) WritePointer(&vt[s], d.orig[s]);
-        d.vt.store(nullptr);
+        if (void** vt = d.vt.load()) {
+            for (int s : {kSlotCommitted, kSlotHeap, kSlotPlaced, kSlotReserved, kSlotCommitted1, kSlotHeap1, kSlotReserved1,
+                          kSlotCommitted2, kSlotPlaced1, kSlotCommitted3, kSlotPlaced2, kSlotReserved2})
+                if (d.orig[s]) WritePointer(&vt[s], d.orig[s]);
+            d.vt.store(nullptr);
+        }
     }
     for (ObjVt& o : g_obj) {
-        void** vt = o.vt.load();
-        if (!vt) continue;
-        WritePointer(&vt[kSlotRelease], reinterpret_cast<void*>(o.release));
-        WritePointer(&vt[kSlotSetName], reinterpret_cast<void*>(o.setName));
-        o.vt.store(nullptr);
+        if (void** vt = o.vt.load()) {
+            WritePointer(&vt[kSlotRelease], reinterpret_cast<void*>(o.release));
+            WritePointer(&vt[kSlotSetName], reinterpret_cast<void*>(o.setName));
+            o.vt.store(nullptr);
+        }
     }
     g_attached.store(false);
     if (g_e) memset(g_e, 0, kTableBytes);
-    g_early = g_cursor = 0;
-    g_seq = 0;
-    g_nameCount = 0;
-    g_recorded = 0;
-    g_frees = 0;
-    g_reused = 0;
-    g_dropped = 0;
-    g_placed = 0;
-    g_heapVa = 0;
-    g_unseen = 0;
+    g_early = g_cursor = 0; g_seq = 0; g_nameCount = 0;
+    g_recorded = 0; g_frees = 0; g_reused = 0; g_dropped = 0; g_placed = 0; g_heapVa = 0; g_unseen = 0;
 }
+#endif
 
 }  // namespace opf

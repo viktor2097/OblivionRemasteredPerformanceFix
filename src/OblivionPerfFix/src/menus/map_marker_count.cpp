@@ -17,6 +17,7 @@
 // hand-out copes with. Every offset and constant is read from the game's code found by pattern; nothing is written.
 // Anything not found: no number, and the first map opening is as in the game.
 #include "common.h"
+#include "util.h"
 
 #include <cstring>
 
@@ -36,21 +37,8 @@ constexpr int kMaxWorlds = 1024, kMaxRefs = 200000, kMaxExtras = 256;
 MapMarkerSites g_s;
 bool g_found = false;
 
-template <class T> bool Rd(const void* p, T* v)
-{
-    if (!p) return false;
-    __try {
-        memcpy(v, p, sizeof(T));
-        return true;
-    } __except (EXCEPTION_EXECUTE_HANDLER) {
-        return false;
-    }
-}
-const uint8_t* Ptr(const void* p, size_t off)
-{
-    const uint8_t* v = nullptr;
-    return p && Rd(static_cast<const uint8_t*>(p) + off, &v) ? v : nullptr;
-}
+template <class T> bool Rd(const void* p, T* v) { return util::SafeRead(p, *v); }
+const uint8_t* Ptr(const void* p, size_t off) { return util::SafeReadPtr(p, static_cast<ptrdiff_t>(off)); }
 // fn is "mov rax,[rcx+disp32]; ..." (tail: the bytes after it)
 bool Getter(const GameModule& game, const uint8_t* fn, const char* tail, int32_t* off)
 {
@@ -198,6 +186,7 @@ int MapMarkerCount(const char** why)
     return n;
 }
 
+#ifdef OPF_SELFTEST
 // self-test: the count on fake worlds (0 = passed)
 int MapMarkerCountTestSteps()
 {
@@ -258,5 +247,6 @@ int MapMarkerCountTestSteps()
     g_s = was, g_found = found;
     return fail;
 }
+#endif
 
 }  // namespace opf

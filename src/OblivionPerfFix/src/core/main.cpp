@@ -521,199 +521,65 @@ DWORD WINAPI MonitorThread(LPVOID)
         if (g_saveRefIdHooked) SetSaveRefIdIndex(cfg.saveRefIdIndex, saveTimers);
         if (g_saveDataHooked) SetSaveDataBulk(cfg.saveDataBulk, saveTimers);
         if (cfg.statsIntervalSeconds > 0 && seconds % cfg.statsIntervalSeconds == 0) {
-            LogAtmosphereStats();
-            LogRvtAndRtFastStats();
-            LogChaosQueryFastStats();
-            LogWaterQuadTreeFastStats();
-            LogIsmTransformFastStats();
-            LogEndPlayDelegateFastStats();
-            LogStateCondFastStats();
-            LogRdgSubmitStats();
-            LogFrameFenceStats();
-            LogClothConfigStats();
-            if (g_frozenClothHooked) LogFrozenClothStats();
-            if (g_fadeInHooked) LogNpcFadeInStats();
-            LogCollisionPrepareStats();
-            if (g_destroyBatch) LogPhysicsDestroyBatchStats();
-            LogBodyRemovalSpreadStats();  // no-op unless installed (the lab logs every 5 s instead)
-            LogStreamOutEndPlaySliceStats();  // StreamOutEndPlaySlice (no line when no level was removed)
-            LogResetLoadersNoFlushStats();    // ResetLoadersNoFlush (no line when not called)
-            LogStartupBarFinishStats();       // StartupBarFinish (no line when no finish loop ran)
-            LogTopicSortStats();              // TopicSort (no line when no topic list was sorted)
-            LogFormCastCacheStats();          // FormCastCache (no line when no table was filled)
-            LogOwnerScanHintStats();          // OwnerScanHint (no line when no walk ran)
-            LogParallelFileReadsStats();      // ParallelFileReads (no line when nothing was read since the last)
-            LogGcPassAfterBusyStats();        // GcPassAfterBusy (no line when no timer pass fell due)
-            LogGcPrepAheadStats();            // GcPrepAhead (no line when nothing happened)
-            LogMenuCloseCapSkipStats();       // MenuCloseCapSkip (no line without a new close message)
-            LogCapSleepSkipStats();           // CapSleepSkip (no line when no wait was shortened)
-            LogGcMarkPriorityStats();         // GcMarkPriority (no line when no GC pass ran)
-            StreamGranLogStats();         // StreamRegisterGranularity (no-op unless active)
-            if (g_lumenNarrowHooked) LogLumenCardsNarrowStats();  // LumenCardsNarrow (no line when nothing ran)
-            if (g_lumenScanHooked) LogLumenScanCullStats(false);  // LumenScanCull (no line when nothing ran; MISMATCH lines of the proof)
-            LogLumenRemoveFastStats();                            // LumenRemoveFast (fused Consolidate, sort, upload, keep, fusedLoopA, loopB)
-            LogLumenAddFastStats();                               // LumenAddFast (unmerged ISM Add-Pass + FSpanAllocator::Allocate)
-            LogAsyncWorkNoBusyWaitStats();                        // AsyncWorkNoBusyWait (SkeletalMerge + GrassBuild)
-            LogRepathParallelStats();     // RepathParallel (no line when nothing ran)
-            LogPairReleaseOnceStats();    // PairReleaseOnce (no line unless the count changed)
-            LogFlowSessionGuardStats();   // FlowSessionGuard (no line unless missing-session guards fired)
-            LogPreloadCompleteFastStats(); // PreloadCompleteFast (UVAltarPreloadSubsystem::OnPreloadComplete)
-            if (g_rigSetup) LogRigSetupStats();
-            if (g_npcBodies) LogNpcBodiesOneLockStats();
-            LogRtSceneKeepStats();
-            LogDfAtlasKeepStats();        // DfAtlasKeep (no line unless the atlas was re-created or kept)
-            LogDfSceneKeepStats();        // DfObjectBufferKeep / DfMappingReserve / DfAddSpread (no line when nothing happened)
-            LogGpuPoolKeepStats();        // GpuPoolKeepMB (no line when nothing was kept)
-            LogLoadPeakDrainStats();      // LoadPeakDrain / UploadPageScreenRelease (no line unless pages were drained)
-            LogUploadPageStats();         // UploadPagePreGrow (no line unless a page was made, by the game or ahead)
-            LogGpuPoolSpareStats();       // GpuPoolSpareAhead (no line when no pool was made)
-            LogResidencyFreshStats();     // ResidencyFreshNew (no line when nothing was tracked)
-            LogRayTracingBuildBatchStats();
-            LogWaterCaptureStats();
-            LogWaterPageProbe();
-            LogWaterInfoSkipStats();  // WaterInfoSkip (no line unless the count changed)
-            LogWaterInfoSpreadStats();  // WaterInfoSpread (no line unless the count changed)
-            LogMapPopupSpreadStats();   // MapPopupSpread (no line unless a map list was seen since the last one)
-            LogMenuLoadKeepStats();     // MenuLoadKeep (no line unless a game-thread load was seen)
-            LogGpuMenuShotStats();      // GpuMenuShot (no line unless something happened)
-            LogMenuGpuWarmStats();      // MenuGpuWarm (no line unless something happened)
-            LogMenuOldHintStats();      // MenuOldHintDrop (no line unless something happened)
-            LogMenuUnusedPageStats();   // MenuUnusedPageDrop (no line unless something happened)
-            LogMenuPrebuildStats();     // MenuPrebuildLoad (no line unless something happened)
-            LogMenuPageAheadStats();    // MenuPageAhead (no line unless something happened)
-            if (g_navLinkHooked) LogNavLinkFastStats();
-            LogEditorIdLookupGuardStats();
-            LogTrapTargetGuardStats();
-            LogHorseFadeGuardStats();
-            LogStarlightWorldChangeFixStats();
-            LogStarlightOthersStats();
-            LogStarlightLoadFixStats();
-            LogPersuasionSubtitleFixStats();
-            LogPersuasionWheelResetFixStats();
-            LogMapTitleFixStats();
-            LogBowSneakAttackFixStats();
-            LogGateParentStateStats();  // GateParentStateFix (a line when a gate chain was corrected)
-            LogStuckEffectLookStats();
-            LogSwitchLookRestoreStats();  // SwitchLookRestoreFix (a line once a status-effect switch was seen)
-            LogWorldSoundPositionStats();
-            LogSwimSoundPositionStats();
-            LogArrowHitSoundFixStats();
-            LogAutosaveFollowsMenuStats();
-            LogSaveThumbLeftoverStats();
-            LogMenuShotRebindStats();
-            LogHavokPickWarningGuardStats();
-            WaterVolumeDryGroundTick();  // WaterVolumeDryGroundFix (the name pool; a line when its count grew)
-            LogFrameGenCrashGuardStats();
-            LogObjectReplaceGuardStats();
-            LogTaskWaitGuardStats();
-            LogFrameGenAsyncComputeState();
-            LogFrameGenCameraInfoStats();
-            LogFrameGenPacingStats();
-            LogFrameGenOffRaceFixStats();
-            LogHdrGammaStats();       // HdrGamma22 (no-op unless it wrote)
-            LogHdrMenuBackgroundStats();  // HdrMenuBackground (no-op unless it converted)
-            LogHdrSaveThumbnailStats();   // HdrSaveThumbnail (no-op unless a save's picture passed)
-            LogDisplayModeCacheStats();
-            LogDisplayNativeStats();  // MonitorNativeFromWindows (no-op unless installed)
-            LogImageResizeStats();
-            LogVramCounterFixStats();  // VramCounterFix (no-op unless the counter was read)
-            LogReadbackConvertStats();
-            LogScreenshotParallelStats();
-            LogStringTableMemoStats();  // StringTableMemo (no line unless a string table path was asked)
-            LogItemSortMemoStats();     // ItemSortMemo (no line unless a container list was built)
-            LogItemTileFastStats();     // ItemTileFast (no line unless a container list was built)
-            LogMapIconBuildOnceStats();  // MapIconBuildOnce (no line unless a map marker build ran in an open block)
-            LogPreviewRefreshOnceStats();  // MenuPreviewRefreshOnce (no line unless a menu page was opened with the key on)
-            LogMapOpenSplitStats();      // MapOpenSplit (no line unless an open was split or decided with the key on)
-            LogCaptureFsrSkipStats();     // CaptureFsrCopySkip (no line unless a scene capture was drawn)
-            LogTransientHeapKeepStats();  // TransientHeapKeepMB (no line when nothing was kept)
-            LogCaptureShadowPoolStats();  // CaptureShadowPoolKeep (no line unless a scene capture met the world view's shadow texture)
-            LogMapOpenPageFirstStats();  // MapOpenPageFirst (no line unless the player menu was shown for the map or the quest log)
-            LogMapLocalCaptureStats();   // MapLocalCapture keys (no line unless a count changed)
-            LogMapCaptureAnimStats();    // MapCaptureAnimWakeFix (no line unless a count changed)
-            LogWaterRebuildSkipStats();  // WaterRebuildSkip (no line unless a visibility callback or a rebuild ran)
-            LogSlotClickPayloadCopyStats();
-            LogOsPageCacheStats();
-            LogPsoPrecompileStats();
-            LogLoadFastStats();
-            LogAnimTeardownParallelStats();
-            LogCellBufferPacedEvictStats();
-            LogSeparableSkinAbove4KStats();
-            LogVtStreamingUploadsStats();
-            LogFocusRestoreStats();
-            LogMenuOpenFlashStats();
-            if (g_physAnimHooked) LogPhysAnimNoEmptyLockStats();
-            LogRigTraceReuseStats();
-            LogWaterLineGateStats();
-            LogRigImportTemplateStats();
-            LogCellEvictSplitStats();  // CellEvictSplit (a line when steps ran)
-            LogPerceptionLosPrefetchStats();  // PerceptionLosPrefetch (no line when no round ran)
-            LogFarPawnMoveStats();  // FarPawnMoveHalfRate / FarHorseMove (no line when nothing qualified)
-            LogCreatePreloadStats();  // CreatePreload (no line when nothing waited)
-            LogRiddenHorseRemovalStats();  // RiddenHorseRemovalFix (a line when a ridden horse was removed)
-            LogEffectShaderAfterLoadStats();  // EffectShaderAfterLoadFix (a line when a played-out shader was kept off)
-            LogPairedRefStats();      // PairedRefLoadedGuard (a line when its skip count changed)
-            LogGoneCmdStats();        // GoneObjectCommandGuard (a line when its skip count changed)
-            LogTaskMapGuardStats();   // TaskMapReadGuard (a line when its skip count changed)
-            LogPadBluetoothStats();   // PadBluetoothFix (a line when an error count changed)
-            LogImpactPreloadStats();  // ImpactPreload (a line when its state or count changed)
-            LogRowPreloadStats();     // RowPreload (a line when its counts changed)
-            LogCreateAheadStats();    // CreateAhead (a line when its counts changed)
-            LogCellObjectPreloadStats();  // CellObjectPreload (a line when its counts changed)
-            LogOtFrameTrimStats();    // OtFrameTrim (no line when the frame-start sleep did not run)
-            LogLooseMissCacheStats(); // LooseMissCache (no line when nothing was answered from memory)
-            LogMenuFileCacheStats();  // MenuFileCache (no line when no menu file was read or copied)
-            LogPowerAttackAnimKeepStats();  // PowerAttackAnimKeep (no line when no file was left loaded)
-            LogRiderBindGuardStats();       // RiderBindGuard (no line unless a horse item was cleared)
-            LogFurnitureStandUpStats();     // FurnitureStandUpFix (no line unless a character was asked about at sit state 5)
-            LogWeaponCameraStateStats();    // WeaponCameraStateFix (no line unless the camera was reset)
-            LogArmsAfterSwimStats();        // ArmsAfterSwimFix (no line unless an after-swim arm blend ran)
-            LogSceneClockCarryStats();      // SceneClockCarry (a line when the clock was taken from the game's value)
-            LogCompassMountedHeadingStats();  // CompassMountedHeadingFix (a line when the counts changed)
-            LogHorseTurnDeadBandStats();      // HorseTurnDeadBand (a line when the counts changed)
-            LogInventoryScriptWalkStats();  // InventoryScriptWalkFix (no line unless a walk was restarted)
-            LogFlowOverlapsOnceStats();      // FlowOverlapsOnce (no line when no adoption batched)
-            LogHeadCancelNoWaitStats();       // HeadCancelNoWait (no line unless a head build was not waited for)
-            LogPrePlacedRecordGuardStats();  // PrePlacedRecordGuard (no line unless an adoption met a missing record)
-            LogChaosMaxPayloadSizeLive();
-            LogVtFileCacheSizeLive();
-            LogVtLockedIoPriorityStats();
-            LogVtGatherParallelStats();
-            LogIoCellFlushStats();
-            LogLegacyFaceGenSkipStats();
-            LogPhysicsPreDrainStats();
-            LogNavLayersFastStats();
-            LogPairingSyncFastStats();
-            LogTickQueuePrefetchStats();
-            LogChaosPushKeepStats();
-            LogPsoFirstBindWarmStats();
-            LogD3dShaderCacheFastStats();
-            LogPsoWaitNoSpinStats();
-            LogEngineThreadCachesStats();
-            LogControlRigInitFastStats();
-            LogStreamChurnStats();
-            LogAllocatorTrimStats();
-            LogNpcPacingStats();
-            LogClothRegisterStats();
-            LogEquipRefreshOneSpawnStats();
-            LogUnfreezeClothStats();
-            LogClothBuildDeferStats();
-            LogParallelStaticBodiesStats();
-            LogPipelinedSceneAddStats();
-            LogPipelinedBodyCreationStats();
-            LogBusyWaitStats();
-            LogDirtyTreeQuickInsertStats();
-            LogBulkIndexInsertStats();
-            LogPhysicsPushStats();
-            LogPhysicsFlushStats();
-            LogInstanceClearStats();
-            LogMemoryStats();
-            CrashReportLogStats();
-            LogGpuPassMarkersStats();
-            LogViewRenameGuardStats();
-            LogDoorDiagStats();
-            LogFadeVtFlushStats();
-            LogStreamBehindLoadingStats();
+            struct StatsEntry {
+                void (*fn)();
+                const std::atomic<bool>* gate = nullptr;
+            };
+            static const StatsEntry kStats[] = {
+                {&LogAtmosphereStats}, {&LogRvtAndRtFastStats}, {&LogChaosQueryFastStats}, {&LogWaterQuadTreeFastStats},
+                {&LogIsmTransformFastStats}, {&LogEndPlayDelegateFastStats}, {&LogStateCondFastStats}, {&LogRdgSubmitStats},
+                {&LogFrameFenceStats}, {&LogClothConfigStats}, {&LogFrozenClothStats, &g_frozenClothHooked},
+                {&LogNpcFadeInStats, &g_fadeInHooked}, {&LogCollisionPrepareStats}, {&LogPhysicsDestroyBatchStats, &g_destroyBatch},
+                {&LogBodyRemovalSpreadStats}, {&LogStreamOutEndPlaySliceStats}, {&LogResetLoadersNoFlushStats}, {&LogStartupBarFinishStats},
+                {&LogTopicSortStats}, {&LogFormCastCacheStats}, {&LogOwnerScanHintStats}, {&LogParallelFileReadsStats},
+                {&LogGcPassAfterBusyStats}, {&LogGcPrepAheadStats}, {&LogMenuCloseCapSkipStats}, {&LogCapSleepSkipStats},
+                {&LogGcMarkPriorityStats}, {&StreamGranLogStats}, {&LogLumenCardsNarrowStats, &g_lumenNarrowHooked},
+                {[] { LogLumenScanCullStats(false); }, &g_lumenScanHooked}, {&LogLumenRemoveFastStats}, {&LogLumenAddFastStats},
+                {&LogAsyncWorkNoBusyWaitStats}, {&LogRepathParallelStats}, {&LogPairReleaseOnceStats}, {&LogFlowSessionGuardStats},
+                {&LogPreloadCompleteFastStats}, {&LogRigSetupStats, &g_rigSetup}, {&LogNpcBodiesOneLockStats, &g_npcBodies},
+                {&LogRtSceneKeepStats}, {&LogDfAtlasKeepStats}, {&LogDfSceneKeepStats}, {&LogGpuPoolKeepStats},
+                {&LogLoadPeakDrainStats}, {&LogUploadPageStats}, {&LogGpuPoolSpareStats}, {&LogResidencyFreshStats},
+                {&LogRayTracingBuildBatchStats}, {&LogWaterCaptureStats}, {&LogWaterPageProbe}, {&LogWaterInfoSkipStats},
+                {&LogWaterInfoSpreadStats}, {&LogMapPopupSpreadStats}, {&LogMenuLoadKeepStats}, {&LogGpuMenuShotStats},
+                {&LogMenuGpuWarmStats}, {&LogMenuOldHintStats}, {&LogMenuUnusedPageStats}, {&LogMenuPrebuildStats},
+                {&LogMenuPageAheadStats}, {&LogNavLinkFastStats, &g_navLinkHooked}, {&LogEditorIdLookupGuardStats},
+                {&LogTrapTargetGuardStats}, {&LogHorseFadeGuardStats}, {&LogStarlightWorldChangeFixStats}, {&LogStarlightOthersStats},
+                {&LogStarlightLoadFixStats}, {&LogPersuasionSubtitleFixStats}, {&LogPersuasionWheelResetFixStats}, {&LogMapTitleFixStats},
+                {&LogBowSneakAttackFixStats}, {&LogGateParentStateStats}, {&LogStuckEffectLookStats}, {&LogSwitchLookRestoreStats},
+                {&LogWorldSoundPositionStats}, {&LogSwimSoundPositionStats}, {&LogArrowHitSoundFixStats}, {&LogAutosaveFollowsMenuStats},
+                {&LogSaveThumbLeftoverStats}, {&LogMenuShotRebindStats}, {&LogHavokPickWarningGuardStats}, {&WaterVolumeDryGroundTick},
+                {&LogFrameGenCrashGuardStats}, {&LogObjectReplaceGuardStats}, {&LogTaskWaitGuardStats}, {&LogFrameGenAsyncComputeState},
+                {&LogFrameGenCameraInfoStats}, {&LogFrameGenPacingStats}, {&LogFrameGenOffRaceFixStats}, {&LogHdrGammaStats},
+                {&LogHdrMenuBackgroundStats}, {&LogHdrSaveThumbnailStats}, {&LogDisplayModeCacheStats}, {&LogDisplayNativeStats},
+                {&LogImageResizeStats}, {&LogVramCounterFixStats}, {&LogReadbackConvertStats}, {&LogScreenshotParallelStats},
+                {&LogStringTableMemoStats}, {&LogItemSortMemoStats}, {&LogItemTileFastStats}, {&LogMapIconBuildOnceStats},
+                {&LogPreviewRefreshOnceStats}, {&LogMapOpenSplitStats}, {&LogCaptureFsrSkipStats}, {&LogTransientHeapKeepStats},
+                {&LogCaptureShadowPoolStats}, {&LogMapOpenPageFirstStats}, {&LogMapLocalCaptureStats}, {&LogMapCaptureAnimStats},
+                {&LogWaterRebuildSkipStats}, {&LogSlotClickPayloadCopyStats}, {&LogOsPageCacheStats}, {&LogPsoPrecompileStats},
+                {&LogLoadFastStats}, {&LogAnimTeardownParallelStats}, {&LogCellBufferPacedEvictStats}, {&LogSeparableSkinAbove4KStats},
+                {&LogVtStreamingUploadsStats}, {&LogFocusRestoreStats}, {&LogMenuOpenFlashStats}, {&LogPhysAnimNoEmptyLockStats, &g_physAnimHooked},
+                {&LogRigTraceReuseStats}, {&LogWaterLineGateStats}, {&LogRigImportTemplateStats}, {&LogCellEvictSplitStats},
+                {&LogPerceptionLosPrefetchStats}, {&LogFarPawnMoveStats}, {&LogCreatePreloadStats}, {&LogRiddenHorseRemovalStats},
+                {&LogEffectShaderAfterLoadStats}, {&LogPairedRefStats}, {&LogGoneCmdStats}, {&LogTaskMapGuardStats},
+                {&LogPadBluetoothStats}, {&LogImpactPreloadStats}, {&LogRowPreloadStats}, {&LogCreateAheadStats},
+                {&LogCellObjectPreloadStats}, {&LogOtFrameTrimStats}, {&LogLooseMissCacheStats}, {&LogMenuFileCacheStats},
+                {&LogPowerAttackAnimKeepStats}, {&LogRiderBindGuardStats}, {&LogFurnitureStandUpStats}, {&LogWeaponCameraStateStats},
+                {&LogArmsAfterSwimStats}, {&LogSceneClockCarryStats}, {&LogCompassMountedHeadingStats}, {&LogHorseTurnDeadBandStats},
+                {&LogInventoryScriptWalkStats}, {&LogFlowOverlapsOnceStats}, {&LogHeadCancelNoWaitStats}, {&LogPrePlacedRecordGuardStats},
+                {&LogChaosMaxPayloadSizeLive}, {&LogVtFileCacheSizeLive}, {&LogVtLockedIoPriorityStats}, {&LogVtGatherParallelStats},
+                {&LogIoCellFlushStats}, {&LogLegacyFaceGenSkipStats}, {&LogPhysicsPreDrainStats}, {&LogNavLayersFastStats},
+                {&LogPairingSyncFastStats}, {&LogTickQueuePrefetchStats}, {&LogChaosPushKeepStats}, {&LogPsoFirstBindWarmStats},
+                {&LogD3dShaderCacheFastStats}, {&LogPsoWaitNoSpinStats}, {&LogEngineThreadCachesStats}, {&LogControlRigInitFastStats},
+                {&LogStreamChurnStats}, {&LogAllocatorTrimStats}, {&LogNpcPacingStats}, {&LogClothRegisterStats},
+                {&LogEquipRefreshOneSpawnStats}, {&LogUnfreezeClothStats}, {&LogClothBuildDeferStats}, {&LogParallelStaticBodiesStats},
+                {&LogPipelinedSceneAddStats}, {&LogPipelinedBodyCreationStats}, {&LogBusyWaitStats}, {&LogDirtyTreeQuickInsertStats},
+                {&LogBulkIndexInsertStats}, {&LogPhysicsPushStats}, {&LogPhysicsFlushStats}, {&LogInstanceClearStats},
+                {&LogMemoryStats}, {&CrashReportLogStats}, {&LogGpuPassMarkersStats}, {&LogViewRenameGuardStats},
+                {&LogDoorDiagStats}, {&LogFadeVtFlushStats}, {&LogStreamBehindLoadingStats},
+            };
+            for (const auto& e : kStats) {
+                if (!e.gate || e.gate->load(std::memory_order_relaxed)) e.fn();
+            }
         }
     }
 }

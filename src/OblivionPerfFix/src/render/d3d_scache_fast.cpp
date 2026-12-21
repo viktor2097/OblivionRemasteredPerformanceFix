@@ -21,7 +21,7 @@
 //     exclusive SRW lock, coalesced within 200 ms (bounded at 1500 ms max age), and drained cleanly on CloseHandle
 //     and before process exit (TerminateProcess).
 #include "common.h"
-#include "../core/rollback_safe.h"
+#include "render_common.h"
 
 #include <winioctl.h>
 
@@ -235,25 +235,6 @@ void** FindAnyImportSlotSeh(uint8_t* base, const char* funcName) noexcept
     return nullptr;
 }
 
-uint64_t NowUs() noexcept
-{
-    static uint64_t s_freq = 0;
-    if (!s_freq) {
-        LARGE_INTEGER f{};
-        QueryPerformanceFrequency(&f);
-        s_freq = f.QuadPart > 0 ? static_cast<uint64_t>(f.QuadPart) : 10000000ull;
-    }
-    LARGE_INTEGER now{};
-    QueryPerformanceCounter(&now);
-    return QpcToMicroseconds(static_cast<uint64_t>(now.QuadPart), s_freq);
-}
-
-void RaiseMaxU64(std::atomic<uint64_t>& dst, uint64_t v) noexcept
-{
-    uint64_t cur = dst.load(std::memory_order_relaxed);
-    while (v > cur && !dst.compare_exchange_weak(cur, v, std::memory_order_relaxed)) {}
-}
-
 void CloseDupSafe(HANDLE h) noexcept
 {
     if (h == INVALID_HANDLE_VALUE || h == nullptr) return;
@@ -331,12 +312,12 @@ DWORD WINAPI FlusherThreadProc(LPVOID)
 
         const FlushFileBuffersFn origFlush = g_origFlushFileBuffers.load(std::memory_order_acquire);
         if (origFlush && flushDup != INVALID_HANDLE_VALUE) {
-            const uint64_t t0 = NowUs();
+            const uint64_t t0 = util::NowUs();
             origFlush(flushDup);
-            const uint64_t dt = NowUs() - t0;
+            const uint64_t dt = util::NowUs() - t0;
             g_flushesCompleted.fetch_add(1, std::memory_order_relaxed);
             g_flushTotalUs.fetch_add(dt, std::memory_order_relaxed);
-            RaiseMaxU64(g_flushMaxUs, dt);
+            util::AtomicMax(g_flushMaxUs, dt);
         }
 
         HANDLE orphanDup = INVALID_HANDLE_VALUE;
@@ -909,6 +890,7 @@ void ShutdownD3dShaderCacheFast(bool otherThreadsEnded)
     g_installed.store(false, std::memory_order_release);
 }
 
+#ifdef OPF_SELFTEST
 // ---- Self-test helpers ----
 bool D3dShaderCacheTestIsDbPath(const wchar_t* path) { return IsShaderCacheDbPath(path); }
 
@@ -1023,5 +1005,6 @@ void D3dShaderCacheTestGetStats(D3dShaderCacheStats* out)
     out->tableFull = g_tableFull.load(std::memory_order_relaxed);
     out->dupFailed = g_dupFailed.load(std::memory_order_relaxed);
 }
+#endif
 
 }  // namespace opf

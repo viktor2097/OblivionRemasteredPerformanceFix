@@ -28,8 +28,7 @@
 // untouched: the hooks pass the call on as it came. Start-up only; any pattern or import not found = not installed (log).
 // Report layouts (input +2 shift, output header, CRC-32 with a one-byte seed 0xA1/0xA2/0xA3, calibration order) are
 // public protocol knowledge, checked against the library's own Bluetooth branches and the wired pad's reports (S-104).
-#include "common.h"
-#include "rollback_safe.h"
+#include "guard_common.h"
 
 #include <algorithm>
 
@@ -534,13 +533,9 @@ bool Fail(const char* why)
     return false;
 }
 
-// a stub near the game's code: jmp [rip+0]; dq target
 uint8_t* PutJump(uint8_t* at, const void* target)
 {
-    static const uint8_t jmp[] = {0xFF, 0x25, 0x00, 0x00, 0x00, 0x00};
-    memcpy(at, jmp, sizeof jmp);
-    const uint64_t t = reinterpret_cast<uint64_t>(target);
-    memcpy(at + sizeof jmp, &t, 8);
+    x64::Emitter(at, 16).jmpAbs(target);
     return at;
 }
 
@@ -772,6 +767,7 @@ bool InstallPadBluetoothFix(bool beforeGameCode)
     return true;
 }
 
+#ifdef OPF_SELFTEST
 bool PadBluetoothState(PadBtSites* out)
 {
     if (out) {
@@ -780,6 +776,7 @@ bool PadBluetoothState(PadBtSites* out)
     }
     return g_installed;
 }
+#endif
 
 void LogPadBluetoothStats()
 {
@@ -796,6 +793,7 @@ void LogPadBluetoothStats()
     memcpy(g_statsLogged, now, sizeof now);
 }
 
+#ifdef OPF_SELFTEST
 // ---- self-test access ----
 
 void PadBtTestSetReal(const PadBtTestReal& r)
@@ -846,5 +844,6 @@ void PadBtTestReset()
     ReleaseSRWLockExclusive(&g_lock);
     g_minVersion = 23;
 }
+#endif  // OPF_SELFTEST
 
 }  // namespace opf

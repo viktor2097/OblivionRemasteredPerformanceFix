@@ -162,6 +162,7 @@ void LogEditorIdLookupGuardStats()
     g_faultsLogged = n;
 }
 
+#ifdef OPF_SELFTEST
 bool EditorIdLookupGuardInfo(EditorIdGuardInfo* out)
 {
     if (!g_slot) return false;
@@ -175,5 +176,6 @@ bool EditorIdLookupGuardInfo(EditorIdGuardInfo* out)
 }
 
 void EditorIdLookupGuardTestImport(void* const* fakeImport) { g_stricmp = fakeImport; }
+#endif  // OPF_SELFTEST
 
 }  // namespace opf

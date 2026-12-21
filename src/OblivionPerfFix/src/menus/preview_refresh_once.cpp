@@ -48,6 +48,7 @@
 // [Fixes] MenuPreviewRefreshOnce: 0 off (default), 1 on (lab builds log one line per activation; 2 = 1). Installed at start-up when != 0
 // (needs NpcCreationPacing: it knows the game thread), then live.
 #include "common.h"
+#include "menu_ue_common.h"
 #include "rollback_safe.h"
 
 #include <cstring>
@@ -81,19 +82,13 @@ constexpr char kRequest[] =
 constexpr size_t kRequestOwner = 0x12, kRequestService = 0x1A;  // the two getter calls
 constexpr size_t kSvcCaptured = 0x388, kSvcPictureNum = 0x3A0;  // a capture asked for; the picture's pixel count (the request's own two tests)
 
-// UE 5.3: UObject, UStruct, FFrame (Stack.h)
-constexpr size_t kObjClass = 0x10, kObjName = 0x18, kNext = 0x28, kChildren = 0x48, kScriptNum = 0x68;
-constexpr int32_t kItemDead = (1 << 21) | (1 << 28) | (1 << 29);  // FUObjectItem flags: Garbage, Unreachable, PendingKill
-constexpr size_t kObjIndex = 0x0C, kStructSuper = 0x40, kStructProps = 0x50, kFieldNext = 0x18, kFieldName = 0x20;  // + FField, FProperty
-constexpr size_t kPropOffset = 0x44, kBoolByteOffset = 0x71, kBoolByteMask = 0x72;                                 // and FBoolProperty
+// UE 5.3: FFrame (Stack.h) & UStruct::Script.Num
+constexpr size_t kScriptNum = 0x68;
 constexpr size_t kFrameNode = 0x10, kFrameObject = 0x18, kFramePrev = 0x78;
 constexpr uint8_t kAllFlags = 15;
 
-struct NameId {
-    uint32_t index = 0, number = 0;
-    bool operator==(const NameId& o) const { return index == o.index && number == o.number; }
-};
-using FNameFn = NameId* (*)(NameId* out, const wchar_t* name, int findType);
+using NameId = ue::NameId;
+using FNameFn = menu_ue::FNameCtorFn;
 using RefreshFn = void (*)(void* self, uint8_t flags);
 using ActivatedFn = void (*)(void* shell);
 using OwnerFn = uint8_t* (*)();
@@ -110,7 +105,10 @@ constexpr FnId kFns[kNumFns] = {
 
 struct State {
     bool installed = false, searched = false;
+#ifdef OPF_SELFTEST
     RefreshFn (*pick)(void* self) = nullptr;  // self-test: the fake refresh; else the object's vtable
+    void* testPc = nullptr;                   // self-test: the player controller
+#endif
     uint32_t slot = 0, effect = 0;
     ActivatedFn activated = nullptr;
     FNameFn fname = nullptr;
@@ -126,7 +124,6 @@ struct State {
     // MenuPreviewRefreshLater (game thread)
     uint8_t* objArray = nullptr;
     NameId nItemMode, nCamMan, nViewTarget;
-    void* testPc = nullptr;  // self-test: the player controller
     OwnerFn owner = nullptr;  // the screenshot service's getters (nullptr: not found, nothing waits)
     ServiceFn service = nullptr;
     bool picture = false;     // this activation: the service had a picture (or could not be read) when the box had asked for one
@@ -142,26 +139,9 @@ std::atomic<int> g_mode{0}, g_laterMode{0};
 std::atomic<uint64_t> st_later{0}, st_laterEarly{0}, st_laterGone{0}, st_laterUs{0}, st_laterPicture{0};
 std::atomic<uint64_t> st_acts{0}, st_held{0}, st_kept{0}, st_flushed{0}, st_late{0};
 
-template <class T> bool Rd(const void* p, T* v)
-{
-    if (!p) return false;
-    __try {
-        memcpy(v, p, sizeof(T));
-        return true;
-    } __except (EXCEPTION_EXECUTE_HANDLER) {
-        return false;
-    }
-}
-const uint8_t* Ptr(const void* p, size_t off)
-{
-    const uint8_t* v = nullptr;
-    return p && Rd(static_cast<const uint8_t*>(p) + off, &v) ? v : nullptr;
-}
-bool Is(const uint8_t* obj, const NameId& name)
-{
-    NameId n;
-    return obj && name.index && Rd(obj + kObjName, &n) && n == name;
-}
+template <class T> bool Rd(const void* p, T* v) { return util::SafeRead(p, *v); }
+const uint8_t* Ptr(const void* p, size_t off) { return util::SafeReadPtr(p, static_cast<ptrdiff_t>(off)); }
+bool Is(const uint8_t* obj, const NameId& name) { return obj && name.valid() && ue::NameOf(obj) == name; }
 bool IsFn(const uint8_t* fn, Fn k)
 {
     int32_t num = 0;
@@ -169,23 +149,19 @@ bool IsFn(const uint8_t* fn, Fn k)
 }
 bool NamesReady()
 {
-    auto look = [](NameId& n, const wchar_t* text) {
-        if (!n.index && g.fname) g.fname(&n, text, 0);  // FNAME_Find: none until the name exists
-        return n.index != 0;
-    };
-    bool ok = look(g.nPlayer, L"BP_InventoryPlayer_C");
-    for (int k = 0; k < kNumFns; ++k) ok = look(g.fn[k], kFns[k].name) && ok;
+    bool ok = menu_ue::ResolveFName(g.fname, g.nPlayer, L"BP_InventoryPlayer_C");
+    for (int k = 0; k < kNumFns; ++k) ok = menu_ue::ResolveFName(g.fname, g.fn[k], kFns[k].name) && ok;
     return ok;
 }
 // the preview box's class has the stock functions that make and end the sequence
 bool BoxStock(const uint8_t* box)
 {
-    const uint8_t* const cls = Ptr(box, kObjClass);
+    const uint8_t* const cls = ue::ClassOf(box);
     if (!cls) return false;
     if (cls == g.box) return g.boxOk;
     bool have[kNumFns] = {};
-    const uint8_t* f = Ptr(cls, kChildren);
-    for (int i = 0; f && i < 4096; ++i, f = Ptr(f, kNext))
+    const uint8_t* f = Ptr(cls, ue::kStructChildren);
+    for (int i = 0; f && i < 4096; ++i, f = Ptr(f, ue::kUFieldNext))
         for (int k = kEnable; k < kNumFns; ++k)
             if (IsFn(f, static_cast<Fn>(k))) have[k] = true;
     g.box = cls;
@@ -209,7 +185,9 @@ bool EffectRuns(const void* self)
 
 void Refresh(void* self, uint8_t flags)
 {
+#ifdef OPF_SELFTEST
     if (g.pick) return g.pick(self)(self, flags);
+#endif
     (*reinterpret_cast<RefreshFn**>(self))[g.slot / 8](self, flags);
 }
 void Flush()
@@ -223,42 +201,27 @@ void Flush()
 }
 
 // ---- MenuPreviewRefreshLater
-// {index, serial} of an object in GUObjectArray (chunks +0x10, 64 K items of 24 bytes: object, flags, cluster, serial); false = not there,
-// or destroyed and only waiting for the garbage collection
 bool WeakOf(const void* obj, int32_t* index, int32_t* serial)
 {
+#ifdef OPF_SELFTEST
     if (g.pick) return *index = 0, *serial = 0, true;  // self-test
-    int32_t i = -1, num = 0;
-    if (!g.objArray || !Rd(static_cast<const uint8_t*>(obj) + kObjIndex, &i) || !Rd(g.objArray + 0x24, &num) || i < 0 || i >= num) return false;
-    const uint8_t* const chunk = Ptr(Ptr(g.objArray, 0x10), static_cast<size_t>(i >> 16) * 8);
-    const uint8_t* const item = chunk ? chunk + static_cast<size_t>(i & 0xFFFF) * 24 : nullptr;
-    int32_t flags = 0;
-    *index = i;
-    return item && Ptr(item, 0) == obj && Rd(item + 8, &flags) && !(flags & kItemDead) && Rd(item + 16, serial);
-}
-// a class's property by name (its own or a parent's) and its offset; nullptr = none
-const uint8_t* PropOf(const uint8_t* cls, const NameId& name, int32_t* off)
-{
-    for (int d = 0; name.index && cls && d < 24; ++d, cls = Ptr(cls, kStructSuper)) {
-        const uint8_t* p = Ptr(cls, kStructProps);
-        for (int i = 0; p && i < 4096; ++i, p = Ptr(p, kFieldNext)) {
-            NameId n;
-            if (Rd(p + kFieldName, &n) && n == name) return Rd(p + kPropOffset, off) && *off > 0 && *off < 0x10000 ? p : nullptr;
-        }
-    }
-    return nullptr;
+#endif
+    return menu_ue::WeakOf(g.objArray, obj, index, serial);
 }
 // Does the player look at something other than the preview box now? (PlayerCameraManager.ViewTarget.Target, FTViewTarget's first member)
 bool ViewIsNot(const uint8_t* box)
 {
-    if (g.fname) {
-        if (!g.nCamMan.index) g.fname(&g.nCamMan, L"PlayerCameraManager", 0);
-        if (!g.nViewTarget.index) g.fname(&g.nViewTarget, L"ViewTarget", 0);
-    }
+    menu_ue::ResolveFName(g.fname, g.nCamMan, L"PlayerCameraManager");
+    menu_ue::ResolveFName(g.fname, g.nViewTarget, L"ViewTarget");
+#ifdef OPF_SELFTEST
     const void* const pc = g.pick ? g.testPc : NpcPacingPlayerController();
-    int32_t mo = 0, vo = 0;
-    const uint8_t* const man = PropOf(Ptr(pc, kObjClass), g.nCamMan, &mo) ? Ptr(pc, static_cast<size_t>(mo)) : nullptr;
-    const uint8_t* const target = PropOf(Ptr(man, kObjClass), g.nViewTarget, &vo) ? Ptr(man, static_cast<size_t>(vo)) : nullptr;
+#else
+    const void* const pc = NpcPacingPlayerController();
+#endif
+    const int32_t mo = ue::PropOffset(ue::ClassOf(pc), g.nCamMan);
+    const uint8_t* const man = mo > 0 ? Ptr(pc, static_cast<size_t>(mo)) : nullptr;
+    const int32_t vo = ue::PropOffset(ue::ClassOf(man), g.nViewTarget);
+    const uint8_t* const target = vo > 0 ? Ptr(man, static_cast<size_t>(vo)) : nullptr;
     return box && target && target != box;
 }
 // Does the screenshot service hold a picture, i.e. does it answer a request at once? Also true when that cannot be told.
@@ -273,15 +236,12 @@ bool HasPicture()
 // the character's bIsInItemPreviewMode, as the script has just set it: 1 = the character is not shown, 0 = shown, -1 = not readable
 int ItemMode(const uint8_t* self)
 {
-    if (!g.nItemMode.index && g.fname) g.fname(&g.nItemMode, L"bIsInItemPreviewMode", 0);
-    const uint8_t* const cls = Ptr(self, kObjClass);
-    if (!g.nItemMode.index || !cls) return -1;
+    if (!menu_ue::ResolveFName(g.fname, g.nItemMode, L"bIsInItemPreviewMode")) return -1;
+    const uint8_t* const cls = ue::ClassOf(self);
+    if (!cls) return -1;
     if (cls != g.itemCls) {
-        g.itemCls = cls, g.itemOff = -1;
-        int32_t off = -1;
-        uint8_t byte = 0, mask = 0;
-        const uint8_t* const p = PropOf(cls, g.nItemMode, &off);
-        if (p && Rd(p + kBoolByteOffset, &byte) && Rd(p + kBoolByteMask, &mask) && mask) g.itemOff = off + byte, g.itemMask = mask;
+        g.itemCls = cls;
+        g.itemOff = menu_ue::BoolPropOffset(cls, g.nItemMode, &g.itemMask);
     }
     uint8_t v = 0;
     return g.itemOff >= 0 && Rd(self + g.itemOff, &v) ? (v & g.itemMask) != 0 : -1;
@@ -338,7 +298,7 @@ void RefreshHook(void* self, uint8_t flags, const uint8_t* stack)
             return;
         }
     } else if (g_mode.load(std::memory_order_relaxed) && !g.disarmed && flags == kAllFlags && NamesReady() &&
-               Is(Ptr(self, kObjClass), g.nPlayer) && !EffectRuns(self)) {
+               Is(ue::ClassOf(self), g.nPlayer) && !EffectRuns(self)) {
         const uint8_t* const enable = Above(stack, kEnable);
         if (enable && Above(enable, kDisplay) && BoxStock(Ptr(enable, kFrameObject))) {  // (1)
             g.held = self;
@@ -572,6 +532,7 @@ void LogPreviewRefreshOnceStats()
         static_cast<unsigned long long>(f), static_cast<unsigned long long>(l));
 }
 
+#ifdef OPF_SELFTEST
 // ---- self-test seams ----
 void PreviewRefreshOnceTestSetup(void (*(*pick)(void*))(void*, uint8_t), void (*activated)(void*), void* fname)
 {
@@ -595,5 +556,6 @@ void PreviewRefreshOnceTestOff()
     st_later = st_laterEarly = st_laterGone = st_laterUs = st_laterPicture = 0;
     st_acts = st_held = st_kept = st_flushed = st_late = 0;
 }
+#endif
 
 }  // namespace opf

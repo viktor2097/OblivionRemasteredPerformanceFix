@@ -23,7 +23,8 @@
 // (+28h), its list (+A8h, number +B0h); Acquire by the same list walked from its end. Its lock must be Windows' EnterCriticalSection (it can be
 // entered twice). The function is virtual: the table slots that hold it are pointed at the hook. Start-up install when > 0, then live.
 #include "common.h"
-#include "../core/rollback_safe.h"
+#include "pattern.h"
+#include "rollback_safe.h"
 
 #include <windows.h>
 
@@ -55,7 +56,9 @@ constexpr int kMaxHeld = 16;  // remembered for the counters only
 
 using GcFn = void (*)(void*);
 GcFn g_orig = nullptr;
+#ifdef OPF_SELFTEST
 GcFn g_testOrig = nullptr;  // self-test only
+#endif
 bool g_installed = false;
 std::atomic<uint64_t> g_limit{0};
 int g_limitMB = 0;
@@ -103,7 +106,11 @@ uint64_t Keep(uint8_t* c, uint64_t limit)
 
 void Hook(void* self)
 {
+#ifdef OPF_SELFTEST
     const GcFn orig = g_testOrig ? g_testOrig : g_orig;
+#else
+    const GcFn orig = g_orig;
+#endif
     const uint64_t limit = g_limit.load(std::memory_order_relaxed);
     if (limit || g_heldN) {
         auto* const cs = reinterpret_cast<CRITICAL_SECTION*>(static_cast<uint8_t*>(self) + kCs);
@@ -127,14 +134,12 @@ bool In(uint8_t* fn, const char* pattern)
 const char* TransientHeapKeepFind(const GameModule& game, TransientHeapKeepSites* out)
 {
     TransientHeapKeepSites s;
-    const auto a = FindAll(game.text, ParsePattern(kPrologue));
-    if (a.size() != 1) return "the blocks' clean-up not found once";
-    s.collect = a[0];
+    s.collect = pat::FindUnique(game.text, kPrologue);
+    if (!s.collect) return "the blocks' clean-up not found once";
     if (!In(s.collect, kListLea) || !In(s.collect, kAgeTest) || !In(s.collect, kCycleInc)) return "the clean-up's age test is not as expected";
     if (!GameImportIsEnterCriticalSection(game, RipTarget(s.collect + kLockCall, 2, 6))) return "the clean-up's lock is not EnterCriticalSection";
-    const auto q = FindAll(game.text, ParsePattern(kAcquire));
-    if (q.size() != 1) return "the function that hands the blocks out is not as expected";
-    s.acquire = q[0];
+    s.acquire = pat::FindUnique(game.text, kAcquire);
+    if (!s.acquire) return "the function that hands the blocks out is not as expected";
     const uint64_t want = reinterpret_cast<uint64_t>(s.collect);
     for (uint8_t* p = game.rdata.begin; p + 8 <= game.rdata.end; p += 8) {
         if (*reinterpret_cast<const uint64_t*>(p) != want) continue;
@@ -206,6 +211,7 @@ void LogTransientHeapKeepStats()
             static_cast<unsigned long long>(passed));
 }
 
+#ifdef OPF_SELFTEST
 // ---- self-test: a fake cache; the engine's clean-up and Acquire written after UE 5.3's source ----
 namespace {
 struct FakeHeap {
@@ -330,5 +336,6 @@ int TransientHeapKeepTestLogic()
     DeleteCriticalSection(cs);
     return bad;
 }
+#endif
 
 }  // namespace opf

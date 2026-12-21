@@ -24,6 +24,7 @@
 // FScene::UpdateCustomPrimitiveData's code at the first use. Any mismatch: the game's behaviour. Installed only before
 // the game's code runs; the key is live.
 #include "common.h"
+#include "render_common.h"
 #include "rollback_safe.h"
 
 #include <atomic>
@@ -64,7 +65,7 @@ std::atomic<uint64_t> s_calls{0}, s_cheap{0}, s_recreate{0};
 constexpr uint8_t kRegistered = 1, kRenderStateCreated = 2, kRenderStateDirty = 0x80;  // UActorComponent flags (+0x8C)
 constexpr uint32_t kFlagsOff = 0x8C;
 
-uint32_t Disp32(const uint8_t* p) { uint32_t v; memcpy(&v, p, 4); return v; }
+uint32_t Disp32(const uint8_t* p) { return util::ReadUnaligned<uint32_t>(p); }
 
 // FScene::UpdateCustomPrimitiveData starts by reading Primitive->SceneProxy: mov r64,[rdx+disp32] (REX.W 8B, mod 10,
 // rm rdx), within its first 32 bytes; the offset must be plausible for UPrimitiveComponent.
@@ -170,12 +171,9 @@ bool InstallNpcFadeInNoRebuild(bool beforeGameCode)
     if (!beforeGameCode) return Fail("only installed while the game starts");
     uint8_t* const region = AllocNearGame(16);
     if (!region) return Fail("no free memory near the game's code");
-    const uint8_t jmpAbs[6] = {0xFF, 0x25, 0, 0, 0, 0};
-    void* const hook = reinterpret_cast<void*>(&SetterHook);
-    memcpy(region, jmpAbs, sizeof jmpAbs);
-    memcpy(region + sizeof jmpAbs, &hook, sizeof hook);
-    const int64_t rel = region - (s.setter + 5);
-    if (rel != static_cast<int32_t>(rel)) {
+    render::WriteJmpAbs(region, reinterpret_cast<const void*>(&SetterHook));
+    uint8_t bytes[5]{};
+    if (!render::BuildRelJmpBytes(s.setter, sizeof bytes, region, bytes)) {
         FreeOwnCode(region);
         return Fail("the hook is out of reach");
     }
@@ -183,9 +181,6 @@ bool InstallNpcFadeInNoRebuild(bool beforeGameCode)
         return Fail("could not make hook stub executable");
     const Sites prev = g;
     g = s;
-    uint8_t bytes[5] = {0xE9};
-    const int32_t rel32 = static_cast<int32_t>(rel);
-    memcpy(bytes + 1, &rel32, 4);
     const rollback::PatchSite site = rollback::PatchSite::MakeCode(g.setter, bytes, sizeof bytes);
     const rollback::RollbackOutcome outcome =
         rollback::ApplyPatchTransaction(std::span<const rollback::PatchSite>(&site, 1), region, {}, /*liveExposed=*/false, "fadein");
@@ -202,6 +197,7 @@ bool InstallNpcFadeInNoRebuild(bool beforeGameCode)
     return true;
 }
 
+#ifdef OPF_SELFTEST
 bool NpcFadeInInfo(NpcFadeInInfoOut* out)
 {
     if (!g.setter) return false;
@@ -221,6 +217,7 @@ void NpcFadeInTestSetup(void* fakeMarkDirty, void* fakeGetWorld, int32_t proxyOf
 }
 
 void NpcFadeInTestCall(uint8_t* comp, float value) { SetterHook(comp, value); }
+#endif
 
 void SetNpcFadeInNoRebuild(bool enabled)
 {

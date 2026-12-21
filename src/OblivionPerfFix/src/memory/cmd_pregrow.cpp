@@ -54,6 +54,7 @@
 //  - everything runs under SEH (no objects with destructors in those frames): an access violation logs a line and ends the pass.
 //  - device removed: no more pool or engine calls (the engine's release would turn a failed Reset into a fatal from this thread).
 #include "common.h"
+#include "util.h"
 
 #include <d3d12.h>
 #include <dxgi1_4.h>
@@ -252,13 +253,7 @@ struct PlanResult {
     double longestHoldMs = 0;
 };
 
-double NowMs()
-{
-    static const double perMs = [] { LARGE_INTEGER f; QueryPerformanceFrequency(&f); return static_cast<double>(f.QuadPart) / 1000.0; }();
-    LARGE_INTEGER t;
-    QueryPerformanceCounter(&t);
-    return static_cast<double>(t.QuadPart) / perMs;
-}
+using util::NowMs;
 
 void* s_held[kMax];
 void* s_out[kMax];
@@ -412,7 +407,6 @@ struct Pass {
     IDXGIAdapter3* adapter = nullptr;
     Res r;
     int requested = 0;
-    int test = 0;  // lab build only: a faked condition
     int batches = 0;
     bool frameTied = false;  // started behind the loading screen: at most one later batch per game-thread frame
     uint32_t paceFrame = 0;
@@ -1101,42 +1095,33 @@ void SetCmdMemPregrow(int requested, bool poolsFound, bool beforeGameCode, int g
     else Log("[cmdmem] pre-grow armed (up to %d direct allocators; AMD with its own video memory and parallel translate; once, behind the first loading screen)", requested);
 }
 
+#ifdef OPF_SELFTEST
 // ---- Self-test: a fake pool ----
 namespace {
 struct FakeW {
-    int id = 0;
-    int where = 0;  // 0 pool, 1 held here, 2 with the engine, 3 kept off (Reset failed)
+    int id = 0, where = 0;  // 0 pool, 1 held here, 2 with the engine, 3 kept off (Reset failed)
     int lists = 0, pending = 0, returned = 0, resets = 0;
     bool bound = false;
 };
 struct FakePool {
     static constexpr int kN = 400;
     FakeW w[kN];
-    int stack[kN], top = 0, made = 0;
-    int nullAfter = 1 << 30;
+    int stack[kN], top = 0, made = 0, nullAfter = 1 << 30;
     int recordFailAt = -1, resetFailAt = -1, records = 0, resetsSeen = 0, recordStopAt = -1, recordStopReason = 0;
-    int stopAtCheck = -1, stopReason = 0, checks = 0, engineEvery = 0, engineOps = 0;
+    int stopAtCheck = -1, stopReason = 0, checks = 0, engineEvery = 0, engineOps = 0, boundId = -1;
     bool quiet = false;
-    int boundId = -1;
     const char* fail = nullptr;
     int listsSinceReset = 0, maxListsSinceReset = 0, engineHeld[64] = {}, engineN = 0;
     void Bad(const char* why) { if (!fail) fail = why; }
     void EngineStep()
     {
-        // The engine obtains and returns while the pass holds wrappers.
         if (!engineEvery || ++engineOps % engineEvery) return;
         if (engineN < 8) {
-            int id;
-            if (top) id = stack[--top];
-            else { id = made++; }
+            const int id = top ? stack[--top] : made++;
             w[id].where = 2;
             engineHeld[engineN++] = id;
         } else {
-            while (engineN) {
-                const int id = engineHeld[--engineN];
-                w[id].where = 0;
-                stack[top++] = id;
-            }
+            while (engineN) { const int id = engineHeld[--engineN]; w[id].where = 0; stack[top++] = id; }
         }
     }
 };
@@ -1179,7 +1164,7 @@ HRESULT FRecord(void* c, void* v, int lists, int* done)
     auto& w = *static_cast<FakeW*>(v);
     p.EngineStep();
     if (w.where != 1) p.Bad("recorded on a wrapper not held here");
-    if (p.recordStopAt == p.records) { ++p.records; return StopHr(p.recordStopReason); }  // a wait before it ended the pass (S-060)
+    if (p.recordStopAt == p.records) { ++p.records; return StopHr(p.recordStopReason); }
     if (p.recordFailAt == p.records++) return E_FAIL;
     if (p.boundId >= 0) p.w[p.boundId].bound = false;
     w.bound = true;
@@ -1221,7 +1206,7 @@ int FCheck(void* c)
 }
 bool FMayTouch(void* c) { return !static_cast<FakePool*>(c)->quiet; }
 void FPace(void*) {}
-const Ops kFakeOps(FakePool& p)
+Ops MakeFakeOps(FakePool& p)
 {
     return Ops{&p, &FPop, &FObtain, &FRelease, &FCreated, &FRecord, &FUnbind, &FResetAlloc, &FCheck, &FMayTouch, &FPace};
 }
@@ -1231,7 +1216,6 @@ void FakeInit(FakePool& p, int inPool)
     for (int i = 0; i < FakePool::kN; ++i) p.w[i].id = i;
     for (int i = 0; i < inPool; ++i) p.stack[p.top++] = p.made++;
 }
-// After a pass: every wrapper in exactly one place, none held here (unless the pass stopped holding), each reset allocator back.
 const char* FakeBooks(const FakePool& p, int abandoned, int lost)
 {
     int inPool = 0, heldHere = 0, kept = 0;
@@ -1256,11 +1240,9 @@ const char* FakeBooks(const FakePool& p, int abandoned, int lost)
 
 const char* CmdPregrowSelfTest()
 {
-    // Arithmetic
     if (ListsFor(1) != 1 || ListsFor(2) != 17 || ListsFor(3) != 33) return "list count per group";
     if (BatchFor(374, 2) != 22 || BatchFor(0, 2) != 1 || BatchFor(100000, 1) != kMax) return "batch size";
     if (BatchFor(0x7FFFFFFF, 2) != kMax) return "batch size near the integer limit";
-    // Gates
     Facts ok;
     ok.amd = ok.dedicated = ok.translate = ok.fadeHook = ok.engineLive = true;
     ok.budgetMB = 15400; ok.usedMB = 2000; ok.ramFreeMB = 20000; ok.commitRoomMB = 40000;
@@ -1275,7 +1257,6 @@ const char* CmdPregrowSelfTest()
     f = ok; f.usedMB = f.budgetMB - kFloorVramHeadMB + 1; if (!OpeningGate(f)) return "low video memory headroom passes";
     f = ok; f.ramFreeMB = kFloorRamMB - 1; if (!OpeningGate(f)) return "low RAM passes";
     f = ok; f.commitRoomMB = kFloorCommitMB - 1; if (!OpeningGate(f)) return "low commit passes";
-    // The start behind the first loading screen (pregrow106).
     if (StartRule(true, false, false) != kStartWait) return "start: the logos / menu do not wait";
     if (StartRule(true, true, false) != kStartGo) return "start: the loading screen does not start it";
     if (StartRule(false, false, false) != kStartGo) return "start: no frame hook does not start at once (as before)";
@@ -1283,7 +1264,6 @@ const char* CmdPregrowSelfTest()
         return "start: runs after the first fade";
     if (!LoadingMode(true, 1) || LoadingMode(true, 0) || LoadingMode(true, 2) || LoadingMode(false, 1)) return "start: loading mode";
     {
-        // The frame hook with a fake freeze state: reads only while the pass waits, latches the loading mode.
         static int32_t s_named = 1, s_mode = 0, s_reads = 0;
         const auto fake = [](int32_t* named, int32_t* mode) { ++s_reads; *named = s_named; *mode = s_mode; return true; };
         auto* const realRead = g_readFreeze;
@@ -1291,22 +1271,22 @@ const char* CmdPregrowSelfTest()
         g_readFreeze = fake;
         g_frameSeen = 0; g_waitLoading = 0; g_loadingSeen = 0;
         const char* bad = nullptr;
-        s_mode = 1;  // a loading screen while nobody waits: not read, not latched
+        s_mode = 1;
         CmdMemPregrowFrame();
         if (!g_frameSeen.load()) bad = "start: the frame hook is not seen";
         else if (s_reads || g_loadingSeen.load()) bad = "start: the freeze state read while not waiting";
         if (!bad) {
-            g_waitLoading = 1; s_mode = 0; s_named = 1;  // logos / main menu (named freeze, mode 0)
+            g_waitLoading = 1; s_mode = 0; s_named = 1;
             CmdMemPregrowFrame(); CmdMemPregrowFrame();
             if (g_loadingSeen.load() || s_reads != 2) bad = "start: the menu counts as a loading screen";
         }
         if (!bad) {
-            s_mode = 1;  // the first load from the main menu: the menu's named freeze still on, mode 1
+            s_mode = 1;
             CmdMemPregrowFrame();
             if (!g_loadingSeen.load()) bad = "start: the first load from the main menu not seen";
         }
         if (!bad) {
-            s_mode = 0;  // latched: no more reads, still seen
+            s_mode = 0;
             CmdMemPregrowFrame();
             if (!g_loadingSeen.load() || s_reads != 3) bad = "start: the loading screen not latched";
         }
@@ -1315,17 +1295,14 @@ const char* CmdPregrowSelfTest()
         if (bad) return bad;
     }
     {
-        // MaxTickRateHook calls CmdMemPregrowFrame (a lost call line would send every launch to the old start): its code holds a
-        // direct call to it.
         const uint8_t* const h = static_cast<const uint8_t*>(NpcPacingMaxTickHookCode());
         const uint8_t* const target = reinterpret_cast<const uint8_t*>(&CmdMemPregrowFrame);
         bool found = false;
         for (int i = 0; h && i + 5 <= 0x4000 && !found; ++i)
-            if (h[i] == 0xE8 && h + i + 5 + *reinterpret_cast<const int32_t*>(h + i + 1) == target) found = true;
+            if (h[i] == 0xE8 && util::ReadRel32(h + i + 1) == target) found = true;
         if (!found) return "start: MaxTickRateHook does not call CmdMemPregrowFrame";
     }
     {
-        // The wait on a fake clock: the frame hook, the loading screen, the world, the gates.
         struct FW {
             ULONGLONG t = 0, hookAt = 0, loadingAt = ~0ull, worldAt = ~0ull, gatesAt = 0, fgAt = 0;
             bool waiting = false, polledNotWaiting = false;
@@ -1347,24 +1324,16 @@ const char* CmdPregrowSelfTest()
             return WaitCore(e, 20000, o);
         };
         WaitOut o;
-        // the logos and menu for 30 s, then the loading screen: go, the waiting flag on only meanwhile
         if (run(0, 30000, ~0ull, 0, o) != kWaitGo || w.t < 30000 || w.t > 30020 || w.waiting || w.setOn != 1 || w.setOff != 1 || w.polledNotWaiting)
             return "wait: the loading screen does not start it, or the waiting flag is wrong";
-        // a slow start: the frame hook only after 8 s (under the bound): it still waits for the loading screen
         if (run(8000, 30000, ~0ull, 0, o) != kWaitGo || o.hookMs < 8000 || w.t < 30000) return "wait: a late frame hook falls back";
-        // no frame hook within the bound: the old start, the waiting flag never set
         if (run(~0ull, 30000, ~0ull, 0, o) != kWaitGoNoHook || w.t < 20000 || w.t > 20020 || w.setOn) return "wait: no frame hook";
-        // the world before the frame hook, before the loading screen, before the gates open: off, the flag cleared
         if (run(~0ull, ~0ull, 5000, 0, o) != kWaitOffWorld || w.setOn) return "wait: world up before the frame hook";
         if (run(0, ~0ull, 12000, 0, o) != kWaitOffWorld || w.waiting || w.setOff != 1) return "wait: world up with no loading screen";
         if (run(0, 3000, 9000, ~0ull, o) != kWaitOffGates || !o.why || w.waiting) return "wait: world up while the gates are closed";
-        // the gates closed for 2 s on the loading screen, then open: go after them
         if (run(0, 3000, ~0ull, 5000, o) != kWaitGo || w.t < 5000 || o.gatesMs < 1950) return "wait: the gates are not waited for";
-        // S-060: frame generation still on when the loading screen is seen: go only once it is off (its configure returned)
         if (run(0, 3000, ~0ull, 0, o, 3500) != kWaitGo || w.t < 3500 || w.t > 3510 || o.fgMs < 490) return "wait: frame generation on is not waited for";
-        // frame generation on until the world: off, nothing done
         if (run(0, 3000, 9000, 0, o, ~0ull) != kWaitOffFrameGen || w.t < 9000 || w.waiting) return "wait: world up while frame generation is on";
-        // no frame generation (quiet from the start): no wait at all
         if (run(0, 3000, ~0ull, 0, o, 0) != kWaitGo || o.fgMs != 0) return "wait: quiet frame generation waited for";
     }
     if (SizeFor(ok, 1, 1.9, 0.0) != kAutoN) return "automatic size on a good PC";
@@ -1380,7 +1349,6 @@ const char* CmdPregrowSelfTest()
     f = ok; f.ramFreeMB = kStopRamMB - 1; if (MemoryOk(f)) return "memory check misses RAM";
     if (CostGate(0.3, 2.0) || !CostGate(0.3, kCostMaxMB) || !CostGate(0.0, 0.01)) return "cost limits";
 
-    // The give-back's decisions, as seconds of a session.
     {
         GiveBackFacts full;
         full.armed = full.engineLive = full.deviceOld = true;
@@ -1389,67 +1357,52 @@ const char* CmdPregrowSelfTest()
         roomy.usedMB = 11000;
         const auto seconds = [](GiveBackState& s, const GiveBackFacts& g, int n) { int fired = 0; for (int i = 0; i < n; ++i) fired += GiveBackStep(s, g) ? 1 : 0; return fired; };
         GiveBackState s;
-        // No pass grew anything: never, however full, and the pressure before arming doesn't count.
         GiveBackFacts g = full; g.armed = false;
         if (seconds(s, g, 100)) return "give-back without a pass";
         if (s.done || s.under) return "give-back: pressure before arming counted";
-        // A blip does not fire: 2 s under, 1 s over the line, 2 s under.
         if (seconds(s, full, 2) || seconds(s, roomy, 1) || seconds(s, full, 2)) return "give-back fired on a blip";
-        // The third second in a row does.
         if (seconds(s, full, 1) != 1 || !s.done) return "give-back did not fire after 3 s under the line";
-        // Latched: further pressure, a later regrowth with the card full or not: never again.
         if (seconds(s, full, 1000) || seconds(s, roomy, 10) || seconds(s, full, 1000)) return "give-back ran twice";
-        // The engine quiet (a quit, a minimised game) or a young device: it waits, unlatched, and goes as soon as both are fine.
-        s = GiveBackState{};
-        g = full; g.engineLive = false;
+        s = GiveBackState{}; g = full; g.engineLive = false;
         if (seconds(s, g, 20) || s.done) return "give-back ran with the engine quiet";
         g = full; g.deviceOld = false;
         if (seconds(s, g, 20) || s.done) return "give-back ran on a young device";
         if (seconds(s, full, 1) != 1) return "give-back did not go when the engine came back";
-        // An exception in a trim pass: never, latched. Key at 0: never. An unknown budget is not a full card.
-        s = GiveBackState{};
-        g = full; g.trimFailed = true;
+        s = GiveBackState{}; g = full; g.trimFailed = true;
         if (seconds(s, g, 10) || !s.done) return "give-back after an exception in the trim";
-        s = GiveBackState{};
-        g = full; g.headroomMB = 0;
+        s = GiveBackState{}; g = full; g.headroomMB = 0;
         if (seconds(s, g, 10) || s.done) return "give-back with the key at 0";
         g = full; g.budgetMB = 0;
         if (seconds(s, g, 10) || s.done) return "give-back on an unknown budget";
-        // What it keeps.
         GiveBackPlan pl = PlanGiveBack(300, 40, 120);
         if (pl.keepTotal != 136 || pl.keepFree != 96 || pl.surplus != 164) return "give-back keeps the wrong number";
-        pl = PlanGiveBack(300, 64, 264);  // the session has really used them: 297 kept, 3 is not worth it
+        pl = PlanGiveBack(300, 64, 264);
         if (pl.surplus != 0) return "give-back of a tiny surplus";
         pl = PlanGiveBack(300, 0, 400);
         if (pl.surplus != 0) return "give-back under the session's peak";
-        pl = PlanGiveBack(300, 10, 20);  // a session that has hardly started keeps the floor
+        pl = PlanGiveBack(300, 10, 20);
         if (pl.keepTotal != kKeepFloor || pl.keepFree != kKeepFloor - 10 || pl.surplus != 300 - kKeepFloor) return "give-back under the floor";
-        pl = PlanGiveBack(30, 50, 60);   // a racing read: more out than exist
+        pl = PlanGiveBack(30, 50, 60);
         if (pl.surplus != 0 || pl.keepFree < 0) return "give-back on a racing read";
     }
 
     static FakePool p;
-    int abandoned;
     const char* why;
-    // Normal: the pool grows to the target, every wrapper recorded once, back once, reserve last; never over the DRED rule.
     for (int inPool : {0, 30, 100, 250}) {
         FakeInit(p, inPool);
         PlanResult r;
-        const Ops o = kFakeOps(p);
-        RunPlan(o, 260, 17, 22, r);
+        RunPlan(MakeFakeOps(p), 260, 17, 22, r);
         if (p.fail) return p.fail;
         if ((why = FakeBooks(p, 0, 0)) != nullptr) return why;
         if (r.stop || r.grown != 260 || p.made != 260 || r.lists != 260 * 17) return "normal pass: wrong counts";
         for (int i = 0; i < p.made; ++i) if (p.w[i].lists != 17) return "normal pass: a wrapper not grown exactly once";
         if (p.maxListsSinceReset > 22 * 17) return "lists over the DRED batch";
     }
-    // Behind the loading screen: the first batch of 22, later ones of 3; the same result.
     for (int inPool : {0, 30, 100, 250}) {
         FakeInit(p, inPool);
         PlanResult r;
-        const Ops o = kFakeOps(p);
         const int checks0 = p.checks;
-        RunPlan(o, 260, 17, 22, r, 3);
+        RunPlan(MakeFakeOps(p), 260, 17, 22, r, 3);
         if (p.fail) return p.fail;
         if ((why = FakeBooks(p, 0, 0)) != nullptr) return why;
         if (r.stop || r.grown != 260 || p.made != 260 || r.lists != 260 * 17) return "later batches: wrong counts";
@@ -1457,51 +1410,41 @@ const char* CmdPregrowSelfTest()
         if (p.maxListsSinceReset > 22 * 17) return "later batches: lists over the DRED batch";
         if (p.checks - checks0 < 60) return "later batches: the fade is not checked per batch";
     }
-    // Pool already over the target: the extra ones are not grown, not lost.
-    FakeInit(p, 300);
     {
+        FakeInit(p, 300);
         PlanResult r;
-        const Ops o = kFakeOps(p);
-        RunPlan(o, 260, 17, 22, r);
+        RunPlan(MakeFakeOps(p), 260, 17, 22, r);
         if (p.fail) return p.fail;
         if ((why = FakeBooks(p, 0, 0)) != nullptr) return why;
         if (r.grown != 260 || p.top != 300) return "pool over the target";
     }
-    // Small target: reserve scales.
-    FakeInit(p, 10);
     {
+        FakeInit(p, 10);
         PlanResult r;
-        const Ops o = kFakeOps(p);
-        RunPlan(o, 40, 17, 22, r);
+        RunPlan(MakeFakeOps(p), 40, 17, 22, r);
         if (p.fail) return p.fail;
         if ((why = FakeBooks(p, 0, 0)) != nullptr) return why;
         if (r.grown != 40) return "small target";
     }
-    // The engine obtains and returns all the while: nothing lost, no wrapper in two places, growth stops at the target.
-    FakeInit(p, 100);
     {
+        FakeInit(p, 100);
         p.engineEvery = 7;
         PlanResult r;
-        const Ops o = kFakeOps(p);
-        RunPlan(o, 260, 17, 22, r);
+        RunPlan(MakeFakeOps(p), 260, 17, 22, r);
         if (p.fail) return p.fail;
         if (r.grown != 260) return "engine running: growth not at the target";
         while (p.engineN) { const int id = p.engineHeld[--p.engineN]; p.w[id].where = 0; p.stack[p.top++] = id; }
         if ((why = FakeBooks(p, 0, 0)) != nullptr) return why;
     }
-    // A record fails mid-batch: the rest back, stop, no more growth.
-    FakeInit(p, 100);
     {
+        FakeInit(p, 100);
         p.recordFailAt = 30;
         PlanResult r;
-        const Ops o = kFakeOps(p);
-        RunPlan(o, 260, 17, 22, r);
+        RunPlan(MakeFakeOps(p), 260, 17, 22, r);
         if (p.fail) return p.fail;
         if (r.stop != kStopFailed || r.hr != E_FAIL || r.grown != 30) return "a failed record does not stop the pass";
         if ((why = FakeBooks(p, 0, 0)) != nullptr) return why;
     }
-    // S-060: a wait for frame generation before an allocator ends with the world up (or the device gone): a stop, not a failure;
-    // nothing recorded on it, the rest back.
     {
         int code = 0;
         if (IsStopHr(S_OK, &code) || IsStopHr(E_FAIL, &code) || IsStopHr(DXGI_ERROR_DEVICE_REMOVED, &code) || IsStopHr(E_ABORT, &code) ||
@@ -1513,70 +1456,59 @@ const char* CmdPregrowSelfTest()
         p.recordStopAt = at;
         p.recordStopReason = kStopWorld;
         PlanResult r;
-        const Ops o = kFakeOps(p);
-        RunPlan(o, 260, 17, 22, r, 3);
+        RunPlan(MakeFakeOps(p), 260, 17, 22, r, 3);
         if (p.fail) return p.fail;
         if (r.stop != kStopWorld || r.hr != S_OK || r.grown != at) return "a stop from the frame generation wait is not a clean stop";
         if ((why = FakeBooks(p, 0, 0)) != nullptr) return why;
     }
-    // An allocator's Reset fails: that wrapper stays off the pool (the engine's release would make it a fatal), the rest back.
-    FakeInit(p, 100);
     {
+        FakeInit(p, 100);
         p.resetFailAt = 25;
         PlanResult r;
-        const Ops o = kFakeOps(p);
-        RunPlan(o, 260, 17, 22, r);
+        RunPlan(MakeFakeOps(p), 260, 17, 22, r);
         if (p.fail) return p.fail;
         if (r.stop != kStopFailed || r.lost != 1) return "a failed Reset does not stop the pass";
         if ((why = FakeBooks(p, 0, 1)) != nullptr) return why;
     }
-    // The memory floor or the world, at each possible check: everything back, grown ones on top.
     for (const int reason : {static_cast<int>(kStopMemory), static_cast<int>(kStopWorld)})
         for (int at = 0; at < 14; ++at) {
             FakeInit(p, 100);
             p.stopAtCheck = at;
             p.stopReason = reason;
             PlanResult r;
-            const Ops o = kFakeOps(p);
-            RunPlan(o, 260, 17, 22, r);
+            RunPlan(MakeFakeOps(p), 260, 17, 22, r);
             if (p.fail) return p.fail;
             if (at == 0 && r.grown != 0) return "stopped at the first check, still grew";
             if ((why = FakeBooks(p, 0, 0)) != nullptr) return why;
         }
-    // The engine goes quiet (a quit) at each possible check: the pool is never touched again, held wrappers stay here.
     for (int at = 0; at < 14; ++at) {
         FakeInit(p, 100);
         p.stopAtCheck = at;
         p.stopReason = kStopQuit;
         PlanResult r;
-        const Ops o = kFakeOps(p);
-        RunPlan(o, 260, 17, 22, r);
+        RunPlan(MakeFakeOps(p), 260, 17, 22, r);
         if (p.fail) return p.fail;
-        abandoned = r.abandoned;
-        if ((why = FakeBooks(p, abandoned, 0)) != nullptr) return why;
+        if ((why = FakeBooks(p, r.abandoned, 0)) != nullptr) return why;
     }
-    // The engine's obtain returns nothing: no crash, what there is gets grown.
-    FakeInit(p, 50);
     {
+        FakeInit(p, 50);
         p.nullAfter = 60;
         PlanResult r;
-        const Ops o = kFakeOps(p);
-        RunPlan(o, 260, 17, 22, r);
+        RunPlan(MakeFakeOps(p), 260, 17, 22, r);
         if (p.fail) return p.fail;
         if (!r.obtainNull || p.made != 60 || r.grown != 60) return "null obtain";
         if ((why = FakeBooks(p, 0, 0)) != nullptr) return why;
     }
-    // Stopping without a pool: nothing to do, no crash.
-    FakeInit(p, 0);
     {
+        FakeInit(p, 0);
         p.nullAfter = 0;
         PlanResult r;
-        const Ops o = kFakeOps(p);
-        RunPlan(o, 260, 17, 22, r);
+        RunPlan(MakeFakeOps(p), 260, 17, 22, r);
         if (p.fail) return p.fail;
         if (r.grown != 0) return "no pool and no obtain";
     }
     return nullptr;
 }
+#endif  // OPF_SELFTEST
 
 }  // namespace opf

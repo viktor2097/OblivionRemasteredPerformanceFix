@@ -47,8 +47,7 @@
 // the on-screen button prompts): with keyboard and mouse the game's value is returned untouched, bit for bit.
 // Other horses, NPC riders, the player on foot (another class), the stick released (no acceleration): the game's value.
 // Off (HorseTurnDeadBand=0, live): the game's value, bit for bit.
-#include "common.h"
-#include "../core/rollback_safe.h"
+#include "guard_common.h"
 
 #include <atomic>
 #include <cmath>
@@ -58,6 +57,10 @@
 
 namespace opf {
 namespace {
+
+using guard::kArrayNum;
+using guard::kItemDead;
+using guard::kObjFlags;
 
 // ---- patterns (build 19115871) ----
 // UCharacterMovementComponent::PhysicsRotation (head): test byte [rcx+flags],0Ch; ...; call [rax+HasValidData]; ...;
@@ -99,10 +102,6 @@ constexpr size_t kAivStoreXY = 3, kAivStoreZ = 0xB;
 constexpr char kPlayerControllerClass[] = "PlayerController";
 constexpr char kInputSubsystemClass[] = "CommonInputSubsystem";
 constexpr char kInputTypeName[] = "CurrentInputType";  // UCommonInputSubsystem's ECommonInputType (1 = Gamepad)
-// GUObjectArray: chunks +0x10, NumElements +0x24, FUObjectItem 24 bytes {Object, Flags, ...}; UObjectBase flags +0x8
-// (as guards/stuck_effect_look.cpp)
-constexpr size_t kArrayChunks = 0x10, kArrayNum = 0x24, kItemSize = 24, kItemFlags = 8, kObjFlags = 8;
-constexpr int32_t kItemDead = (1 << 21) | (1 << 28) | (1 << 29);
 constexpr uint32_t kClassDefaultObject = 0x10;
 constexpr double kRawTolerance = 0.05;     // degrees: the raw input's direction agrees with the game's target (float maths there)
 constexpr double kTrustSeconds = 0.15;     // the raw input counts for this long after it last agreed (or fitted)
@@ -130,7 +129,7 @@ struct State {
     // controller class verdicts: (class | verdict) packed in one word, verdict 1 PlayerController, 2 other; a reader sees a
     // class and its own verdict together or nothing (the hook runs on the game thread, but this holds on any thread)
     std::atomic<uintptr_t> verdicts[8] = {};
-    std::atomic<int> vnext{0};
+    std::atomic<uint32_t> vnext{0};
     std::atomic<int> lastBadIni{0};  // the last out-of-range HorseTurnDeadBand value logged
     // the player's horse (game thread)
     HorseTurnTrack track{};
@@ -148,12 +147,7 @@ bool Fail(const char* why)
     return false;
 }
 
-int64_t Now()
-{
-    LARGE_INTEGER t;
-    QueryPerformanceCounter(&t);
-    return t.QuadPart;
-}
+int64_t Now() { return static_cast<int64_t>(util::NowTicks()); }
 
 // (-180, 180]; exact (no rounding) when x is already in range. Bounded for any input: std::remainder is exact, and for
 // |x| <= 720 (Sterbenz) it gives the same bits as subtracting 360 in a loop did (the self-test compares the two).
@@ -167,46 +161,11 @@ double Wrap180(double x)
     return r;
 }
 
-bool ObjectNameIs(const uint8_t* pool, const void* obj, const char* want)
-{
-    const uint32_t index = *reinterpret_cast<const uint32_t*>(static_cast<const uint8_t*>(obj) + 0x18);
-    const uint32_t number = *reinterpret_cast<const uint32_t*>(static_cast<const uint8_t*>(obj) + 0x1C);
-    const uint8_t* const block = *reinterpret_cast<const uint8_t* const*>(pool + 16 + (index >> 16) * 8);
-    if (!block || number != 0) return false;
-    const uint8_t* const e = block + (index & 0xFFFF) * 2;
-    const uint16_t hdr = *reinterpret_cast<const uint16_t*>(e);
-    const size_t n = hdr >> 6;
-    if (n != strlen(want) || (hdr & 1)) return false;
-    return memcmp(e + 2, want, n) == 0;
-}
-
 // 1 = the controller's class is (a subclass of) PlayerController, 2 = not, 0 = not known yet (no name pool)
 int ControllerVerdict(const void* ctl)
 {
-    const uint8_t* const pool = s.pool.load(std::memory_order_acquire);
-    if (!pool) return 0;
-    const void* const cls = *reinterpret_cast<void* const*>(static_cast<const uint8_t*>(ctl) + 0x10);
-    const uintptr_t key = reinterpret_cast<uintptr_t>(cls);
-    const bool cacheable = key != 0 && (key & 3) == 0;  // a UClass is 8-byte aligned: the low two bits carry the verdict
-    if (cacheable)
-        for (int i = 0; i < 8; ++i) {
-            const uintptr_t e = s.verdicts[i].load(std::memory_order_acquire);
-            if ((e & ~uintptr_t{3}) == key) return static_cast<int>(e & 3);
-        }
-    int v = 2;
-    const void* c = cls;
-    for (int depth = 0; c && depth < 24; ++depth) {
-        if (ObjectNameIs(pool, c, kPlayerControllerClass)) {
-            v = 1;
-            break;
-        }
-        c = *reinterpret_cast<void* const*>(static_cast<const uint8_t*>(c) + 0x40);  // UStruct::SuperStruct
-    }
-    if (cacheable) {
-        const int slot = s.vnext.fetch_add(1, std::memory_order_relaxed) & 7;
-        s.verdicts[slot].store(key | static_cast<uintptr_t>(v), std::memory_order_release);
-    }
-    return v;
+    return guard::PoolClassVerdictCached(s.pool.load(std::memory_order_acquire), ue::ClassOf(ctl), kPlayerControllerClass,
+                                         s.verdicts, 7, s.vnext, 24);
 }
 
 // The player's horse: its character's controller is a PlayerController; then whether it is pushed and the yaw of the raw
@@ -246,42 +205,16 @@ bool GamepadMode()
     }
 }
 
-bool ClassChainHas(const uint8_t* pool, const void* obj, const char* name)
-{
-    const void* c = *reinterpret_cast<void* const*>(static_cast<const uint8_t*>(obj) + 0x10);
-    for (int depth = 0; c && depth < 24; ++depth) {
-        if (ObjectNameIs(pool, c, name)) return true;
-        c = *reinterpret_cast<void* const*>(static_cast<const uint8_t*>(c) + 0x40);
-    }
-    return false;
-}
-
-// The FUObjectItem's object and flags at an index (false = none / unreadable)
 bool ItemAt(int32_t index, uint8_t** obj, int32_t* flags)
 {
-    __try {
-        const int32_t num = *reinterpret_cast<const int32_t*>(s.objArray + kArrayNum);
-        uint8_t* const* const chunks = *reinterpret_cast<uint8_t* const* const*>(s.objArray + kArrayChunks);
-        if (index < 0 || index >= num || !chunks) return false;
-        const uint8_t* const chunk = chunks[index >> 16];
-        if (!chunk) return false;
-        const uint8_t* const item = chunk + kItemSize * (index & 0xFFFF);
-        *obj = *reinterpret_cast<uint8_t* const*>(item);
-        *flags = *reinterpret_cast<const int32_t*>(item + kItemFlags);
-        return true;
-    } __except (EXCEPTION_EXECUTE_HANDLER) {
-        return false;
-    }
+    return guard::ReadObjectItem(s.objArray, index, obj, flags);
 }
 
 bool IsLiveInputSubsystem(const uint8_t* pool, const uint8_t* o)
 {
-    __try {
-        return (*reinterpret_cast<const uint32_t*>(o + kObjFlags) & kClassDefaultObject) == 0 &&
-               ClassChainHas(pool, o, kInputSubsystemClass);
-    } __except (EXCEPTION_EXECUTE_HANDLER) {
-        return false;
-    }
+    uint32_t flags = 0;
+    return util::SafeReadAt(o, static_cast<ptrdiff_t>(kObjFlags), flags) && (flags & kClassDefaultObject) == 0 &&
+           guard::PoolClassChainHas(pool, o, kInputSubsystemClass, 24);
 }
 
 // Monitor thread: the live (non-default) CommonInputSubsystem in GUObjectArray, or nullptr; one pass over the array.
@@ -657,6 +590,7 @@ void LogHorseTurnDeadBandStats()
         static_cast<unsigned long long>(s.partial.load()), static_cast<unsigned long long>(s.unknown.load()));
 }
 
+#ifdef OPF_SELFTEST
 bool HorseTurnInstalledInfo(void*** slot, void** hook)
 {
     if (!s.installed) return false;
@@ -664,6 +598,7 @@ bool HorseTurnInstalledInfo(void*** slot, void** hook)
     *hook = reinterpret_cast<void*>(&Hook);
     return true;
 }
+#endif
 
 // The ini's value as read; config.cpp turns a value outside 0-10 into 0 (off). One line per new such value.
 void NoteHorseTurnDeadBandIni(int read)
@@ -676,6 +611,7 @@ void NoteHorseTurnDeadBandIni(int read)
     Log("[horseturn] HorseTurnDeadBand=%d is outside 0-10 (degrees): taken as 0, the game's turning", read);
 }
 
+#ifdef OPF_SELFTEST
 // ---- self-test only: the real hook on fake objects ----
 namespace {
 struct TestSaved {
@@ -685,7 +621,7 @@ struct TestSaved {
     const uint8_t* pool;
     const uint8_t* input;
     uintptr_t verdicts[8];
-    int vnext;
+    uint32_t vnext;
     HorseTurnTrack track;
     const void* trackCmc;
     int64_t freq;
@@ -722,9 +658,7 @@ void* HorseTurnTestBegin(const HorseTurnTestRig& rig)
     for (auto& e : s.verdicts) e.store(0);
     s.track = {};
     s.trackCmc = nullptr;
-    LARGE_INTEGER f;
-    QueryPerformanceFrequency(&f);
-    s.freq = f.QuadPart;
+    s.freq = static_cast<int64_t>(util::QpcFreq());
     return reinterpret_cast<void*>(&Hook);
 }
 
@@ -758,6 +692,7 @@ void HorseTurnTestEnd()
     s.notPad.store(v.notPad);
     g_testActive = false;
 }
+#endif  // OPF_SELFTEST
 
 
 }  // namespace opf

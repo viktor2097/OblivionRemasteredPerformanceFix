@@ -46,7 +46,9 @@
 // Needs UploadMemoryKeep (its per-frame clean-up counter; and UploadPagePreGrow's probe, installed with either key, for the "no
 // page made" time): without UploadMemoryKeep neither key installs the probe and the repeat stops after the first frame.
 #include "common.h"
-#include "../core/rollback_safe.h"
+#include "pattern.h"
+#include "rollback_safe.h"
+#include "util.h"
 
 #include <atomic>
 #include <cstring>
@@ -73,10 +75,12 @@ std::atomic<uint64_t> s_extra{0}, s_maxInFrame{0}, s_framesDrained{0};
 // UploadPageScreenRelease (RHI thread state below, written only inside the fast allocator's lock)
 std::atomic<bool> g_screenOn{false};
 std::atomic<uint32_t> g_screenCapUs{24000};
-uint64_t g_firstQpc = 0, g_prevQpc = 0, g_estUs = 8000, g_qpf = 0;
+uint64_t g_firstQpc = 0, g_prevQpc = 0, g_estUs = 8000;
 bool g_prevScreen = false;  // the repeat that just ran was the screen rule's (else LoadPeakDrain's)
 std::atomic<uint64_t> s_screenExtra{0}, s_screenFrames{0}, s_screenMaxUs{0}, s_screenUs{0}, s_drainUs{0};
+#ifdef OPF_SELFTEST
 uint8_t* g_stub = nullptr;
+#endif
 
 bool Fail(const char* why)
 {
@@ -103,21 +107,15 @@ bool UploadPageScreenReleaseDecide(bool on, int loading, uint64_t sinceCreateMs,
 // RHI thread, from the stub after each page release (inside the fast allocator's lock).
 extern "C" bool LoadPeakDrainRepeat()
 {
-    if (!g_qpf) {
-        LARGE_INTEGER f;
-        QueryPerformanceFrequency(&f);
-        g_qpf = static_cast<uint64_t>(f.QuadPart);
-    }
-    LARGE_INTEGER c;
-    QueryPerformanceCounter(&c);
-    const uint64_t now = static_cast<uint64_t>(c.QuadPart);
+    const uint64_t qpf = util::QpcFreq();
+    const uint64_t now = util::NowTicks();
     const uint32_t frame = UploadCleanupFrames();
     const bool newFrame = g_frame.exchange(frame, std::memory_order_relaxed) != frame;
     if (newFrame) {
         g_inFrame.store(0, std::memory_order_relaxed);
         g_firstQpc = now;  // the game's own release of this frame is done: the extra time counts from here
     } else {
-        g_estUs = (now - g_prevQpc) * 1000000 / g_qpf;  // the last repeat (scan + release): the next one's estimate
+        g_estUs = (now - g_prevQpc) * 1000000 / qpf;  // the last repeat (scan + release): the next one's estimate
     }
     g_prevQpc = now;
     const uint32_t already = g_inFrame.load(std::memory_order_relaxed);
@@ -125,8 +123,8 @@ extern "C" bool LoadPeakDrainRepeat()
     bool screen = false;
     if (!more && g_screenOn.load(std::memory_order_relaxed)) {
         const uint64_t created = UploadPageLastCreateQpc();
-        const uint64_t sinceCreateMs = !created ? ~0ull : now > created ? (now - created) * 1000 / g_qpf : 0;
-        const uint64_t spentUs = (now - g_firstQpc) * 1000000 / g_qpf;
+        const uint64_t sinceCreateMs = !created ? ~0ull : now > created ? (now - created) * 1000 / qpf : 0;
+        const uint64_t spentUs = (now - g_firstQpc) * 1000000 / qpf;
         screen = more = UploadPageScreenReleaseDecide(true, LoadingScreenNow(), sinceCreateMs, spentUs, g_estUs,
                                                       g_screenCapUs.load(std::memory_order_relaxed));
         if (!newFrame && spentUs > s_screenMaxUs.load(std::memory_order_relaxed)) s_screenMaxUs.store(spentUs, std::memory_order_relaxed);
@@ -186,8 +184,7 @@ bool InstallLoadPeakDrain(bool beforeGameCode)
     if (!beforeGameCode) return Fail("only installed while the game starts");
     uint8_t* const stub = AllocNearGame(96);
     if (!stub) return Fail("no free memory near the game's code");
-    const int64_t rel = stub - (g.call + 5);
-    if (rel != static_cast<int32_t>(rel)) {
+    if (!util::FitsRel32(g.call + 5, stub)) {
         FreeOwnCode(stub);
         return Fail("the stub is out of reach");
     }
@@ -206,8 +203,7 @@ bool InstallLoadPeakDrain(bool beforeGameCode)
     };
     constexpr size_t kSlots = 40;
     auto put = [&](size_t at, size_t end, size_t slot) {
-        const int32_t d = static_cast<int32_t>(static_cast<int64_t>(kSlots + slot) - static_cast<int64_t>(end));
-        memcpy(s + at, &d, 4);
+        util::WriteUnaligned<int32_t>(s + at, static_cast<int32_t>(static_cast<int64_t>(kSlots + slot) - static_cast<int64_t>(end)));
     };
     put(6, 10, 0);
     put(12, 16, 8);
@@ -218,13 +214,14 @@ bool InstallLoadPeakDrain(bool beforeGameCode)
     memcpy(stub + kSlots, slots, sizeof slots);
     if (!rollback::SealExecMemoryOrFree(stub, 96, "loaddrain")) return Fail("could not make the stub executable");
     uint8_t patch[5] = {0xE8, 0, 0, 0, 0};
-    const int32_t rel32 = static_cast<int32_t>(rel);
-    memcpy(patch + 1, &rel32, 4);
+    util::WriteUnaligned<int32_t>(patch + 1, static_cast<int32_t>(stub - (g.call + 5)));
     const rollback::PatchSite site = rollback::PatchSite::MakeCode(g.call, patch, sizeof patch);
     const rollback::RollbackOutcome ro = rollback::ApplyPatchTransaction(
         std::span<const rollback::PatchSite>(&site, 1), stub, {}, /*liveExposed=*/!beforeGameCode, "loaddrain");
     if (!ro.applied) return Fail("could not patch the call");
+#ifdef OPF_SELFTEST
     g_stub = stub;
+#endif
     g_installed = true;
     const GameModule& gm = Game();
     Log("[loaddrain] installed: the fast allocator's page release exe+0x%X repeats to its guard exe+0x%X behind loading screens near "
@@ -233,12 +230,14 @@ bool InstallLoadPeakDrain(bool beforeGameCode)
     return true;
 }
 
+#ifdef OPF_SELFTEST
 bool LoadPeakDrainTestPatched()
 {
     if (!g_installed) return false;
     return g.call[0] == 0xE8 && RipTarget(g.call, 1, 5) == g_stub && *reinterpret_cast<void**>(g_stub + 40) == g.del &&
            *reinterpret_cast<void**>(g_stub + 56) == g.guard;
 }
+#endif
 
 void SetLoadPeakDrainPages(int pages) { g_pages.store(pages, std::memory_order_relaxed); }
 

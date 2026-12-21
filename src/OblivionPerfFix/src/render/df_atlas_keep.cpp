@@ -37,6 +37,7 @@
 // Install: entry detour (an aligned 5-byte jump; the 5-byte mov [rsp+20h],rbx moved into the trampoline), start-up when the
 // key is != 0, then live: 1 keep, 0 / 2 the game's way (still logged).
 #include "common.h"
+#include "render_common.h"
 #include "rollback_safe.h"
 
 #include <atomic>
@@ -100,20 +101,9 @@ std::atomic<int32_t> s_lastKeptZ{0}, s_lastKeptGameZ{0};
 std::atomic<int32_t> s_peakZ{0};
 uint64_t s_logged = 0;
 
-uint64_t NowUs()
-{
-    static const uint64_t freq = [] { LARGE_INTEGER f; QueryPerformanceFrequency(&f); return static_cast<uint64_t>(f.QuadPart); }();
-    LARGE_INTEGER c;
-    QueryPerformanceCounter(&c);
-    return QpcToMicroseconds(static_cast<uint64_t>(c.QuadPart), freq);
-}
-
 int32_t CvarInt(uint8_t* const* slot, int32_t fallback)
 {
-    if (!slot || !*slot) return fallback;
-    int32_t v;
-    memcpy(&v, *slot + 4, 4);
-    return v;
+    return (slot && *slot) ? render::Rd<int32_t>(*slot, 4) : fallback;
 }
 
 bool IsPow2(int32_t v) { return v > 0 && (v & (v - 1)) == 0; }
@@ -164,51 +154,37 @@ namespace {
 void* Hook(uint8_t* self, void* graphBuilder, void* shaderMap)
 {
     s_calls.fetch_add(1, std::memory_order_relaxed);
-    void* const tex = self ? *reinterpret_cast<void**>(self + kTexture) : nullptr;
-    int32_t z0 = 0, dimX = 0, dimY = 0;
-    if (self) {
-        memcpy(&z0, self + kDimZ, 4);
-        memcpy(&dimX, self + kDimX, 4);
-        memcpy(&dimY, self + kDimY, 4);
-    }
+    void* const tex = self ? render::Rd<void*>(self, kTexture) : nullptr;
+    const int32_t z0 = self ? render::Rd<int32_t>(self, kDimZ) : 0;
+    const int32_t dimX = self ? render::Rd<int32_t>(self, kDimX) : 0;
+    const int32_t dimY = self ? render::Rd<int32_t>(self, kDimY) : 0;
     const int32_t xy = CvarInt(g.xyCvar, 0);
     if (tex && g_mode.load(std::memory_order_relaxed) == 1 && g.registerTexture && g.blockBricks) {
-        int32_t maxSize;
-        memcpy(&maxSize, self + kMaxSize, 4);
+        const int32_t maxSize = render::Rd<int32_t>(self, kMaxSize);
         const int32_t maxZ = CvarInt(g.maxZCvar, 0);
         const int32_t gameZ = DfAtlasGameZ(maxSize, *g.blockBricks, xy, maxZ);
         const uint8_t* const desc = (*reinterpret_cast<GetDescFn* const*>(tex))[2](tex);
-        int32_t descX = 0, descY = 0;
-        uint16_t depth = 0;
-        if (desc) {
-            memcpy(&descX, desc + kDescX, 4);
-            memcpy(&descY, desc + kDescY, 4);
-            memcpy(&depth, desc + kDescDepth, 2);
-        }
-        if (desc && DfAtlasKeepDecide(gameZ, z0, dimX, dimY, xy, maxZ, descX, descY, depth, CvarInt(g.everyCvar, 1))) {
+        if (desc && DfAtlasKeepDecide(gameZ, z0, dimX, dimY, xy, maxZ, render::Rd<int32_t>(desc, kDescX),
+                                      render::Rd<int32_t>(desc, kDescY), render::Rd<uint16_t>(desc, kDescDepth),
+                                      CvarInt(g.everyCvar, 1))) {
             s_keptFrames.fetch_add(1, std::memory_order_relaxed);
             if (s_lastKeptZ.exchange(z0) != z0 || s_lastKeptGameZ.exchange(gameZ) != gameZ)
-                LogLine("kept (the game would make it smaller)", z0, gameZ, xy, NowUs(), 0);
+                LogLine("kept (the game would make it smaller)", z0, gameZ, xy, util::NowUs(), 0);
             return g.registerTexture(graphBuilder, self + kTexture, 0);
         }
     }
-    const uint64_t t0 = NowUs();
+    const uint64_t t0 = util::NowUs();
     void* const r = g_original(self, graphBuilder, shaderMap);
-    const uint64_t us = NowUs() - t0;
-    void* const tex1 = self ? *reinterpret_cast<void**>(self + kTexture) : nullptr;
+    const uint64_t us = util::NowUs() - t0;
+    void* const tex1 = self ? render::Rd<void*>(self, kTexture) : nullptr;
     if (tex1 != tex) {
-        int32_t z1 = 0;
-        if (self) memcpy(&z1, self + kDimZ, 4);
+        const int32_t z1 = self ? render::Rd<int32_t>(self, kDimZ) : 0;
         s_resizes.fetch_add(1, std::memory_order_relaxed);
         if (tex && z1 > z0) s_grows.fetch_add(1, std::memory_order_relaxed);
         if (tex && z1 < z0) s_shrinks.fetch_add(1, std::memory_order_relaxed);
         s_resizeUs.fetch_add(us, std::memory_order_relaxed);
-        uint64_t cur = s_maxUs.load(std::memory_order_relaxed);
-        while (us > cur && !s_maxUs.compare_exchange_weak(cur, us)) {
-        }
-        int32_t pk = s_peakZ.load(std::memory_order_relaxed);
-        while (z1 > pk && !s_peakZ.compare_exchange_weak(pk, z1)) {
-        }
+        util::AtomicMax(s_maxUs, us);
+        util::AtomicMax(s_peakZ, z1);
         s_lastKeptZ.store(0, std::memory_order_relaxed);
         LogLine(!tex ? "first" : z1 > z0 ? "grow" : z1 < z0 ? "shrink" : "same size", z0, z1, xy, t0, us);
     }
@@ -224,26 +200,15 @@ bool Fail(const char* why)
 bool Detour(uint8_t* fn, void* hook, uint8_t* region, bool beforeGameCode, bool* canClearOrigOut)
 {
     if (canClearOrigOut) *canClearOrigOut = true;
-    if (memcmp(fn, kPrologue, sizeof kPrologue) != 0) {
+    uint8_t jmp[5]{};
+    if (memcmp(fn, kPrologue, sizeof kPrologue) != 0 || !render::BuildRelJmpBytes(fn, sizeof jmp, region + 32, jmp)) {
         FreeOwnCode(region);
         return false;
     }
-    const int64_t rel = (region + 32) - (fn + 5);
-    if (rel != static_cast<int32_t>(rel)) {
-        FreeOwnCode(region);
-        return false;
-    }
-    const uint8_t jmpAbs[6] = {0xFF, 0x25, 0, 0, 0, 0};
-    uint8_t* const resume = fn + sizeof kPrologue;
     memcpy(region, kPrologue, sizeof kPrologue);
-    memcpy(region + 5, jmpAbs, sizeof jmpAbs);
-    memcpy(region + 11, &resume, sizeof resume);
-    memcpy(region + 32, jmpAbs, sizeof jmpAbs);
-    memcpy(region + 38, &hook, sizeof hook);
+    render::WriteJmpAbs(region + 5, fn + sizeof kPrologue);
+    render::WriteJmpAbs(region + 32, hook);
     if (!rollback::SealExecMemoryOrFree(region, 64, "dfatlas")) return false;
-    uint8_t jmp[5] = {0xE9, 0, 0, 0, 0};
-    const int32_t rel32 = static_cast<int32_t>(rel);
-    memcpy(jmp + 1, &rel32, sizeof rel32);
     const rollback::RollbackOutcome outcome = rollback::CommitSingleSiteAtomic(
         fn, kPrologue, jmp, sizeof jmp, beforeGameCode, region, {}, "dfatlas");
     if (!outcome.applied) {
@@ -261,9 +226,8 @@ bool Detour(uint8_t* fn, void* hook, uint8_t* region, bool beforeGameCode, bool*
 bool DfAtlasKeepFind(const GameModule& game, DfAtlasSites* out)
 {
     Sites s;
-    const auto hits = FindAll(game.text, ParsePattern(kHead));
-    if (hits.size() != 1) return false;
-    s.fn = hits[0];
+    s.fn = pat::FindUnique(game.text, kHead);
+    if (!s.fn) return false;
     const Pattern store = ParsePattern(kStore);
     int stores = 0;
     for (uint8_t* p = s.fn + kStoreFrom; p < s.fn + kStoreTo && p + store.size() <= game.text.end; ++p)
@@ -338,6 +302,7 @@ void LogDfAtlasKeepStats()
         s_maxUs.load() / 1000.0, static_cast<unsigned long long>(kept), s_peakZ.load());
 }
 
+#ifdef OPF_SELFTEST
 // Self-test: the hook's decision path with fakes (never on a live detour). 0 = pass, else failed-check bits.
 namespace {
 struct FakePooled {
@@ -353,8 +318,8 @@ void* FakeResize(uint8_t* self, void*, void*)
 {
     ++g_fakeOriginal;
     if (g_fakeNewTex) {
-        memcpy(self + kTexture, &g_fakeNewTex, sizeof g_fakeNewTex);
-        memcpy(self + kDimZ, &g_fakeNewZ, 4);
+        render::Wr(self, kTexture, g_fakeNewTex);
+        render::Wr(self, kDimZ, g_fakeNewZ);
     }
     return &g_fakeOriginal;
 }
@@ -383,74 +348,34 @@ int DfAtlasKeepTestLogic()
     alignas(16) static uint8_t self[0x410];
     auto setup = [&](int32_t curZ, int32_t gameZBricks, int32_t descDepth) {
         memset(self, 0, sizeof self);
-        void* t = &tex;
-        memcpy(self + kTexture, &t, sizeof t);
-        const int32_t xy = 128;
-        memcpy(self + kDimX, &xy, 4);
-        memcpy(self + kDimY, &xy, 4);
-        memcpy(self + kDimZ, &curZ, 4);
-        // MaxSize in blocks of 16 bricks: Z bricks x 128^2 / 16
-        const int32_t maxSize = gameZBricks * 128 * 128 / 16;
-        memcpy(self + kMaxSize, &maxSize, 4);
-        const int32_t ext = 128 * kBrickSize;
-        memcpy(tex.desc + kDescX, &ext, 4);
-        memcpy(tex.desc + kDescY, &ext, 4);
-        const uint16_t d = static_cast<uint16_t>(descDepth);
-        memcpy(tex.desc + kDescDepth, &d, 2);
+        render::Wr<void*>(self, kTexture, &tex);
+        render::Wr<int32_t>(self, kDimX, 128);
+        render::Wr<int32_t>(self, kDimY, 128);
+        render::Wr<int32_t>(self, kDimZ, curZ);
+        render::Wr<int32_t>(self, kMaxSize, gameZBricks * 128 * 128 / 16);
+        render::Wr<int32_t>(tex.desc, kDescX, 128 * kBrickSize);
+        render::Wr<int32_t>(tex.desc, kDescY, 128 * kBrickSize);
+        render::Wr<uint16_t>(tex.desc, kDescDepth, static_cast<uint16_t>(descDepth));
         g_fakeOriginal = g_fakeRegister = 0;
         g_fakeNewTex = nullptr;
     };
-    auto run = [&]() { Hook(self, nullptr, nullptr); };
-    // 1: keep on, atlas 16, the game wants 8: kept (the no-resize path), the game's function not called
-    g_mode = 1;
-    setup(16, 8, 16 * 8);
-    run();
-    if (g_fakeOriginal != 0 || g_fakeRegister != 1) fail |= 1;
-    // 2: keep off: the game's function
-    g_mode = 0;
-    setup(16, 8, 16 * 8);
-    run();
-    if (g_fakeOriginal != 1 || g_fakeRegister != 0) fail |= 2;
-    // 3: growth (the game wants 32 > 16): the game's function
-    g_mode = 1;
-    setup(16, 32, 16 * 8);
-    run();
-    if (g_fakeOriginal != 1 || g_fakeRegister != 0) fail |= 4;
-    // 4: same size: the game's function (its own no-resize path)
-    setup(16, 16, 16 * 8);
-    run();
-    if (g_fakeOriginal != 1 || g_fakeRegister != 0) fail |= 8;
-    // 5: atlas above BrickAtlasMaxSizeZ (36 > 32, not a power of two): shrinks as in the game
-    setup(36, 8, 36 * 8);
-    run();
-    if (g_fakeOriginal != 1 || g_fakeRegister != 0) fail |= 0x10;
-    // 6: the texture's depth does not match the recorded Z: the game's function
-    setup(16, 8, 8 * 8);
-    run();
-    if (g_fakeOriginal != 1 || g_fakeRegister != 0) fail |= 0x20;
-    // 7: ResizeAtlasEveryFrame on: the game's function
-    everyData[1] = 1;
-    setup(16, 8, 16 * 8);
-    run();
-    if (g_fakeOriginal != 1 || g_fakeRegister != 0) fail |= 0x40;
-    everyData[1] = 0;
-    // 8: no texture yet: the game's function; a re-creation it makes is seen (texture pointer and Z change)
-    setup(16, 8, 16 * 8);
-    memset(self + kTexture, 0, 8);
-    g_fakeNewTex = &tex2;
-    g_fakeNewZ = 8;
+    auto check = [&](int bit, int expOrig, int expReg) {
+        Hook(self, nullptr, nullptr);
+        if (g_fakeOriginal != expOrig || g_fakeRegister != expReg) fail |= bit;
+    };
+    g_mode = 1; setup(16, 8, 16 * 8); check(1, 0, 1);        // 1: keep on, 16 -> 8: kept
+    g_mode = 0; setup(16, 8, 16 * 8); check(2, 1, 0);        // 2: keep off: stock
+    g_mode = 1; setup(16, 32, 16 * 8); check(4, 1, 0);       // 3: growth 16 -> 32: stock
+    setup(16, 16, 16 * 8); check(8, 1, 0);                   // 4: same size: stock
+    setup(36, 8, 36 * 8); check(0x10, 1, 0);                 // 5: above maxZ (36 > 32): stock
+    setup(16, 8, 8 * 8); check(0x20, 1, 0);                  // 6: depth mismatch: stock
+    everyData[1] = 1; setup(16, 8, 16 * 8); check(0x40, 1, 0); everyData[1] = 0;  // 7: ResizeAtlasEveryFrame
+    setup(16, 8, 16 * 8); memset(self + kTexture, 0, 8); g_fakeNewTex = &tex2; g_fakeNewZ = 8;
     const uint64_t resizesBefore = s_resizes.load();
-    run();
-    if (g_fakeOriginal != 1 || g_fakeRegister != 0 || s_resizes.load() != resizesBefore + 1) fail |= 0x80;
-    // 9: a power-of-two atlas AT the limit (32) kept for a smaller need (16)
-    setup(32, 16, 32 * 8);
-    run();
-    if (g_fakeOriginal != 0 || g_fakeRegister != 1) fail |= 0x100;
-    // 10: mode 2 (installed, the game's way)
-    g_mode = 2;
-    setup(16, 8, 16 * 8);
-    run();
-    if (g_fakeOriginal != 1 || g_fakeRegister != 0) fail |= 0x200;
+    Hook(self, nullptr, nullptr);
+    if (g_fakeOriginal != 1 || g_fakeRegister != 0 || s_resizes.load() != resizesBefore + 1) fail |= 0x80;  // 8: first create
+    setup(32, 16, 32 * 8); check(0x100, 0, 1);               // 9: pow2 AT limit (32) kept
+    g_mode = 2; setup(16, 8, 16 * 8); check(0x200, 1, 0);    // 10: mode 2: stock
     g = saved;
     g_original = savedOrig;
     g_mode = savedMode;
@@ -458,5 +383,6 @@ int DfAtlasKeepTestLogic()
     s_lastKeptGameZ = 0;
     return fail;
 }
+#endif
 
 }  // namespace opf

@@ -6,6 +6,7 @@
 // teleport before the update. Cloth::Update retains reset precedence and consumes the request.
 // No velocity/config changes, particle corrections, or hooks in the normal simulation tick.
 #include "common.h"
+#include "render_common.h"
 #include "rollback_safe.h"
 #include <atomic>
 #include <cstring>
@@ -79,10 +80,7 @@ void UpdateHook(uint8_t* solver, float dt, uint8_t* proxy)
     g_original(solver, dt);
 }
 
-bool HasOne(const Section& section, const char* pattern)
-{
-    return FindAll(section, ParsePattern(pattern)).size() == 1;
-}
+bool HasOne(const Section& section, const char* pattern) { return pat::FindUnique(section, pattern) != nullptr; }
 bool Fail(const char* why) { Log("[frozencloth] %s: FrozenClothStretchFix unavailable", why); return false; }
 } // namespace
 
@@ -91,35 +89,28 @@ bool InstallFrozenClothStretchFix(bool beforeGameCode)
     if (g_installed) return true;
     if (!beforeGameCode) return Fail("installation requires game startup");
     const auto& game = Game();
-    const auto calls = FindAll(game.text, ParsePattern(kCall));
-    if (calls.size() != 1) return Fail("LOD-maintenance call not uniquely identified");
-    uint8_t* call = calls[0] + kCallOffset;
+    uint8_t* const callHit = pat::FindUnique(game.text, kCall);
+    if (!callHit) return Fail("LOD-maintenance call not uniquely identified");
+    uint8_t* call = callHit + kCallOffset;
     if (call - game.text.begin < 0x200) return Fail("invalid caller range");
     const Section caller{call - 0x200, call};
     uint8_t* update = RipTarget(call, 1, 5);
     if (!game.text.Contains(update) || !game.text.Contains(update + 0x110)) return Fail("invalid solver update");
     if (!HasOne(caller, kProxy) || !HasOne(caller, kArray) || !HasOne(game.text, kSuspended) ||
         !HasOne({update, update + 0x110}, kSolverCloths)) return Fail("proxy/component/solver layouts disagree");
-    const auto teleports = FindAll(game.text, ParsePattern(kTeleport));
-    if (teleports.size() != 1 || teleports[0] - game.text.begin < 0x100 ||
-        !game.text.Contains(teleports[0] + 0xA00) ||
-        !HasOne({teleports[0] - 0x100, teleports[0]}, kReset) ||
-        !HasOne({teleports[0], teleports[0] + 0xA00}, kConsume)) return Fail("cloth reset/teleport semantics unverified");
+    uint8_t* const tpHit = pat::FindUnique(game.text, kTeleport);
+    if (!tpHit || tpHit - game.text.begin < 0x100 || !game.text.Contains(tpHit + 0xA00) ||
+        !HasOne({tpHit - 0x100, tpHit}, kReset) || !HasOne({tpHit, tpHit + 0xA00}, kConsume))
+        return Fail("cloth reset/teleport semantics unverified");
     uint8_t* stub = AllocNearGame(32);
     if (!stub) return Fail("no nearby trampoline memory");
     // Third argument r8 = caller's nonvolatile r14 (proxy). Preserve rcx solver and xmm1 delta.
-    const uint8_t code[] = {0x4D,0x8B,0xC6, 0xFF,0x25,0,0,0,0};
-    memcpy(stub, code, sizeof code);
-    void* hook = reinterpret_cast<void*>(&UpdateHook);
-    memcpy(stub + sizeof code, &hook, sizeof hook);
-    const int64_t rel = stub - (call + 5);
-    if (rel != static_cast<int32_t>(rel)) { FreeOwnCode(stub); return Fail("trampoline out of reach"); }
+    stub[0] = 0x4D; stub[1] = 0x8B; stub[2] = 0xC6;
+    render::WriteJmpAbs(stub + 3, reinterpret_cast<const void*>(&UpdateHook));
+    const rollback::PatchSite site = render::MakeRel32DispSite(call, stub);
+    if (!site.snapshotOk) { FreeOwnCode(stub); return Fail("trampoline out of reach"); }
     if (!rollback::SealExecMemoryOrFree(stub, 32, "frozencloth")) return Fail("trampoline protection");
-    uint8_t patch[5]{0xE8};
-    const int32_t disp = static_cast<int32_t>(rel);
-    memcpy(patch + 1, &disp, 4);
     g_original = reinterpret_cast<UpdateFn>(update);
-    const rollback::PatchSite site = rollback::PatchSite::MakeCode(call, patch, 5);
     const rollback::RollbackOutcome outcome = rollback::ApplyPatchTransaction(
         std::span<const rollback::PatchSite>(&site, 1), stub, {}, CurrentLoadStage() == LoadStage::Late, "frozencloth");
     if (!outcome.applied) {
@@ -141,7 +132,9 @@ void LogFrozenClothStats()
     const auto n = g_updates.exchange(0), t = g_teleports.exchange(0), r = g_resets.exchange(0), f = g_fallbacks.exchange(0);
     if (n || f) Log("[frozencloth] %llu suspended LOD updates, %llu cloth teleports, %llu pending resets preserved, %llu fallbacks", n,t,r,f);
 }
+#ifdef OPF_SELFTEST
 void* FrozenClothTestCallSite() { return g_call; }
 void FrozenClothTestOriginal(void* fn) { g_original = reinterpret_cast<UpdateFn>(fn); }
 void FrozenClothTestCall(uint8_t* solver, float dt, uint8_t* proxy) { UpdateHook(solver,dt,proxy); }
+#endif
 } // namespace opf

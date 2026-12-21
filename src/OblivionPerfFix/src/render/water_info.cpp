@@ -85,7 +85,7 @@
 // in the same order and the same TArray results. Anything unexpected (the scene's slots are not the two getters, the arrays
 // differ in length, the first or last packed id is not its proxy's own id) runs the stock constructor unchanged.
 #include "common.h"
-#include "rollback_safe.h"
+#include "render_common.h"
 #include <intrin.h>
 
 #include <algorithm>
@@ -328,6 +328,7 @@ void* FakeProxiesGetter(const void*, ArrView* out)  // the stand-in scene's GetP
 }
 void* g_fakeVt[kSlotProxies / 8 + 1] = {};  // only the one slot the stock constructor calls
 
+#ifdef OPF_SELFTEST
 // Self-test only: the stock constructor's steps in C++ (the real one's TArray growth needs the game's allocator, which the
 // mapped exe of the self-test does not have): proxies from the scene's slot +0x3F8, null skipped, the set test on the
 // proxy's own id, bit 0x10 of +0x6E cleared, appended in order.
@@ -354,6 +355,7 @@ void* TestStockCtor(void* self, void* scene, const uint8_t* view)
     memcpy(arr + 12, &n, 4);
     return self;
 }
+#endif
 
 void* EnableHook(void* self, void* scene, const uint8_t* view)
 {
@@ -424,12 +426,12 @@ Sites FindSites()
     fp.care.assign(sizeof kFsrPro, 1);
     const auto fns = FindAll(Game().text, fp);
     if (fns.size() == 1) {
-        int n = 0;
-        void** slot = nullptr;
-        for (uint8_t* p = Game().rdata.begin; p + 8 <= Game().rdata.end; p += 8)
-            if (*reinterpret_cast<uint8_t**>(p) == fns[0]) { slot = reinterpret_cast<void**>(p); ++n; }
-        if (n == 1) { s.fsrFn = fns[0]; s.fsrSlot = slot; }
-        else Log("[water] FFXFSR3FXSystem::PostRenderOpaque: %d .rdata pointers to it (want 1)", n);
+        if (void** const slot = render::FindUniqueRdataSlot(Game(), fns[0])) {
+            s.fsrFn = fns[0];
+            s.fsrSlot = slot;
+        } else {
+            Log("[water] FFXFSR3FXSystem::PostRenderOpaque: .rdata pointer count != 1");
+        }
     } else {
         Log("[water] FFXFSR3FXSystem::PostRenderOpaque: its first bytes matched %zu times (want 1)", fns.size());
     }
@@ -451,19 +453,14 @@ bool Detour(uint8_t* at, const uint8_t* pro, size_t n, void* hook, void** orig, 
         return false;
     }
     memcpy(tramp, pro, n);
-    const uint8_t jmpAbs[6] = {0xFF, 0x25, 0, 0, 0, 0};
-    memcpy(tramp + n, jmpAbs, sizeof jmpAbs);
-    const uint64_t back = reinterpret_cast<uint64_t>(at + n);
-    memcpy(tramp + n + sizeof jmpAbs, &back, sizeof back);
+    render::WriteJmpAbs(tramp + n, at + n);
     if (!rollback::SealExecMemoryOrFree(tramp, 64, "water", ops)) {
         Log("[water] %s: could not make trampoline executable, not hooked", what);
         return false;
     }
-    uint8_t detour[16] = {0x48, 0xB8};  // mov rax, hook ; jmp rax ; int3 padding
-    const uint64_t h = reinterpret_cast<uint64_t>(hook);
-    memcpy(detour + 2, &h, sizeof h);
-    detour[10] = 0xFF;
-    detour[11] = 0xE0;
+    uint8_t detour[16]{};
+    x64::Emitter em(detour, sizeof detour);
+    em.movRax(reinterpret_cast<uintptr_t>(hook)).bytes({0xFF, 0xE0});
     for (size_t i = 12; i < n; ++i) detour[i] = 0xCC;
     void* const prev = *orig;
     *orig = tramp;  // before the write: the hook may run as soon as the bytes are in
@@ -473,62 +470,6 @@ bool Detour(uint8_t* at, const uint8_t* pro, size_t n, void* hook, void** orig, 
     if (!outcome.applied) {
         if (outcome.canClearOriginals) *orig = prev;
         Log("[water] %s: could not write the entry detour, not hooked", what);
-        return false;
-    }
-    return true;
-}
-
-// 5-byte jmp at EndFlushResourcesRHI's entry to a near stub (jmp [rip] -> EndFlushHook); the trampoline runs the two
-// moved instructions (sub, cmp) and jumps back to the je at entry+11.
-bool InstallEndFlushDetour(uint8_t* at, const rollback::RollbackOps& ops = {})
-{
-    if (!at || memcmp(at, kEndFlushPro, sizeof kEndFlushPro) != 0) {
-        Log("[water] WaterCaptureNoRhiFlush: EndFlushResourcesRHI not found or its bytes differ");
-        return false;
-    }
-    const auto freeFn = ops.freeCode ? ops.freeCode : &FreeOwnCode;
-    uint8_t* stub = AllocNearGame(32);
-    if (!stub) { Log("[water] WaterCaptureNoRhiFlush: no memory within reach of the game for the stub"); return false; }
-    const int64_t rel64 = stub - (at + 5);
-    if (rel64 != static_cast<int32_t>(rel64)) {
-        (void)freeFn(stub);
-        Log("[water] WaterCaptureNoRhiFlush: stub out of reach");
-        return false;
-    }
-    auto* tramp = static_cast<uint8_t*>(RegisterOwnCode(VirtualAlloc(nullptr, 64, MEM_COMMIT | MEM_RESERVE, PAGE_READWRITE)));
-    if (!tramp) {
-        (void)freeFn(stub);
-        Log("[water] WaterCaptureNoRhiFlush: no memory for the trampoline (error %lu)", GetLastError());
-        return false;
-    }
-    memcpy(tramp, kEndFlushPro, kEndFlushMoved);
-    const uint8_t jmpAbs[6] = {0xFF, 0x25, 0, 0, 0, 0};
-    memcpy(tramp + kEndFlushMoved, jmpAbs, 6);
-    const uint64_t back = reinterpret_cast<uint64_t>(at + kEndFlushMoved);
-    memcpy(tramp + kEndFlushMoved + 6, &back, 8);
-    if (!rollback::SealExecMemoryOrFree(tramp, 64, "water", ops, stub)) {
-        Log("[water] WaterCaptureNoRhiFlush: could not make trampoline executable");
-        return false;
-    }
-    memcpy(stub, jmpAbs, 6);
-    const uint64_t hook = reinterpret_cast<uint64_t>(&EndFlushHook);
-    memcpy(stub + 6, &hook, 8);
-    if (!rollback::SealExecMemoryOrFree(stub, 32, "water", ops, tramp)) {
-        Log("[water] WaterCaptureNoRhiFlush: could not make stub executable");
-        return false;
-    }
-    uint8_t patch[kEndFlushMoved] = {0xE9};
-    const int32_t rel = static_cast<int32_t>(rel64);
-    memcpy(patch + 1, &rel, 4);
-    for (size_t i = 5; i < kEndFlushMoved; ++i) patch[i] = 0xCC;
-    const EndFlushFn prev = g_endFlush;
-    g_endFlush = reinterpret_cast<EndFlushFn>(tramp);
-    const rollback::PatchSite site = rollback::PatchSite::MakeCode(at, patch, kEndFlushMoved);
-    const rollback::RollbackOutcome outcome = rollback::ApplyPatchTransaction(
-        std::span<const rollback::PatchSite>(&site, 1), stub, {}, CurrentLoadStage() == LoadStage::Late, "water", ops, tramp);
-    if (!outcome.applied) {
-        if (outcome.canClearOriginals) g_endFlush = prev;
-        Log("[water] WaterCaptureNoRhiFlush: could not write the entry jump");
         return false;
     }
     return true;
@@ -547,8 +488,8 @@ bool InstallNearDetour(uint8_t* at, const uint8_t* pro, size_t proLen, size_t mo
     const auto freeFn = ops.freeCode ? ops.freeCode : &FreeOwnCode;
     uint8_t* stub = AllocNearGame(32);
     if (!stub) { Log("[water] %s: no memory within reach of the game for the stub", what); return false; }
-    const int64_t rel64 = stub - (at + 5);
-    if (rel64 != static_cast<int32_t>(rel64)) {
+    uint8_t patch[16]{};
+    if (!render::BuildRelJmpBytes(at, moved, stub, patch, 0xCC)) {
         (void)freeFn(stub);
         Log("[water] %s: stub out of reach", what);
         return false;
@@ -560,25 +501,16 @@ bool InstallNearDetour(uint8_t* at, const uint8_t* pro, size_t proLen, size_t mo
         return false;
     }
     memcpy(tramp, pro, moved);
-    const uint8_t jmpAbs[6] = {0xFF, 0x25, 0, 0, 0, 0};
-    memcpy(tramp + moved, jmpAbs, 6);
-    const uint64_t back = reinterpret_cast<uint64_t>(at + moved);
-    memcpy(tramp + moved + 6, &back, 8);
+    render::WriteJmpAbs(tramp + moved, at + moved);
     if (!rollback::SealExecMemoryOrFree(tramp, 64, "water", ops, stub)) {
         Log("[water] %s: could not make trampoline executable", what);
         return false;
     }
-    memcpy(stub, jmpAbs, 6);
-    const uint64_t h = reinterpret_cast<uint64_t>(hook);
-    memcpy(stub + 6, &h, 8);
+    render::WriteJmpAbs(stub, hook);
     if (!rollback::SealExecMemoryOrFree(stub, 32, "water", ops, tramp)) {
         Log("[water] %s: could not make stub executable", what);
         return false;
     }
-    uint8_t patch[16] = {0xE9};
-    const int32_t rel = static_cast<int32_t>(rel64);
-    memcpy(patch + 1, &rel, 4);
-    for (size_t i = 5; i < moved; ++i) patch[i] = 0xCC;
     void* const prev = *orig;
     *orig = tramp;
     const rollback::PatchSite site = rollback::PatchSite::MakeCode(at, patch, moved);
@@ -592,6 +524,14 @@ bool InstallNearDetour(uint8_t* at, const uint8_t* pro, size_t proLen, size_t mo
     return true;
 }
 
+bool InstallEndFlushDetour(uint8_t* at, const rollback::RollbackOps& ops = {})
+{
+    return InstallNearDetour(at, kEndFlushPro, sizeof kEndFlushPro, kEndFlushMoved,
+                             reinterpret_cast<void*>(&EndFlushHook), reinterpret_cast<void**>(&g_endFlush),
+                             "WaterCaptureNoRhiFlush", ops);
+}
+
+#ifdef OPF_SELFTEST
 // ---- self-test fakes ----
 std::atomic<int> g_fakeFsr{0}, g_fakeFlush{0}, g_fakeOcc{0};
 bool g_fakeInsideOk = true;
@@ -605,6 +545,7 @@ void FakeRt(void*, const void*)  // what the water-info render does: FSR3's Post
     EndFlushHook(nullptr);
     WaitOccHook(nullptr, nullptr);
 }
+#endif
 
 // UpdateWaterInfoRendering constructs three scene renderers using a private helper. These views encode
 // water data, but the stock show flags also submit projected scene decals to the DBuffer and emissive passes.
@@ -835,6 +776,48 @@ uint8_t* WaterInfoGtSite() { return g_gt ? g_sites.gt : nullptr; }
 // the water bodies' material values, then this call per zone. Read before and after a capture (MapLocalCaptureOnce).
 uint64_t WaterInfoGtCalls() { return g_gtSeen.load(std::memory_order_relaxed); }
 
+void SetWaterCaptureNoRhiFlush(bool on)
+{
+    if (!g_endFlush) return;
+    if (g_noFlush.exchange(on) != on) Log("[water] WaterCaptureNoRhiFlush=%d", on ? 1 : 0);
+}
+
+void SetWaterCaptureNoOcclusionWait(bool on)
+{
+    if (!g_waitOcc) return;
+    if (g_noOccWait.exchange(on) != on) Log("[water] WaterCaptureNoOcclusionWait=%d", on ? 1 : 0);
+}
+
+void SetWaterCaptureFastMeshScan(int mode)
+{
+    if (!g_enable) return;
+    if (g_fastScan.exchange(mode) != mode) Log("[water] WaterCaptureFastMeshScan=%d", mode);
+}
+
+void SetWaterCaptureFsrSkip(bool on)
+{
+    if (!g_fsr || !g_rt) return;
+    if (g_fsrSkip.exchange(on) != on) Log("[water] WaterCaptureFsrSkip=%d", on ? 1 : 0);
+}
+
+// One line per stats interval in which water-info updates happened.
+void LogWaterCaptureStats()
+{
+    if (!g_rt) return;
+    static uint64_t logged = 0;
+    const uint64_t updates = g_updates.load();
+    if (updates == logged) return;
+    logged = updates;
+    Log("[water] water-info updates %llu; in them: FSR3 pre-alpha copies skipped %llu, RHI-thread flushes skipped %llu, occlusion-fence "
+        "waits skipped %llu; mesh scans fast %llu (%llu primitives, %llu enabled), stock %llu (fallbacks %llu)",
+        static_cast<unsigned long long>(updates), static_cast<unsigned long long>(g_fsrSkipped.load()),
+        static_cast<unsigned long long>(g_flushSkipped.load()), static_cast<unsigned long long>(g_occSkipped.load()),
+        static_cast<unsigned long long>(g_scanFast.load()), static_cast<unsigned long long>(g_scanPrims.load()),
+        static_cast<unsigned long long>(g_scanHits.load()), static_cast<unsigned long long>(g_scanStock.load()),
+        static_cast<unsigned long long>(g_scanFallback.load()));
+}
+
+#ifdef OPF_SELFTEST
 bool WaterInfoTestPatched()  // self-test: the sites carry our patches (lab: the game-thread one only when the probe asked)
 {
     auto movJmp = [](const uint8_t* b) { return b && b[0] == 0x48 && b[1] == 0xB8 && b[10] == 0xFF && b[11] == 0xE0; };
@@ -971,77 +954,6 @@ bool WaterInfoTestMismatch()
 }
 
 // Self-test (rollback & RX-seal): exercises real InstallNearDetour / Detour / InstallEndFlushDetour with injectable RollbackOps.
-//   1. Surviving 6-of-7-byte near jump + failed restore on durable global g_waitOcc: verifies g_waitOcc stays non-null and
-//      executing the surviving target forwards through WaitOccHook -> g_waitOcc -> trampoline -> target+7.
-//   2. Unrestorable full 12-byte redirect on durable global g_rt: verifies g_rt stays non-null and forwards cleanly.
-//   3. Clean verified rollback on InstallNearDetour: verifies g_waitOcc IS restored to nullptr and both stub & tramp freed.
-//   4. RX VirtualProtect / FlushInstructionCache failures on Detour, InstallNearDetour, InstallEndFlushDetour: abort before
-//      any target write or global mutation and free all allocated pages.
-namespace {
-struct RbTestState {
-    int writeCalls = 0;
-    size_t partialBytes = 0;
-    bool failRestore = false;
-    bool failProtect = false;
-    int failProtectAt = 1;
-    int protectCalls = 0;
-    bool failFlush = false;
-    int flushCalls = 0;
-    int freeCalls = 0;
-    int tornCalls = 0;
-};
-RbTestState* g_rb = nullptr;
-
-void RbOnTorn(const char*, const void*, size_t, void*)
-{
-    if (g_rb) ++g_rb->tornCalls;
-}
-
-bool RbWriteCode(void* at, std::span<const uint8_t> bytes)
-{
-    if (!g_rb) return false;
-    const int call = ++g_rb->writeCalls;
-    if (call == 1) {
-        const size_t n = (g_rb->partialBytes > 0 && g_rb->partialBytes < bytes.size()) ? g_rb->partialBytes : bytes.size();
-        DWORD old = 0;
-        if (VirtualProtect(at, bytes.size(), PAGE_EXECUTE_READWRITE, &old) == FALSE) return false;
-        memcpy(at, bytes.data(), n);
-        VirtualProtect(at, bytes.size(), old, &old);
-        FlushInstructionCache(GetCurrentProcess(), at, bytes.size());
-        return false;  // simulate write failure after partial or complete redirect landed
-    }
-    if (g_rb->failRestore) return false;
-    DWORD old = 0;
-    if (VirtualProtect(at, bytes.size(), PAGE_EXECUTE_READWRITE, &old) == FALSE) return false;
-    memcpy(at, bytes.data(), bytes.size());
-    VirtualProtect(at, bytes.size(), old, &old);
-    FlushInstructionCache(GetCurrentProcess(), at, bytes.size());
-    return true;
-}
-
-BOOL RbProtectMem(void* addr, size_t size, DWORD newProt, DWORD* oldProt)
-{
-    if (!g_rb) return VirtualProtect(addr, size, newProt, oldProt);
-    const int call = ++g_rb->protectCalls;
-    if (g_rb->failProtect && call >= g_rb->failProtectAt) return FALSE;
-    return VirtualProtect(addr, size, newProt, oldProt);
-}
-
-BOOL RbFlushCache(HANDLE proc, const void* addr, size_t size)
-{
-    if (!g_rb) return FlushInstructionCache(proc, addr, size);
-    ++g_rb->flushCalls;
-    if (g_rb->failFlush) return FALSE;
-    return FlushInstructionCache(proc, addr, size);
-}
-
-BOOL RbFreeCode(void* base)
-{
-    if (g_rb) ++g_rb->freeCalls;
-    return FreeOwnCode(base);
-}
-}  // namespace
-
 const char* WaterInfoTestRollback()
 {
     const RtFn savedRt = g_rt;
@@ -1063,10 +975,6 @@ const char* WaterInfoTestRollback()
         if (!fakeOcc) {
             fail = "water rollback near: alloc failed";
         } else {
-            // +0..+6: mov rax,rsp; sub rsp,48h (kWaitOccMoved=7)
-            // +7..+13: cmp byte ptr [rip+0x10],0 (bytes 7..8 = 80 3D, matching kWaitOccPro[7..8])
-            // +14..+19: mov dword ptr [rdx], 0x1337
-            // +20..+24: add rsp,48h; ret
             static const uint8_t kFn[] = {
                 0x48, 0x8B, 0xC4, 0x48, 0x83, 0xEC, 0x48,
                 0x80, 0x3D, 0x10, 0x00, 0x00, 0x00, 0x00,
@@ -1077,21 +985,17 @@ const char* WaterInfoTestRollback()
             if (!rollback::SealExecMemory(fakeOcc, 4096)) {
                 fail = "water rollback near: seal target failed";
             } else {
-                RbTestState st{};
-                st.partialBytes = 6;  // 5-byte E9 rel32 + 1st 0xCC landed; 7th byte not written; restore fails
+                render::RollbackHarness st{};
+                st.failWriteAt = 1;
+                st.partialBytes = 6;
                 st.failRestore = true;
-                g_rb = &st;
-                rollback::RollbackOps ops{};
-                ops.writeCode = &RbWriteCode;
-                ops.freeCode = &RbFreeCode;
-                ops.onTornInstruction = &RbOnTorn;
+                render::RollbackHarnessScope scope(st);
                 g_waitOcc = nullptr;
                 g_noOccWait = false;
                 g_occMultiFamily = false;
                 const bool ok = InstallNearDetour(fakeOcc, kWaitOccPro, sizeof kWaitOccPro, kWaitOccMoved,
                                                   reinterpret_cast<void*>(&WaitOccHook), reinterpret_cast<void**>(&g_waitOcc),
-                                                  "self-test near 6-of-7", ops);
-                g_rb = nullptr;
+                                                  "self-test near 6-of-7", st.MakeOps(false, false, false, true));
                 if (ok) fail = "water rollback near: failed write must return false";
                 else if (fakeOcc[0] != 0xE9 || fakeOcc[6] != kWaitOccPro[6]) fail = "water rollback near: expected surviving 6-of-7 jump";
                 else if (st.tornCalls != 1) fail = "water rollback near: partial 6-of-7 write must invoke onTornInstruction";
@@ -1113,9 +1017,6 @@ const char* WaterInfoTestRollback()
         if (!fakeRt) {
             fail = "water rollback full: alloc failed";
         } else {
-            // +0..+11: kRtPro (mov [rsp+18h],rbx; push rbp,rsi,rdi,r12,r13)
-            // +12..+17: mov dword ptr [rcx], 0x4242
-            // +18..+30: pop r13,r12,rdi,rsi,rbp; mov rbx,[rsp+18h]; ret
             static const uint8_t kTail[] = {
                 0xC7, 0x01, 0x42, 0x42, 0x00, 0x00,
                 0x41, 0x5D, 0x41, 0x5C, 0x5F, 0x5E, 0x5D,
@@ -1126,21 +1027,17 @@ const char* WaterInfoTestRollback()
             if (!rollback::SealExecMemory(fakeRt, 4096)) {
                 fail = "water rollback full: seal target failed";
             } else {
-                RbTestState st{};
-                st.partialBytes = sizeof kRtPro;  // complete 12-byte redirect survived, restore fails
+                render::RollbackHarness st{};
+                st.failWriteAt = 1;
+                st.partialBytes = sizeof kRtPro;
                 st.failRestore = true;
-                g_rb = &st;
-                rollback::RollbackOps ops{};
-                ops.writeCode = &RbWriteCode;
-                ops.freeCode = &RbFreeCode;
-                ops.onTornInstruction = &RbOnTorn;
+                render::RollbackHarnessScope scope(st);
                 g_rt = nullptr;
                 g_fsrSkip = false;
                 g_noFlush = false;
                 g_noOccWait = false;
                 const bool ok = Detour(fakeRt, kRtPro, sizeof kRtPro, reinterpret_cast<void*>(&RtHook),
-                                       reinterpret_cast<void**>(&g_rt), "self-test full", ops);
-                g_rb = nullptr;
+                                       reinterpret_cast<void**>(&g_rt), "self-test full", st.MakeOps(false, false, false, true));
                 if (ok) fail = "water rollback full: failed write must return false";
                 else if (st.tornCalls != 0) fail = "water rollback full: complete 12-byte redirect must NOT invoke onTornInstruction";
                 else if (!g_rt) fail = "water rollback full: durable g_rt must remain non-null after unrestored redirect";
@@ -1161,18 +1058,14 @@ const char* WaterInfoTestRollback()
             fail = "water clean rollback: alloc failed";
         } else {
             memcpy(fakeOcc, kWaitOccPro, sizeof kWaitOccPro);
-            RbTestState st{};
+            render::RollbackHarness st{};
+            st.failWriteAt = 1;
             st.partialBytes = 6;
-            st.failRestore = false;
-            g_rb = &st;
-            rollback::RollbackOps ops{};
-            ops.writeCode = &RbWriteCode;
-            ops.freeCode = &RbFreeCode;
+            render::RollbackHarnessScope scope(st);
             g_waitOcc = nullptr;
             const bool ok = InstallNearDetour(fakeOcc, kWaitOccPro, sizeof kWaitOccPro, kWaitOccMoved,
                                               reinterpret_cast<void*>(&WaitOccHook), reinterpret_cast<void**>(&g_waitOcc),
-                                              "self-test clean", ops);
-            g_rb = nullptr;
+                                              "self-test clean", st.MakeOps(false, false, false, false));
             if (ok) fail = "water clean rollback: failed write must return false";
             else if (g_waitOcc != nullptr) fail = "water clean rollback: durable g_waitOcc must be cleared after verified rollback";
             else if (memcmp(fakeOcc, kWaitOccPro, sizeof kWaitOccPro) != 0) fail = "water clean rollback: target bytes were not restored";
@@ -1191,44 +1084,36 @@ const char* WaterInfoTestRollback()
             memcpy(buf + 32, kWaitOccPro, sizeof kWaitOccPro);
             memcpy(buf + 64, kEndFlushPro, sizeof kEndFlushPro);
             for (int mode = 0; mode < 3 && !fail; ++mode) {
-                // mode 0: fail 1st protectMem; mode 1: fail 2nd protectMem (stub after tramp); mode 2: fail flushCache
-                RbTestState st{};
+                render::RollbackHarness st{};
                 st.failProtect = (mode < 2);
                 st.failProtectAt = (mode == 1) ? 2 : 1;
                 st.failFlush = (mode == 2);
-                rollback::RollbackOps ops{};
-                ops.protectMem = &RbProtectMem;
-                ops.flushCache = &RbFlushCache;
-                ops.freeCode = &RbFreeCode;
-                ops.writeCode = &RbWriteCode;
+                const rollback::RollbackOps ops = st.MakeOps(true, true, false, false);
 
                 if (mode != 1) {
                     st.writeCalls = st.protectCalls = st.flushCalls = st.freeCalls = 0;
-                    g_rb = &st;
+                    render::RollbackHarnessScope scope(st);
                     g_rt = nullptr;
                     const bool ok = Detour(buf, kRtPro, sizeof kRtPro, reinterpret_cast<void*>(&RtHook),
                                            reinterpret_cast<void**>(&g_rt), "self-test rx-seal detour", ops);
-                    g_rb = nullptr;
                     if (ok || g_rt != nullptr || st.writeCalls != 0 || st.freeCalls != 1)
                         fail = "water rx-seal Detour: RX/flush failure must abort before write/publish and free trampoline";
                 }
                 if (!fail) {
                     st.writeCalls = st.protectCalls = st.flushCalls = st.freeCalls = 0;
-                    g_rb = &st;
+                    render::RollbackHarnessScope scope(st);
                     g_waitOcc = nullptr;
                     const bool ok = InstallNearDetour(buf + 32, kWaitOccPro, sizeof kWaitOccPro, kWaitOccMoved,
                                                       reinterpret_cast<void*>(&WaitOccHook), reinterpret_cast<void**>(&g_waitOcc),
                                                       "self-test rx-seal near", ops);
-                    g_rb = nullptr;
                     if (ok || g_waitOcc != nullptr || st.writeCalls != 0 || st.freeCalls != 2)
                         fail = "water rx-seal InstallNearDetour: RX/flush failure must abort before write/publish and free both stub & tramp";
                 }
                 if (!fail) {
                     st.writeCalls = st.protectCalls = st.flushCalls = st.freeCalls = 0;
-                    g_rb = &st;
+                    render::RollbackHarnessScope scope(st);
                     g_endFlush = nullptr;
                     const bool ok = InstallEndFlushDetour(buf + 64, ops);
-                    g_rb = nullptr;
                     if (ok || g_endFlush != nullptr || st.writeCalls != 0 || st.freeCalls != 2)
                         fail = "water rx-seal InstallEndFlushDetour: RX/flush failure must abort before write/publish and free both stub & tramp";
                 }
@@ -1245,18 +1130,6 @@ const char* WaterInfoTestRollback()
     g_noOccWait = savedNoOcc;
     g_occMultiFamily = savedMulti;
     return fail;
-}
-
-void SetWaterCaptureNoRhiFlush(bool on)
-{
-    if (!g_endFlush) return;
-    if (g_noFlush.exchange(on) != on) Log("[water] WaterCaptureNoRhiFlush=%d", on ? 1 : 0);
-}
-
-void SetWaterCaptureNoOcclusionWait(bool on)
-{
-    if (!g_waitOcc) return;
-    if (g_noOccWait.exchange(on) != on) Log("[water] WaterCaptureNoOcclusionWait=%d", on ? 1 : 0);
 }
 
 // Self-test of WaterCaptureFastMeshScan (after the install). (1) CollectCandidates equals the stock per-proxy test on fake
@@ -1464,35 +1337,6 @@ const char* WaterInfoTestScan()
     g_fastScan = mode0;
     return fail;
 }
-
-void SetWaterCaptureFastMeshScan(int mode)
-{
-    if (!g_enable) return;
-    if (g_fastScan.exchange(mode) != mode) Log("[water] WaterCaptureFastMeshScan=%d", mode);
-}
-
-void SetWaterCaptureFsrSkip(bool on)
-{
-    if (!g_fsr || !g_rt) return;
-    if (g_fsrSkip.exchange(on) != on) Log("[water] WaterCaptureFsrSkip=%d", on ? 1 : 0);
-}
-
-
-// One line per stats interval in which water-info updates happened.
-void LogWaterCaptureStats()
-{
-    if (!g_rt) return;
-    static uint64_t logged = 0;
-    const uint64_t updates = g_updates.load();
-    if (updates == logged) return;
-    logged = updates;
-    Log("[water] water-info updates %llu; in them: FSR3 pre-alpha copies skipped %llu, RHI-thread flushes skipped %llu, occlusion-fence "
-        "waits skipped %llu; mesh scans fast %llu (%llu primitives, %llu enabled), stock %llu (fallbacks %llu)",
-        static_cast<unsigned long long>(updates), static_cast<unsigned long long>(g_fsrSkipped.load()),
-        static_cast<unsigned long long>(g_flushSkipped.load()), static_cast<unsigned long long>(g_occSkipped.load()),
-        static_cast<unsigned long long>(g_scanFast.load()), static_cast<unsigned long long>(g_scanPrims.load()),
-        static_cast<unsigned long long>(g_scanHits.load()), static_cast<unsigned long long>(g_scanStock.load()),
-        static_cast<unsigned long long>(g_scanFallback.load()));
-}
+#endif  // OPF_SELFTEST
 
 }  // namespace opf

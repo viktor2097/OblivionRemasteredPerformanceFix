@@ -337,6 +337,7 @@ void LogArmsAfterSwimStats()
         static_cast<unsigned long long>(e), static_cast<unsigned long long>(dn), static_cast<unsigned long long>(f));
 }
 
+#ifdef OPF_SELFTEST
 bool ArmsAfterSwimInstalledInfo(uint8_t** site, uint8_t** stub, uint8_t** downJbe)
 {
     if (!s.installed) return false;
@@ -345,5 +346,6 @@ bool ArmsAfterSwimInstalledInfo(uint8_t** site, uint8_t** stub, uint8_t** downJb
     *downJbe = s.downJbe;
     return true;
 }
+#endif
 
 }  // namespace opf

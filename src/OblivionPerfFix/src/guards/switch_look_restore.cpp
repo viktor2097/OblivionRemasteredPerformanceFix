@@ -67,8 +67,7 @@
 // (after a restore: the restored value) and, for ray tracing, the same view fingerprint (owner-no-see, only-owner-see,
 // hidden, visible, cast shadow: a first/third-person switch during the effect leaves the stock write); any other blueprint
 // write of the flag drops the remembered value. Equivalence: where the flag was what the restore writes, nothing changes.
-#include "common.h"
-#include "../core/rollback_safe.h"
+#include "guard_common.h"
 
 #include <atomic>
 #include <cstring>
@@ -77,6 +76,27 @@
 
 namespace opf {
 namespace {
+
+using guard::FNameFn;
+using guard::kArrayChunks;
+using guard::kArrayNum;
+using guard::kBoolByteMask;
+using guard::kBoolByteOffset;
+using guard::kBoolFieldMask;
+using guard::kFrameCode;
+using guard::kFrameLocals;
+using guard::kFrameNode;
+using guard::kFrameObject;
+using guard::kItemDead;
+using guard::kItemFlags;
+using guard::kItemRootSet;
+using guard::kItemSerial;
+using guard::kItemSize;
+using ue::NameId;
+constexpr size_t kObjIndex = ue::kObjInternalIndex, kObjClass = ue::kObjClass, kObjName = ue::kObjName, kObjOuter = ue::kObjOuter;
+constexpr size_t kStructSuper = ue::kStructSuper, kStructProps = ue::kStructChildProperties;
+constexpr size_t kFieldClass = ue::kFFieldClass, kFieldNext = ue::kFFieldNext, kFieldName = ue::kFFieldName,
+                 kPropOffset = ue::kPropOffset;
 
 // PrimitiveComponent.SetMaterial's exec function (build 19115871 exe+0x2D88850): P_GET_PROPERTY(FIntProperty) and
 // P_GET_OBJECT (each a Stack.Step when the frame has code), P_FINISH, then the virtual UPrimitiveComponent::SetMaterial.
@@ -119,34 +139,14 @@ constexpr char kBoolSetShape[] =
 constexpr size_t kBoolSetCall = 0x72;  // `call <native setter>` (rcx = the component, dl = the value)
 constexpr uint8_t kBoolPrologue[5] = {0x48, 0x89, 0x5C, 0x24, 0x08};  // mov [rsp+8],rbx (whole)
 
-// UE 5.3 layouts (as StuckEffectLookFix, checked on the stuckfx dump): UObjectBase InternalIndex +0x0C, ClassPrivate +0x10,
-// NamePrivate +0x18, OuterPrivate +0x20; UStruct SuperStruct +0x40, ChildProperties +0x50; FField ClassPrivate +0x08,
-// Next +0x18, NamePrivate +0x20; FFieldClass Name +0x00; FProperty Offset_Internal +0x44; FFrame Node +0x10, Object +0x18,
-// Code +0x20, Locals +0x28; GUObjectArray chunks +0x10, NumElements +0x24, FUObjectItem 24 bytes {Object, Flags, ..., Serial}.
-constexpr size_t kObjIndex = 0x0C, kObjClass = 0x10, kObjName = 0x18, kObjOuter = 0x20;
-constexpr size_t kStructSuper = 0x40, kStructProps = 0x50;
-constexpr size_t kFieldClass = 0x08, kFieldNext = 0x18, kFieldName = 0x20, kPropOffset = 0x44;
-constexpr size_t kFrameNode = 0x10, kFrameObject = 0x18, kFrameCode = 0x20, kFrameLocals = 0x28;
-constexpr size_t kArrayChunks = 0x10, kArrayNum = 0x24, kItemSize = 24, kItemFlags = 8, kItemSerial = 16;
-constexpr int32_t kItemDead = (1 << 21) | (1 << 28) | (1 << 29);  // EInternalObjectFlags Garbage, Unreachable, PendingKill
-// Script bytecode (UE 5.3 EExprToken): EX_LocalVariable 0x00 + FProperty* (8 bytes), EX_EndFunctionParms 0x16
-constexpr uint8_t kExLocal = 0x00, kExEndParms = 0x16;
-// EX_StructMemberContext 0x42 + member FProperty* + the struct expression (ScriptSerialization.h); FBoolProperty ByteOffset
-// +0x71, ByteMask +0x72, FieldMask +0x73 (as guards/stuck_effect_look.cpp and persuasion_subtitle.cpp use them)
-constexpr uint8_t kExStructMember = 0x42;
-constexpr size_t kBoolByteOffset = 0x71, kBoolByteMask = 0x72, kBoolFieldMask = 0x73;
+// Script bytecode (UE 5.3 EExprToken): EX_LocalVariable 0x00 + FProperty* (8 bytes), EX_EndFunctionParms 0x16,
+// EX_StructMemberContext 0x42 + member FProperty* + the struct expression.
+constexpr uint8_t kExLocal = 0x00, kExEndParms = 0x16, kExStructMember = 0x42;
 
 constexpr int kPlaced = 4;        // instances remembered per slot (the newest)
 constexpr int kMaxEntries = 1024;  // mesh slots remembered at once (more: not followed, counted, logged once)
 constexpr int kMaxRooted = 256;    // originals kept from garbage collection at once (more: not kept, counted, logged once)
-constexpr int32_t kItemRootSet = 1 << 30;  // EInternalObjectFlags::RootSet (UObjectBase::AddToRoot sets it in the item)
 
-struct NameId {
-    uint32_t index = 0, number = 0;
-    bool operator==(const NameId& o) const { return index == o.index && number == o.number; }
-    bool valid() const { return index != 0; }
-};
-using FNameFn = NameId* (*)(NameId* out, const wchar_t* name, int findType);
 using ExecFn = void (*)(uint8_t* context, uint8_t* stack, void* result);
 using GetMatFn = uint8_t* (*)(uint8_t* comp, int32_t index);
 
@@ -275,7 +275,9 @@ std::atomic<uint64_t> g_applies{0}, g_corrected{0}, g_aliased{0}, g_normal{0}, g
 // restores left to the game (guard), other writes that dropped a remembered value; components not followed (table full)
 std::atomic<uint64_t> g_bitCaptured[kBits], g_bitRestored[kBits], g_bitCorrected[kBits], g_bitLeft[kBits], g_bitOther[kBits],
     g_capFull{0};
+#ifdef OPF_SELFTEST
 std::atomic<DWORD> g_testGt{0};  // self-test: the thread that counts as the game thread (0: the game's own only)
+#endif
 
 bool Fail(const char* why)
 {
@@ -283,49 +285,15 @@ bool Fail(const char* why)
     return false;
 }
 
-template <class T> bool Rd(const void* p, T* v)
-{
-    if (!p) return false;
-    __try {
-        memcpy(v, p, sizeof(T));
-        return true;
-    } __except (EXCEPTION_EXECUTE_HANDLER) {
-        return false;
-    }
-}
-template <class T> bool Wr(void* p, const T& v)
-{
-    if (!p) return false;
-    __try {
-        memcpy(p, &v, sizeof(T));
-        return true;
-    } __except (EXCEPTION_EXECUTE_HANDLER) {
-        return false;
-    }
-}
-uint8_t* Ptr(const uint8_t* p, size_t off)
-{
-    uint8_t* v = nullptr;
-    return p && Rd(p + off, &v) ? v : nullptr;
-}
+template <class T> bool Rd(const void* p, T* v) { return util::SafeRead(p, *v); }
+template <class T> bool Wr(void* p, const T& v) { return guard::SafeWrite(p, v); }
+uint8_t* Ptr(const uint8_t* p, size_t off) { return guard::ReadPtrRaw(p, off); }
 
 bool ItemOf(int32_t index, uint8_t** obj, int32_t* flags, int32_t* serial)
 {
-    if (!g.objArray || index < 0) return false;
-    int32_t num = 0;
-    uint8_t* const* chunks = nullptr;
-    if (!Rd(g.objArray + kArrayNum, &num) || !Rd(g.objArray + kArrayChunks, &chunks) || index >= num || !chunks) return false;
-    uint8_t* chunk = nullptr;
-    if (!Rd(chunks + (index >> 16), &chunk) || !chunk) return false;
-    const uint8_t* item = chunk + kItemSize * (index & 0xFFFF);
-    return Rd(item, obj) && Rd(item + kItemFlags, flags) && Rd(item + kItemSerial, serial);
+    return guard::ReadObjectItem(g.objArray, index, obj, flags, serial);
 }
-NameId NameOf(const uint8_t* obj)
-{
-    NameId n;
-    Rd(obj + kObjName, &n);
-    return n;
-}
+NameId NameOf(const uint8_t* obj) { return ue::NameOf(obj); }
 Ref MakeRef(uint8_t* p)
 {
     Ref r;
@@ -350,46 +318,19 @@ bool Alive(const Ref& r)
     return ItemOf(r.index, &o, &flags, &serial) && o == r.p && !(flags & kItemDead) && (!r.serial || serial == r.serial) &&
            Ptr(r.p, kObjClass) == r.cls && Rd(r.p + kObjName, &n) && n == r.name && Ptr(r.p, kObjOuter) == r.outer;
 }
-// `r` is the live object `p` (the address first: cheap)
-bool Is(const Ref& r, const uint8_t* p)
-{
-    return p && r.p == p && Alive(r);
-}
+bool Is(const Ref& r, const uint8_t* p) { return p && r.p == p && Alive(r); }
 bool SameRef(const Ref& a, const Ref& b)
 {
     return a.p == b.p && a.index == b.index && a.name == b.name && a.outer == b.outer && a.cls == b.cls;
 }
-NameId Lookup(const wchar_t* text)
-{
-    NameId n;
-    if (g.fname) g.fname(&n, text, 0);  // FNAME_Find: none until the name exists
-    return n;
-}
-const uint8_t* ClassNamed(const uint8_t* cls, const NameId& name)
-{
-    for (int depth = 0; cls && depth < 24; ++depth) {
-        if (NameOf(cls) == name) return cls;
-        cls = Ptr(cls, kStructSuper);
-    }
-    return nullptr;
-}
+NameId Lookup(const wchar_t* text) { return guard::LookupFName(g.fname, text); }
+const uint8_t* ClassNamed(const uint8_t* cls, const NameId& name) { return ue::FindSuperById(cls, name, 24); }
 // A property of the function (its own ChildProperties only) by name, or null
 const uint8_t* LocalNamed(const uint8_t* fn, const NameId& name)
 {
-    const uint8_t* f = Ptr(fn, kStructProps);
-    for (int k = 0; f && k < 4096; ++k) {
-        NameId n;
-        if (Rd(f + kFieldName, &n) && n == name) return f;
-        f = Ptr(f, kFieldNext);
-    }
-    return nullptr;
+    return ue::FindPropertyById(fn, name, /*walkSuper=*/false, 1, 4096);
 }
-bool FieldClassIs(const uint8_t* field, const NameId& cls)
-{
-    const uint8_t* const fc = Ptr(field, kFieldClass);
-    NameId n;
-    return fc && Rd(fc, &n) && n == cls;
-}
+bool FieldClassIs(const uint8_t* field, const NameId& cls) { return guard::FieldClassIs(field, cls); }
 uint32_t OffsetOf(const uint8_t* field)
 {
     int32_t off = -1;
@@ -588,12 +529,6 @@ bool Gone(const uint8_t* p)
     int32_t index = -1, flags = 0, serial = 0;
     uint8_t* o = nullptr;
     return !p || !Rd(p + kObjIndex, &index) || !ItemOf(index, &o, &flags, &serial) || o != p || (flags & kItemDead);
-}
-// The object's outer (its owner for a component) is gone or being destroyed
-bool OuterGone(const uint8_t* p)
-{
-    const uint8_t* const o = Ptr(p, kObjOuter);
-    return o && Gone(o);
 }
 // Anything up the object's outer chain (component, actor, level, world, package) is gone or being destroyed: a world torn
 // down (LoadMap marks all its objects garbage) or a streamed-out level prepared for collection
@@ -938,8 +873,11 @@ void Retire(Entry* e)
 
 bool OnGt()
 {
+#ifdef OPF_SELFTEST
     const DWORD t = g_testGt.load(std::memory_order_relaxed);
-    return (t && GetCurrentThreadId() == t) || NpcPacingOnGameThread();
+    if (t && GetCurrentThreadId() == t) return true;
+#endif
+    return NpcPacingOnGameThread();
 }
 
 // switched off and on since: nothing remembered from before (slots and flags)
@@ -972,43 +910,16 @@ void ExecHook(uint8_t* context, uint8_t* stack, void* result)
 }
 
 // ---- Phase B (gh48b, 2026-12-07): the flags the effect's start sets and its restore writes back wrongly ----
-// A field by name in the struct or its parents (`owner`: the struct that declares it)
 const uint8_t* FieldIn(const uint8_t* st, const NameId& name, const uint8_t** owner)
 {
-    for (int depth = 0; st && depth < 24; ++depth) {
-        const uint8_t* f = Ptr(st, kStructProps);
-        for (int k = 0; f && k < 1024; ++k) {
-            NameId n;
-            if (Rd(f + kFieldName, &n) && n == name) {
-                if (owner) *owner = st;
-                return f;
-            }
-            f = Ptr(f, kFieldNext);
-        }
-        st = Ptr(st, kStructSuper);
-    }
-    return nullptr;
+    return guard::FindPropertyWithOwner(st, name, owner, 24, 1024);
 }
-bool HasSuper(const uint8_t* cls, const uint8_t* owner)
-{
-    for (int depth = 0; cls && owner && depth < 24; ++depth) {
-        if (cls == owner) return true;
-        cls = Ptr(cls, kStructSuper);
-    }
-    return false;
-}
+bool HasSuper(const uint8_t* cls, const uint8_t* owner) { return guard::HasSuperPtr(cls, owner, 24); }
 // An FBoolProperty's byte (base + its offset + ByteOffset), ByteMask and FieldMask
 bool BoolLoc(const uint8_t* f, uint32_t base, uint32_t* byte, uint8_t* mask, uint8_t* field)
 {
-    uint8_t bo = 0, m = 0, fm = 0;
-    const uint32_t off = OffsetOf(f);
-    if (!f || off >= 0x4000 || !FieldClassIs(f, g.boolName) || !Rd(f + kBoolByteOffset, &bo) || !Rd(f + kBoolByteMask, &m) ||
-        !Rd(f + kBoolFieldMask, &fm) || !m)
-        return false;
-    *byte = base + off + bo;
-    *mask = m;
-    if (field) *field = fm ? fm : m;
-    return true;
+    return f && FieldClassIs(f, g.boolName) &&
+           guard::ReadBoolPropBit(f, base, byte, mask, field, 0x4000, /*allowZero=*/true);
 }
 void WriteBool(uint8_t* at, uint8_t mask, uint8_t field, bool v)
 {
@@ -1440,16 +1351,17 @@ struct IdleWatch {           // a status-effect component's idle state per sweep
 };
 IdleWatch g_watch[kIdleWatch];
 uint32_t g_sweepNo = 0;
+#ifdef OPF_SELFTEST
 int64_t g_tIdleMs = -1;      // self-test clock (ms; -1 = the real one)
+#endif
 std::atomic<uint64_t> g_idleRestored{0}, g_idleFlags{0}, g_idleLeft{0}, g_idleSweeps{0};
 std::atomic<uint64_t> g_idleBusy{0}, g_idleIdle{0}, g_idleUnknown{0};  // component states read by the sweep
 int64_t IdleNowMs()
 {
+#ifdef OPF_SELFTEST
     if (g_tIdleMs >= 0) return g_tIdleMs;
-    static const int64_t freq = [] { LARGE_INTEGER f{}; QueryPerformanceFrequency(&f); return f.QuadPart > 0 ? f.QuadPart : 1; }();
-    LARGE_INTEGER c{};
-    QueryPerformanceCounter(&c);
-    return c.QuadPart / (freq / 1000 > 0 ? freq / 1000 : 1);
+#endif
+    return static_cast<int64_t>(util::NowUs() / 1000ull);
 }
 bool IdleNames()
 {
@@ -1627,23 +1539,16 @@ bool HookPreGc(bool beforeGameCode)
         Log("[switchlook] no free memory near the game's code for the pre-collection stub");
         return false;
     }
-    const int64_t rel = stub - (at + 5);
-    if (rel != static_cast<int32_t>(rel)) {
+    void* const hook = reinterpret_cast<void*>(&PreGcHook);
+    x64::Emitter em(stub, 32);
+    em.bytes(kPreGcEpilogue, sizeof kPreGcEpilogue).jmpAbs(hook);
+    if (!em.ok() || !rollback::SealExecMemoryOrFree(stub, 32, "switchlook")) return false;
+    uint8_t jmp[5]{0xE9, 0, 0, 0, 0};
+    if (!guard::EncodeRel32(jmp + 1, at + 5, stub)) {
         FreeOwnCode(stub);
         Log("[switchlook] the pre-collection stub is out of a jmp's reach");
         return false;
     }
-    void* const hook = reinterpret_cast<void*>(&PreGcHook);
-    const uint8_t jmpAbs[6] = {0xFF, 0x25, 0, 0, 0, 0};
-    memcpy(stub, kPreGcEpilogue, sizeof kPreGcEpilogue);
-    memcpy(stub + 5, jmpAbs, sizeof jmpAbs);
-    memcpy(stub + 11, &hook, sizeof hook);
-    if (!rollback::SealExecMemoryOrFree(stub, 32, "switchlook")) {
-        return false;
-    }
-    uint8_t jmp[5] = {0xE9, 0, 0, 0, 0};
-    const int32_t rel32 = static_cast<int32_t>(rel);
-    memcpy(jmp + 1, &rel32, sizeof rel32);
     const uintptr_t a = reinterpret_cast<uintptr_t>(at);
     const rollback::RollbackOutcome outcome =
         rollback::CommitSingleSiteAtomic(at, kPreGcEpilogue, jmp, sizeof jmp, beforeGameCode, stub, {}, "switchlook");
@@ -1661,36 +1566,10 @@ bool HookPreGc(bool beforeGameCode)
     return ok;
 }
 
-// An entry detour: the first 5 bytes go to a trampoline that jumps back to fn + 5; fn starts with a jmp to a stub that
-// jumps to the hook (one aligned qword written atomically: safe while the game runs).
 bool Detour(uint8_t* fn, void* hook, uint8_t* region, bool beforeGameCode, const uint8_t* prologue = kPrologue,
             bool* canClearOrig = nullptr)
 {
-    if (canClearOrig) *canClearOrig = false;
-    const int64_t rel = (region + 32) - (fn + 5);
-    if (memcmp(fn, prologue, 5) != 0 || rel != static_cast<int32_t>(rel)) {
-        FreeOwnCode(region);
-        if (canClearOrig) *canClearOrig = true;
-        return false;
-    }
-    const uint8_t jmpAbs[6] = {0xFF, 0x25, 0, 0, 0, 0};
-    uint8_t* const resume = fn + 5;
-    memcpy(region, prologue, 5);
-    memcpy(region + 5, jmpAbs, sizeof jmpAbs);
-    memcpy(region + 11, &resume, sizeof resume);
-    memcpy(region + 32, jmpAbs, sizeof jmpAbs);
-    memcpy(region + 38, &hook, sizeof hook);
-    if (!rollback::SealExecMemoryOrFree(region, 64, "switchlook")) {
-        if (canClearOrig) *canClearOrig = true;
-        return false;
-    }
-    uint8_t jmp[5] = {0xE9, 0, 0, 0, 0};
-    const int32_t rel32 = static_cast<int32_t>(rel);
-    memcpy(jmp + 1, &rel32, sizeof rel32);
-    const rollback::RollbackOutcome outcome =
-        rollback::CommitSingleSiteAtomic(fn, prologue, jmp, sizeof jmp, beforeGameCode, region, {}, "switchlook");
-    if (canClearOrig) *canClearOrig = outcome.canClearOriginals;
-    return outcome.applied;
+    return guard::CommitEntryDetour5(fn, hook, region, beforeGameCode, prologue, "switchlook", canClearOrig);
 }
 
 }  // namespace
@@ -1836,7 +1715,9 @@ void SwitchLookRestoreFrameEnd()
     }
 }
 
+#ifdef OPF_SELFTEST
 uint64_t SwitchLookRestorePreGcCalls() { return g_preGcCalls.load(); }
+#endif
 
 void LogSwitchLookRestoreStats()
 {
@@ -1879,6 +1760,7 @@ void LogSwitchLookRestoreStats()
             static_cast<unsigned long long>(g_idleUnknown.load()));
 }
 
+#ifdef OPF_SELFTEST
 // ---- self-test: the rules on fake objects (a fake GUObjectArray, the blueprint class, its two functions and their
 // locals, components with material slots, the call's bytecode), through the hook itself ----
 namespace {
@@ -3350,5 +3232,6 @@ int SwitchLookRestoreTestLogic()
     g_capFull = 0;
     return fail;
 }
+#endif  // OPF_SELFTEST
 
 }  // namespace opf

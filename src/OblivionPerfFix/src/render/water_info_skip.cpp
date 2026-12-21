@@ -42,6 +42,7 @@
 // 0x4A8 of GDynamicRHI: flushes the RHI thread, waits for the GPU; for tests only); it also logs every redraw's changed
 // pixels per channel and the landscape components that came or went. The public build has none of it (WI-S2).
 #include "common.h"
+#include "util.h"
 #include "water_zone.h"  // WaterHeightExtents / GroundZMin: the layout WaterInfoSpread also reads (rev130f WS-S3)
 
 #include <algorithm>
@@ -129,18 +130,7 @@ constexpr size_t kMaxZones = 64;
 std::vector<ZoneState> g_zones;
 std::atomic<uint64_t> g_calls{0}, g_skipped{0}, g_candidates{0}, g_forgets{0};
 
-template <class T> T Rd(const uint8_t* p) { T v; memcpy(&v, p, sizeof v); return v; }
-
-bool ReadMem(void* dst, const void* src, size_t n)  // SEH only here: the callers hold C++ objects
-{
-    __try {
-        memcpy(dst, src, n);
-        return true;
-    } __except (EXCEPTION_EXECUTE_HANDLER) {
-        return false;
-    }
-}
-template <class T> bool Get(const uint8_t* p, T* v) { return p && ReadMem(v, p, sizeof(T)); }
+template <class T> bool Get(const uint8_t* p, T* v) { return p && util::SafeRead(p, *v); }
 
 const uint8_t* Resolve(uint64_t weak)  // TWeakObjectPtr {ObjectIndex, SerialNumber} -> object, nullptr if stale
 {
@@ -162,7 +152,7 @@ const uint8_t* Resolve(uint64_t weak)  // TWeakObjectPtr {ObjectIndex, SerialNum
 bool Put(std::vector<uint8_t>& out, const uint8_t* p, size_t n)  // false = not readable
 {
     uint8_t buf[64];
-    if (n > sizeof buf || !p || !ReadMem(buf, p, n)) return false;
+    if (n > sizeof buf || !p || !util::SafeCopyRead(buf, p, n)) return false;
     out.insert(out.end(), buf, buf + n);
     return true;
 }
@@ -195,7 +185,7 @@ bool MakeFingerprint(const uint8_t* ctx, Fingerprint* fp, std::vector<std::pair<
     int32_t nb = 0;
     if (!Get(ctx + kCtxBodies, &bodies) || !Get(ctx + kCtxBodies + 8, &nb) || nb < 0 || nb > 10000 || (nb && !bodies)) return false;
     std::vector<const uint8_t*> bs(static_cast<size_t>(nb));
-    if (nb && !ReadMem(bs.data(), bodies, sizeof(void*) * nb)) return false;
+    if (nb && !util::SafeCopyRead(bs.data(), bodies, sizeof(void*) * nb)) return false;
     std::sort(bs.begin(), bs.end());
     for (const uint8_t* b : bs) {
         PutValue(fp->bytes, &b, 8);
@@ -216,13 +206,13 @@ bool MakeFingerprint(const uint8_t* ctx, Fingerprint* fp, std::vector<std::pair<
     int32_t ng = 0;
     if (!Get(ctx + kCtxGround, &ground) || !Get(ctx + kCtxGround + 8, &ng) || ng < 0 || ng > 100000 || (ng && !ground)) return false;
     fp->ground.resize(static_cast<size_t>(ng));
-    if (ng && !ReadMem(fp->ground.data(), ground, 8 * static_cast<size_t>(ng))) return false;
+    if (ng && !util::SafeCopyRead(fp->ground.data(), ground, 8 * static_cast<size_t>(ng))) return false;
     std::sort(fp->ground.begin(), fp->ground.end());
     for (uint64_t g : fp->ground) {
         PutValue(fp->bytes, &g, 8);
         const uint8_t* c = Resolve(g);
         double bnd[7];
-        if (!c || !ReadMem(bnd, c + kBounds, sizeof bnd)) {
+        if (!c || !util::SafeCopyRead(bnd, c + kBounds, sizeof bnd)) {
             const uint64_t none = ~0ull;
             PutValue(fp->bytes, &none, 8);
             continue;
@@ -302,7 +292,7 @@ bool WaterInfoSkipGt(const uint8_t* ctx)
     Fingerprint fp;
     std::vector<std::pair<uint64_t, std::array<double, 4>>> xy;
     const bool ok = MakeFingerprint(ctx, &fp, &xy);
-    const void* zone = Rd<const void*>(ctx + kCtxZone);
+    const void* zone = util::ReadUnaligned<const void*>(ctx + kCtxZone);
     int32_t zi = -1, zs = 0;
     if (!Get(static_cast<const uint8_t*>(zone) + 0xC, &zi)) zi = -1;  // UObjectBase::InternalIndex
     if (zi >= 0 && g_objArray) {
@@ -346,7 +336,19 @@ bool WaterInfoSkipGt(const uint8_t* ctx)
     return false;
 }
 
+void LogWaterInfoSkipStats()
+{
+    if (!g_installed) return;
+    static uint64_t logged = ~0ull;
+    const uint64_t calls = g_calls.load();
+    if (calls == logged) return;
+    logged = calls;
+    Log("[waterinfo] WaterInfoSkip mode %d (since start): redraws asked %llu, same inputs %llu, skipped %llu",
+        g_mode.load(), static_cast<unsigned long long>(calls), static_cast<unsigned long long>(g_candidates.load()),
+        static_cast<unsigned long long>(g_skipped.load()));
+}
 
+#ifdef OPF_SELFTEST
 // Self-test: the game-thread decision with fakes (zone, render target, bodies, owner, meshes, landscape component, GUObjectArray).
 int WaterInfoSkipTestLogic()
 {
@@ -497,17 +499,6 @@ const char* WaterInfoSkipTestPins(const GameModule& game, uint8_t* fn)
     const char* why = nullptr;
     return CheckPins(game, fn, &why) ? nullptr : why;
 }
-
-void LogWaterInfoSkipStats()
-{
-    if (!g_installed) return;
-    static uint64_t logged = ~0ull;
-    const uint64_t calls = g_calls.load();
-    if (calls == logged) return;
-    logged = calls;
-    Log("[waterinfo] WaterInfoSkip mode %d (since start): redraws asked %llu, same inputs %llu, skipped %llu",
-        g_mode.load(), static_cast<unsigned long long>(calls), static_cast<unsigned long long>(g_candidates.load()),
-        static_cast<unsigned long long>(g_skipped.load()));
-}
+#endif  // OPF_SELFTEST
 
 }  // namespace opf

@@ -343,6 +343,7 @@ void LogVtGatherParallelStats()
         cur[0], cur[1], cur[2], g_targetTasks, kHiPriTaskPri);
 }
 
+#ifdef OPF_SELFTEST
 bool VtGatherParallelTestDiscover(const GameModule& game, VtGatherParallelInfoOut* out, const char** why)
 {
     DiscoveredSites s{};
@@ -398,5 +399,6 @@ int VtGatherParallelTestUnit()
 
     return fail;
 }
+#endif  // OPF_SELFTEST
 
 }  // namespace opf

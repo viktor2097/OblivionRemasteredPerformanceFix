@@ -72,7 +72,10 @@
 // Every site is found by byte pattern or as the only .rdata slot holding a matched function; offsets are read from
 // the matched code where they vary; the fix stays off with a log line if anything does not match.
 #include "common.h"
+#include "npc_common.h"
+#include "pattern.h"
 #include "rollback_safe.h"
+#include "util.h"
 
 #include <algorithm>
 #include <atomic>
@@ -403,11 +406,7 @@ struct Stats {
         stageBSkippedAtDispatch{}, stageBRequeued{}, stageBStale{}, stageBFallback{};
 };
 
-void AtomicMax(std::atomic<uint64_t>& a, uint64_t v)
-{
-    uint64_t cur = a.load(std::memory_order_relaxed);
-    while (v > cur && !a.compare_exchange_weak(cur, v, std::memory_order_relaxed)) {}
-}
+using util::AtomicMax;
 
 struct State {
     bool found = false, installed = false;
@@ -623,35 +622,19 @@ Stats s;
 uint64_t NowUs()
 {
     if (g.testClock) return g.testClock();
-    static LARGE_INTEGER freq{};
-    if (!freq.QuadPart) QueryPerformanceFrequency(&freq);
-    LARGE_INTEGER t;
-    QueryPerformanceCounter(&t);
-    return QpcToMicroseconds(static_cast<uint64_t>(t.QuadPart), static_cast<uint64_t>(freq.QuadPart));
+    return util::NowUs();
 }
 
-uint32_t Disp32(const uint8_t* at) { uint32_t v; memcpy(&v, at, 4); return v; }
+uint32_t Disp32(const uint8_t* at) { return util::ReadUnaligned<uint32_t>(at); }
 
 // The only .rdata qword holding this code address (a vtable slot), or nullptr.
-void** FindSlot(const GameModule& game, const void* target)
-{
-    void** found = nullptr;
-    int hits = 0;
-    const uintptr_t want = reinterpret_cast<uintptr_t>(target);
-    for (uint8_t* p = game.rdata.begin; p + 8 <= game.rdata.end; p += 8)
-        if (*reinterpret_cast<const uintptr_t*>(p) == want) { found = reinterpret_cast<void**>(p); ++hits; }
-    return hits == 1 ? found : nullptr;
-}
+void** FindSlot(const GameModule& game, const void* target) { return npc::FindUniqueRdataSlot(game, target); }
 
 int FindSlots(const GameModule& game, const void* target, void*** out, int max)
 {
-    int n = 0;
-    const uintptr_t want = reinterpret_cast<uintptr_t>(target);
-    for (uint8_t* p = game.rdata.begin; p + 8 <= game.rdata.end; p += 8)
-        if (*reinterpret_cast<const uintptr_t*>(p) == want) {
-            if (n < max) out[n] = reinterpret_cast<void**>(p);
-            ++n;
-        }
+    const auto slots = npc::FindRdataSlots(game, target);
+    const int n = static_cast<int>(slots.size());
+    for (int i = 0; i < n && i < max; ++i) out[i] = slots[i];
     return n;
 }
 
@@ -672,10 +655,9 @@ std::vector<uint8_t*> NativeThunks(const GameModule& game, const char* name)
     const size_t len = strlen(name) + 1;
     for (uint8_t* p = game.rdata.begin + 1; p + len <= game.rdata.end; ++p) {
         if (p[-1] != 0 || memcmp(p, name, len) != 0) continue;
-        const uintptr_t str = reinterpret_cast<uintptr_t>(p);
-        for (uint8_t* q = game.rdata.begin; q + 16 <= game.rdata.end; q += 8) {
-            if (*reinterpret_cast<const uintptr_t*>(q) != str) continue;
-            uint8_t* thunk = *reinterpret_cast<uint8_t**>(q + 8);
+        for (void** slot : npc::FindRdataSlots(game, p)) {
+            if (reinterpret_cast<uint8_t*>(slot + 2) > game.rdata.end) continue;
+            auto* thunk = static_cast<uint8_t*>(slot[1]);
             if (game.text.Contains(thunk) && game.text.Contains(thunk + 0x100)) out.push_back(thunk);
         }
     }
@@ -685,10 +667,7 @@ std::vector<uint8_t*> NativeThunks(const GameModule& game, const char* name)
 // First match of the pattern within [from, from+span), or nullptr.
 uint8_t* FindNear(uint8_t* from, size_t span, const char* pattern)
 {
-    const Pattern p = ParsePattern(pattern);
-    for (size_t i = 0; i + p.size() <= span; ++i)
-        if (MatchesAt(from + i, p)) return from + i;
-    return nullptr;
+    return npc::FindFirstNearPattern(from, span, pattern);
 }
 
 bool FindPairing(const GameModule& game)
@@ -1481,23 +1460,14 @@ bool InstallStageBAnimDefer(bool beforeGameCode)
         Log("[npcpacing] Stage B anim-eval deferral: no memory near game code, not installed");
         return false;
     }
-    const int64_t rel64 = stub - (site + 5);
-    if (rel64 != static_cast<int32_t>(rel64)) {
+    rollback::PatchSite patchSite{};
+    if (!npc::MakeRel5Patch(site, 0xE8, stub, &patchSite)) {
         FreeOwnCode(stub);
         Log("[npcpacing] Stage B anim-eval deferral: stub out of rel32 range, not installed");
         return false;
     }
-    uint8_t code[14] = {0xFF, 0x25, 0, 0, 0, 0};  // jmp [rip+0]; dq StageBPostProcLayersHook
-    const uint64_t hook = reinterpret_cast<uint64_t>(&StageBPostProcLayersHook);
-    memcpy(code + 6, &hook, 8);
-    memcpy(stub, code, sizeof code);
-    if (!rollback::SealExecMemoryOrFree(stub, 16, "npcpacing")) {
-        return false;
-    }
-    const int32_t rel = static_cast<int32_t>(rel64);
-    uint8_t insn[5] = {0xE8};
-    memcpy(insn + 1, &rel, 4);
-    const rollback::PatchSite patchSite = rollback::PatchSite::MakeCode(site, insn, sizeof insn);
+    npc::WriteJumpStub(stub, reinterpret_cast<const void*>(&StageBPostProcLayersHook));
+    if (!rollback::SealExecMemoryOrFree(stub, 16, "npcpacing")) return false;
     const rollback::RollbackOutcome ro =
         rollback::ApplyPatchTransaction(std::span<const rollback::PatchSite>(&patchSite, 1), stub, rollback::UnwindReg{},
                                         /*liveExposed=*/false, "npcpacing");
@@ -1565,6 +1535,7 @@ bool ActorLocation(const uint8_t* obj, double* x, double* y, double* z)
     return std::isfinite(*x) && std::isfinite(*y) && std::isfinite(*z);
 }
 
+#ifdef OPF_SELFTEST
 // Self-test: the old reads (before 2026-11-28) and the new path on fake objects: an actor (two classes deep), its child class,
 // a non-actor with an invalid pointer at the root offset, an actor without a root, a root whose outer is another object.
 bool ActorLocationGuarded(const uint8_t* obj, double* x, double* y, double* z);
@@ -1681,6 +1652,7 @@ int ActorLocationSelfTest(char* why, size_t cap)
 }  // namespace
 int NpcPacingActorLocationSelfTest(char* why, size_t cap) { return ActorLocationSelfTest(why, cap); }
 namespace {
+#endif  // OPF_SELFTEST
 
 // ActorLocation for any object of an owner chain: a smaller object (an equipment or hair delegate's owner, e.g. the
 // character's body pairing component) has no root component at that offset, and the word read there can be an invalid
@@ -4040,8 +4012,10 @@ ExecFn const kExecuteHooks[kNumDelegates] = {&ExecuteHook<kAppearance>, &Execute
 
 // CmdMemPregrow self-test: MaxTickRateHook must call CmdMemPregrowFrame (its code is searched for the call).
 const void* NpcPacingMaxTickHookCode() { return reinterpret_cast<const void*>(&MaxTickRateHook); }
+#ifdef OPF_SELFTEST
 const void* NpcPacingRunHookCode() { return reinterpret_cast<const void*>(&RunSessionHook); }  // MapOpenSplit's self-test
 const void* NpcPacingFrameRunCode() { return reinterpret_cast<const void*>(&FrameRun); }       // ... (FrameRun may be inlined)
+#endif  // OPF_SELFTEST
 bool NpcPacingCapHooked() { return g.origMaxTick && g.numMaxTickSlots > 0; }  // MapOpenSplit: the frame-rate cap hook is in
 
 
@@ -4149,11 +4123,13 @@ void SetNpcPacingBaseGate(int value)
             us && !g.origMaxTick && !g.testClock ? " ms; not available: the frame-rate cap's sleep was not found" : us ? " ms" : "");
 }
 
+#ifdef OPF_SELFTEST
 // self-test: the fade hold's step for an actor (GateFadeStep)
 float NpcPacingTestFadeHold(const void* actor, float* value, float floor, float rate, float dt)
 {
     return GateFadeStep(reinterpret_cast<uintptr_t>(actor), value, floor, rate, dt);
 }
+#endif  // OPF_SELFTEST
 
 void SetNpcPacingGateBounds(int boundFrames, int calmMs, int nearM, int fadeHoldMs)
 {
@@ -4184,6 +4160,7 @@ void SetNpcPacingGateDueHold(int on)
 }
 
 
+#ifdef OPF_SELFTEST
 void NpcPacingTestFrameEdge()
 {
     const uint64_t t = NowUs();
@@ -4191,6 +4168,7 @@ void NpcPacingTestFrameEdge()
     g.lastPeriodUs = g.lastPaceEnd && t - g.lastPaceEnd > g.unitUs ? t - g.lastPaceEnd - g.unitUs : 0;  // as MaxTickRateHook
     g.lastPaceEnd = t;
 }
+#endif  // OPF_SELFTEST
 
 void SetNpcPacingLeanFlowDrain(bool on)
 {
@@ -4433,23 +4411,14 @@ bool InstallFadeInUnseen(bool beforeGameCode)
         Log("[fadeunseen] no memory near the game's code: FadeInUnseen not installed");
         return false;
     }
-    const int64_t rel64 = stub - (u.jmp + 5);
-    if (rel64 != static_cast<int32_t>(rel64)) {
+    rollback::PatchSite patchSite{};
+    if (!npc::MakeRel5Patch(u.jmp, 0xE9, stub, &patchSite)) {
         FreeOwnCode(stub);
         Log("[fadeunseen] stub out of rel32 range: FadeInUnseen not installed");
         return false;
     }
-    uint8_t code[14] = {0xFF, 0x25, 0, 0, 0, 0};  // jmp [rip+0]; dq FadeTickHook
-    const uint64_t hook = reinterpret_cast<uint64_t>(&FadeTickHook);
-    memcpy(code + 6, &hook, 8);
-    memcpy(stub, code, sizeof code);
-    if (!rollback::SealExecMemoryOrFree(stub, 16, "fadeunseen")) {
-        return false;
-    }
-    const int32_t rel = static_cast<int32_t>(rel64);
-    uint8_t insn[5] = {0xE9};
-    memcpy(insn + 1, &rel, 4);
-    const rollback::PatchSite patchSite = rollback::PatchSite::MakeCode(u.jmp, insn, sizeof insn);
+    npc::WriteJumpStub(stub, reinterpret_cast<const void*>(&FadeTickHook));
+    if (!rollback::SealExecMemoryOrFree(stub, 16, "fadeunseen")) return false;
     const rollback::RollbackOutcome ro = rollback::ApplyPatchTransaction(
         std::span<const rollback::PatchSite>(&patchSite, 1), stub, rollback::UnwindReg{}, /*liveExposed=*/false, "fadeunseen");
     if (!ro.applied) {
@@ -4496,6 +4465,7 @@ bool FadeInUnseenInfo(uint32_t* jmpRva, uint32_t* bodyRva, uint32_t* list, uint3
     *staticClassRva = static_cast<uint32_t>(reinterpret_cast<uint8_t*>(u.staticMesh) - base);
     return true;
 }
+#ifdef OPF_SELFTEST
 void FadeInUnseenTestSlack(double seconds) { u.testSlack = seconds; }
 int FadeInUnseenTestTick(uint8_t* comp, int mode, double (*now)(), const uint8_t* (*staticMesh)())
 {
@@ -4510,6 +4480,7 @@ int FadeInUnseenTestTick(uint8_t* comp, int mode, double (*now)(), const uint8_t
     u.staticMesh = savedSm;
     return r;
 }
+#endif  // OPF_SELFTEST
 
 void LogNpcPacingStats()
 {
@@ -4666,12 +4637,14 @@ bool NpcPacingStillDistant(uint64_t ownerWeak)
 }
 
 bool NpcPacingOnGameThread() { return OnGameThread(); }  // MapPopupSpread (port130k): the pairing hooks' game thread
+#ifdef OPF_SELFTEST
 uint32_t NpcPacingTestGameThread(uint32_t id)  // self-test: the game thread's id; returns the one it replaces
 {
     const uint32_t was = g.gtId;
     g.gtId = id;
     return was;
 }
+#endif  // OPF_SELFTEST
 
 bool NpcPacingPlayerPos(double* x, double* y, double* z)
 {
@@ -4761,6 +4734,7 @@ bool NpcPacingInfo(NpcPacingInfoOut* out)
     return true;
 }
 
+#ifdef OPF_SELFTEST
 void NpcPacingTestSetup(const NpcPacingTestFakes& f)
 {
     g.testAnyCaller = true;
@@ -4810,6 +4784,7 @@ void NpcPacingTestRendered(bool (*rendered)(const void* actor)) { g.testRendered
 void NpcPacingTestFadeValue(float (*fade)(const void* actor)) { g.testFade = fade; }
 void NpcPacingTestGameValue(float (*value)(const void* actor)) { g.testGameValue = value; }
 float NpcPacingTestGatePeriodS() { return GatePeriodS(); }
+#endif  // OPF_SELFTEST
 
 uint64_t NpcPacingFrame() { return g.frame; }  // RigTraceReuse's stats line
 // MapOpenSplit (menus/map_open_split.cpp), game thread: the map open command `cmd` runs in FrameRun's own run loop at the
@@ -4849,6 +4824,7 @@ bool NpcPacingFrameClock(uint64_t* startUs, uint64_t* elapsedUs)
     return true;
 }
 
+#ifdef OPF_SELFTEST
 NpcPacingTestState NpcPacingTestRead()
 {
     NpcPacingTestState t{};
@@ -4861,6 +4837,7 @@ NpcPacingTestState NpcPacingTestRead()
     t.heldFrames = g.heldFrames;
     return t;
 }
+#endif  // OPF_SELFTEST
 
 
 // The engine's one GetMaxTickRate call through CapRateHook (CapSleepSkip and MenuCloseCapSkip share it; written once).
@@ -5014,6 +4991,7 @@ void LogCapSleepSkipStats()
         ng ? " (lab CapSleepSkipAddBack=0: not given back)" : "", static_cast<U>(nw), static_cast<U>(cb), cbUs / 1000.0, static_cast<U>(su));
 }
 
+#ifdef OPF_SELFTEST
 // Self-tests. Site: the GetMaxTickRate call CapSleepSkip patches is `call [rax+slot]` with NpcCreationPacing's slot.
 bool CapSleepSkipTestSite(const GameModule& game)
 {
@@ -5455,224 +5433,6 @@ bool NpcPacingTestAnimBusyCheckObj(int type, const uint8_t* inst, const uint8_t*
                                            headOff, appearOff, appearHeadWeakOff, fadeOwnerOff);
 }
 
-bool NpcPacingTestStageBUnit()
-{
-    // Save all touched State & Stats fields so this test leaves zero side effects.
-    const DWORD savedGt = g.gtId;
-    const uint64_t savedFrame = g.frame;
-    const bool savedEnabled = g.enabled.load(std::memory_order_relaxed);
-    const bool savedAllow = g.allowDefer, savedAnimFound = g.animBusyFound, savedStageBFound = g.stageBFound;
-    const auto savedSkel = g.skeletalMeshClass;
-    const auto savedWeakGet = g.weakGet;
-    const auto savedWeakSet = g.weakSet;
-    const auto savedOrig = g.stageBLayersOrig;
-    const auto savedObjs = g.uobjObjects;
-    const auto savedNum = g.uobjNumElements;
-    const uint32_t savedMask = g.uobjUnusableMask, savedTask = g.animTaskOff, savedPostProc = g.postProcAnimOff;
-    const size_t savedPendN = g.stageBPendingN;
-
-    struct alignas(16) FakeCls {
-        uint8_t hdr[0x30]{};
-        const void* const* chain = nullptr;
-        int32_t depth = 0;
-        uint8_t pad[0x14]{};
-    };
-    struct alignas(16) FakeObj {
-        uint8_t b[0xE00]{};
-    };
-    struct FakeItem {
-        const uint8_t* obj = nullptr;
-        uint32_t flags = 0;
-        int32_t cluster = 0;
-        int32_t serial = 0;
-        int32_t pad = 0;
-    };
-    static_assert(sizeof(FakeItem) == 24, "FUObjectItem layout");
-
-    static FakeCls clsObj, clsSkel, clsAnim;
-    static const void* chObj[1] = {&clsObj.chain};
-    static const void* chSkel[2] = {&clsObj.chain, &clsSkel.chain};
-    static const void* chAnim[2] = {&clsObj.chain, &clsAnim.chain};
-    static FakeObj headMesh, postProc, postProc2;
-    static FakeItem items[16];
-    static uint8_t* chunkPtr = reinterpret_cast<uint8_t*>(items);
-    static uint8_t* const* chunks = &chunkPtr;
-    static int32_t numElems = 16;
-    static int origCalls = 0;
-    static uint8_t* lastPostProc = nullptr;
-
-    memset(&clsObj, 0, sizeof clsObj);
-    memset(&clsSkel, 0, sizeof clsSkel);
-    memset(&clsAnim, 0, sizeof clsAnim);
-    memset(&headMesh, 0, sizeof headMesh);
-    memset(&postProc, 0, sizeof postProc);
-    memset(&postProc2, 0, sizeof postProc2);
-    memset(items, 0, sizeof items);
-    origCalls = 0;
-    lastPostProc = nullptr;
-
-    clsObj.chain = chObj;
-    clsObj.depth = 0;
-    clsSkel.chain = chSkel;
-    clsSkel.depth = 1;
-    clsAnim.chain = chAnim;
-    clsAnim.depth = 1;
-
-    auto setIdx = [](uint8_t* p, int32_t idx, int32_t serial) {
-        memcpy(p + kObjInternalIndexOff, &idx, 4);
-        items[idx].obj = p;
-        items[idx].flags = 0;
-        items[idx].serial = serial;
-    };
-    auto setPtr = [](uint8_t* p, uint32_t off, const void* v) { memcpy(p + off, &v, 8); };
-    auto setU32 = [](uint8_t* p, uint32_t off, uint32_t v) { memcpy(p + off, &v, 4); };
-
-    setIdx(reinterpret_cast<uint8_t*>(&clsObj), 1, 101);
-    setIdx(reinterpret_cast<uint8_t*>(&clsSkel), 2, 102);
-    setIdx(reinterpret_cast<uint8_t*>(&clsAnim), 3, 103);
-    setIdx(headMesh.b, 4, 104);
-    setIdx(postProc.b, 5, 105);
-    setIdx(postProc2.b, 6, 106);
-
-    setPtr(reinterpret_cast<uint8_t*>(&clsObj), 0x10, &clsObj);
-    setPtr(reinterpret_cast<uint8_t*>(&clsSkel), 0x10, &clsObj);
-    setPtr(reinterpret_cast<uint8_t*>(&clsAnim), 0x10, &clsObj);
-    setPtr(headMesh.b, 0x10, &clsSkel);
-    setPtr(postProc.b, 0x10, &clsAnim);
-    setPtr(postProc.b, 0x20, headMesh.b);
-    setPtr(postProc2.b, 0x10, &clsAnim);
-    setPtr(postProc2.b, 0x20, headMesh.b);
-    setPtr(headMesh.b, 0x940, postProc.b);
-
-    auto fakeWeakGet = +[](const void* w) -> void* {
-        int32_t idx = -1, ser = 0;
-        memcpy(&idx, w, 4);
-        memcpy(&ser, static_cast<const uint8_t*>(w) + 4, 4);
-        if (ser == 0 || idx < 0 || idx >= numElems) return nullptr;
-        if (items[idx].serial != ser || (items[idx].flags & 0x30200000u) != 0) return nullptr;
-        return const_cast<uint8_t*>(items[idx].obj);
-    };
-    auto fakeWeakSet = +[](void* w, const void* obj) {
-        int32_t idx = -1, ser = 0;
-        if (obj) {
-            memcpy(&idx, static_cast<const uint8_t*>(obj) + kObjInternalIndexOff, 4);
-            if (idx >= 0 && idx < numElems && items[idx].obj == obj) ser = items[idx].serial;
-        }
-        memcpy(w, &idx, 4);
-        memcpy(static_cast<uint8_t*>(w) + 4, &ser, 4);
-    };
-    auto fakeOrig = +[](uint8_t* pp) {
-        ++origCalls;
-        lastPostProc = pp;
-    };
-    auto getSkel = +[]() -> const uint8_t* { return reinterpret_cast<const uint8_t*>(&clsSkel); };
-
-    g.gtId = GetCurrentThreadId();
-    g.frame = 100;
-    g.enabled.store(true, std::memory_order_relaxed);
-    g.allowDefer = true;
-    g.animBusyFound = true;
-    g.stageBFound = true;
-    g.skeletalMeshClass = getSkel;
-    g.weakGet = fakeWeakGet;
-    g.weakSet = fakeWeakSet;
-    g.stageBLayersOrig = fakeOrig;
-    g.uobjObjects = &chunks;
-    g.uobjNumElements = &numElems;
-    g.uobjUnusableMask = 0x30200000u;
-    g.animTaskOff = 0xDC0;
-    g.postProcAnimOff = 0x940;
-    g.stageBPendingN = 0;
-
-    // 1. [HeadMesh+0xDC0] == 0 -> immediate pass-through
-    StageBPostProcLayersHook(postProc.b);
-    const bool passThroughOk = (origCalls == 1 && lastPostProc == postProc.b && g.stageBPendingN == 0);
-
-    // 2. [HeadMesh+0xDC0] != 0 -> deferred + deduplicated; stays pending while busy (< 2 frames); flushes when task clears!
-    const void* fakeTask = reinterpret_cast<const void*>(static_cast<uintptr_t>(0xBEEF0010ull));
-    setPtr(headMesh.b, 0xDC0, fakeTask);
-    StageBPostProcLayersHook(postProc.b);
-    StageBPostProcLayersHook(postProc.b);  // duplicate must dedup
-    const bool deferredOk = (origCalls == 1 && g.stageBPendingN == 1);
-
-    g.frame = 101;
-    FlushDeferredStageBLayers(false);  // age == 1, still busy -> must stay deferred
-    const bool stillWaitingOk = (origCalls == 1 && g.stageBPendingN == 1);
-
-    setPtr(headMesh.b, 0xDC0, nullptr);
-    FlushDeferredStageBLayers(false);  // cleared -> must run now!
-    const bool flushOnClearOk = (origCalls == 2 && lastPostProc == postProc.b && g.stageBPendingN == 0);
-
-    // 3. Stale/destroyed/replaced safety: RF_BeginDestroyed, RF_FinishDestroyed, GUObjectArray Garbage, serial reuse, replaced postProc
-    bool staleAllOk = true;
-    for (int mode = 0; mode < 5; ++mode) {
-        setU32(postProc.b, kObjFlagsOff, 0);
-        setU32(headMesh.b, kObjFlagsOff, 0);
-        items[5].flags = 0;
-        items[5].serial = 105;
-        items[5].obj = postProc.b;
-        setPtr(headMesh.b, 0x940, postProc.b);
-        setPtr(headMesh.b, 0xDC0, fakeTask);
-        StageBPostProcLayersHook(postProc.b);
-        if (g.stageBPendingN != 1) staleAllOk = false;
-        setPtr(headMesh.b, 0xDC0, nullptr);
-        if (mode == 0) setU32(postProc.b, kObjFlagsOff, kRfBeginDestroyed);        // 0x00008000
-        else if (mode == 1) setU32(headMesh.b, kObjFlagsOff, kRfFinishDestroyed);  // 0x00010000
-        else if (mode == 2) items[5].flags = 0x00200000u;                          // GUObjectArray Garbage
-        else if (mode == 3) items[5].serial = 999;                                 // weak serial reuse
-        else if (mode == 4) setPtr(headMesh.b, 0x940, postProc2.b);                // PostProcessAnimInstance replaced
-        const int before = origCalls;
-        FlushDeferredStageBLayers(false);
-        if (origCalls != before || g.stageBPendingN != 0) staleAllOk = false;
-    }
-
-    // 4. Hard bound (age >= 2 frames while still busy) + force drain both flush cleanly without starvation
-    setU32(postProc.b, kObjFlagsOff, 0);
-    setU32(headMesh.b, kObjFlagsOff, 0);
-    items[5].flags = 0;
-    items[5].serial = 105;
-    setPtr(headMesh.b, 0x940, postProc.b);
-    setPtr(headMesh.b, 0xDC0, fakeTask);
-    g.frame = 200;
-    StageBPostProcLayersHook(postProc.b);
-    g.frame = 202;  // age == 2 >= kStageBMaxDelayFrames
-    FlushDeferredStageBLayers(false);
-    const bool hardBoundOk = (origCalls == 3 && g.stageBPendingN == 0);
-
-    g.frame = 210;
-    StageBPostProcLayersHook(postProc.b);
-    FlushDeferredStageBLayers(true);  // force drain at age 0
-    const bool forceDrainOk = (origCalls == 4 && g.stageBPendingN == 0);
-
-    // Clear test-generated counters and restore state
-    s.stageBChecked.store(0, std::memory_order_relaxed);
-    s.stageBDeferred.store(0, std::memory_order_relaxed);
-    s.stageBSelected.store(0, std::memory_order_relaxed);
-    s.stageBExecuted.store(0, std::memory_order_relaxed);
-    s.stageBFlushed.store(0, std::memory_order_relaxed);
-    s.stageBSkippedAtDispatch.store(0, std::memory_order_relaxed);
-    s.stageBRequeued.store(0, std::memory_order_relaxed);
-    s.stageBStale.store(0, std::memory_order_relaxed);
-    s.stageBFallback.store(0, std::memory_order_relaxed);
-    g.gtId = savedGt;
-    g.frame = savedFrame;
-    g.enabled.store(savedEnabled, std::memory_order_relaxed);
-    g.allowDefer = savedAllow;
-    g.animBusyFound = savedAnimFound;
-    g.stageBFound = savedStageBFound;
-    g.skeletalMeshClass = savedSkel;
-    g.weakGet = savedWeakGet;
-    g.weakSet = savedWeakSet;
-    g.stageBLayersOrig = savedOrig;
-    g.uobjObjects = savedObjs;
-    g.uobjNumElements = savedNum;
-    g.uobjUnusableMask = savedMask;
-    g.animTaskOff = savedTask;
-    g.postProcAnimOff = savedPostProc;
-    g.stageBPendingN = savedPendN;
-    return passThroughOk && deferredOk && stillWaitingOk && flushOnClearOk && staleAllOk && hardBoundOk && forceDrainOk;
-}
-
 void NpcPacingTestStageBCounts(uint64_t out[9], bool reset)
 {
     std::atomic<uint64_t>* const ptrs[9] = {
@@ -5685,27 +5445,9 @@ void NpcPacingTestStageBCounts(uint64_t out[9], bool reset)
     }
 }
 
-// Stage-B weak-identity unit test: verifies weak-identity re-resolution and re-validation across callbacks in a multi-item Stage B batch.
-// Covers: (1) mid-batch replacement of item B's PostProcessAnimInstance while old instance stays alive,
-// (2) mid-batch serial reuse / destruction of item B, (3) mid-batch newly-busy item B requeued with original deadline preserved,
-// (4) mid-batch re-entrant StageBPostProcLayersHook enqueue + busy -> deduplicated with earlier deadline preserved,
-// (5) force=true drains busy item B as fallback while still skipping destroyed/replaced item B,
-// (6) exact selected == executed + skippedAtDispatch accounting invariant.
-bool NpcPacingTestStageBWeakReResolveUnit()
-{
-    const DWORD savedGt = g.gtId;
-    const uint64_t savedFrame = g.frame;
-    const bool savedEnabled = g.enabled.load(std::memory_order_relaxed);
-    const bool savedAllow = g.allowDefer, savedAnimFound = g.animBusyFound, savedStageBFound = g.stageBFound;
-    const auto savedSkel = g.skeletalMeshClass;
-    const auto savedWeakGet = g.weakGet;
-    const auto savedWeakSet = g.weakSet;
-    const auto savedOrig = g.stageBLayersOrig;
-    const auto savedObjs = g.uobjObjects;
-    const auto savedNum = g.uobjNumElements;
-    const uint32_t savedMask = g.uobjUnusableMask, savedTask = g.animTaskOff, savedPostProc = g.postProcAnimOff;
-    const size_t savedPendN = g.stageBPendingN;
-
+namespace {
+// Shared RAII fixture for Stage-B deferral unit tests (NpcPacingTestStageBUnit & NpcPacingTestStageBWeakReResolveUnit).
+struct StageBTestEnv {
     struct alignas(16) FakeCls {
         uint8_t hdr[0x30]{};
         const void* const* chain = nullptr;
@@ -5724,78 +5466,48 @@ bool NpcPacingTestStageBWeakReResolveUnit()
     };
     static_assert(sizeof(FakeItem) == 24, "FUObjectItem layout");
 
-    static FakeCls clsObj, clsSkel, clsAnim;
-    static const void* chObj[1] = {&clsObj.chain};
-    static const void* chSkel[2] = {&clsObj.chain, &clsSkel.chain};
-    static const void* chAnim[2] = {&clsObj.chain, &clsAnim.chain};
-    static FakeObj meshA, ppA, meshB, ppB, ppB2;
-    static FakeItem items[16];
-    static uint8_t* chunkPtr = reinterpret_cast<uint8_t*>(items);
-    static uint8_t* const* chunks = &chunkPtr;
-    static int32_t numElems = 16;
-    static int callsA = 0, callsB = 0, callsOther = 0;
-    static int scenario = 0;
-    static const void* kFakeTask = reinterpret_cast<const void*>(static_cast<uintptr_t>(0xBEEF0020ull));
+    static inline FakeCls clsObj{}, clsSkel{}, clsAnim{};
+    static inline const void* chObj[1] = {&clsObj.chain};
+    static inline const void* chSkel[2] = {&clsObj.chain, &clsSkel.chain};
+    static inline const void* chAnim[2] = {&clsObj.chain, &clsAnim.chain};
+    static inline FakeItem items[16]{};
+    static inline uint8_t* chunkPtr = reinterpret_cast<uint8_t*>(items);
+    static inline uint8_t* const* chunks = &chunkPtr;
+    static inline int32_t numElems = 16;
 
-    auto setIdx = [](uint8_t* p, int32_t idx, int32_t serial) {
+    DWORD savedGt = g.gtId;
+    uint64_t savedFrame = g.frame;
+    bool savedEnabled = g.enabled.load(std::memory_order_relaxed);
+    bool savedAllow = g.allowDefer, savedAnimFound = g.animBusyFound, savedStageBFound = g.stageBFound;
+    StaticClassFn savedSkel = g.skeletalMeshClass;
+    WeakGetFn savedWeakGet = g.weakGet;
+    WeakSetFn savedWeakSet = g.weakSet;
+    StageBLayersFn savedOrig = g.stageBLayersOrig;
+    uint8_t* const* const* savedObjs = g.uobjObjects;
+    const int32_t* savedNum = g.uobjNumElements;
+    uint32_t savedMask = g.uobjUnusableMask, savedTask = g.animTaskOff, savedPostProc = g.postProcAnimOff;
+    size_t savedPendN = g.stageBPendingN;
+
+    static void SetIdx(uint8_t* p, int32_t idx, int32_t serial)
+    {
         memcpy(p + kObjInternalIndexOff, &idx, 4);
         items[idx].obj = p;
         items[idx].flags = 0;
         items[idx].serial = serial;
-    };
-    auto setPtr = [](uint8_t* p, uint32_t off, const void* v) { memcpy(p + off, &v, 8); };
-
-    auto resetFixture = [&]() {
-        memset(&clsObj, 0, sizeof clsObj);
-        memset(&clsSkel, 0, sizeof clsSkel);
-        memset(&clsAnim, 0, sizeof clsAnim);
-        memset(&meshA, 0, sizeof meshA);
-        memset(&ppA, 0, sizeof ppA);
-        memset(&meshB, 0, sizeof meshB);
-        memset(&ppB, 0, sizeof ppB);
-        memset(&ppB2, 0, sizeof ppB2);
-        memset(items, 0, sizeof items);
-        clsObj.chain = chObj;
-        clsObj.depth = 0;
-        clsSkel.chain = chSkel;
-        clsSkel.depth = 1;
-        clsAnim.chain = chAnim;
-        clsAnim.depth = 1;
-        setIdx(reinterpret_cast<uint8_t*>(&clsObj), 1, 101);
-        setIdx(reinterpret_cast<uint8_t*>(&clsSkel), 2, 102);
-        setIdx(reinterpret_cast<uint8_t*>(&clsAnim), 3, 103);
-        setIdx(meshA.b, 4, 204);
-        setIdx(ppA.b, 5, 205);
-        setIdx(meshB.b, 6, 206);
-        setIdx(ppB.b, 7, 207);
-        setIdx(ppB2.b, 8, 208);
-        setPtr(reinterpret_cast<uint8_t*>(&clsObj), 0x10, &clsObj);
-        setPtr(reinterpret_cast<uint8_t*>(&clsSkel), 0x10, &clsObj);
-        setPtr(reinterpret_cast<uint8_t*>(&clsAnim), 0x10, &clsObj);
-        setPtr(meshA.b, 0x10, &clsSkel);
-        setPtr(ppA.b, 0x10, &clsAnim);
-        setPtr(ppA.b, 0x20, meshA.b);
-        setPtr(meshA.b, 0x940, ppA.b);
-        setPtr(meshB.b, 0x10, &clsSkel);
-        setPtr(ppB.b, 0x10, &clsAnim);
-        setPtr(ppB.b, 0x20, meshB.b);
-        setPtr(ppB2.b, 0x10, &clsAnim);
-        setPtr(ppB2.b, 0x20, meshB.b);
-        setPtr(meshB.b, 0x940, ppB.b);
-        callsA = callsB = callsOther = 0;
-        g.stageBPendingN = 0;
-        NpcPacingTestStageBCounts(nullptr, true);
-    };
-
-    auto fakeWeakGet = +[](const void* w) -> void* {
+    }
+    static void SetPtr(uint8_t* p, uint32_t off, const void* v) { memcpy(p + off, &v, 8); }
+    static void SetU32(uint8_t* p, uint32_t off, uint32_t v) { memcpy(p + off, &v, 4); }
+    static void* FakeWeakGet(const void* w)
+    {
         int32_t idx = -1, ser = 0;
         memcpy(&idx, w, 4);
         memcpy(&ser, static_cast<const uint8_t*>(w) + 4, 4);
         if (ser == 0 || idx < 0 || idx >= numElems) return nullptr;
         if (items[idx].serial != ser || (items[idx].flags & 0x30200000u) != 0) return nullptr;
         return const_cast<uint8_t*>(items[idx].obj);
-    };
-    auto fakeWeakSet = +[](void* w, const void* obj) {
+    }
+    static void FakeWeakSet(void* w, const void* obj)
+    {
         int32_t idx = -1, ser = 0;
         if (obj) {
             memcpy(&idx, static_cast<const uint8_t*>(obj) + kObjInternalIndexOff, 4);
@@ -5803,67 +5515,239 @@ bool NpcPacingTestStageBWeakReResolveUnit()
         }
         memcpy(w, &idx, 4);
         memcpy(static_cast<uint8_t*>(w) + 4, &ser, 4);
+    }
+    static const uint8_t* GetSkelCls() { return reinterpret_cast<const uint8_t*>(&clsSkel); }
+
+    static void InitClasses()
+    {
+        memset(&clsObj, 0, sizeof clsObj);
+        memset(&clsSkel, 0, sizeof clsSkel);
+        memset(&clsAnim, 0, sizeof clsAnim);
+        memset(items, 0, sizeof items);
+        clsObj.chain = chObj;
+        clsObj.depth = 0;
+        clsSkel.chain = chSkel;
+        clsSkel.depth = 1;
+        clsAnim.chain = chAnim;
+        clsAnim.depth = 1;
+        SetIdx(reinterpret_cast<uint8_t*>(&clsObj), 1, 101);
+        SetIdx(reinterpret_cast<uint8_t*>(&clsSkel), 2, 102);
+        SetIdx(reinterpret_cast<uint8_t*>(&clsAnim), 3, 103);
+        SetPtr(reinterpret_cast<uint8_t*>(&clsObj), 0x10, &clsObj);
+        SetPtr(reinterpret_cast<uint8_t*>(&clsSkel), 0x10, &clsObj);
+        SetPtr(reinterpret_cast<uint8_t*>(&clsAnim), 0x10, &clsObj);
+    }
+
+    explicit StageBTestEnv(StageBLayersFn origFn)
+    {
+        g.gtId = GetCurrentThreadId();
+        g.enabled.store(true, std::memory_order_relaxed);
+        g.allowDefer = true;
+        g.animBusyFound = true;
+        g.stageBFound = true;
+        g.skeletalMeshClass = &GetSkelCls;
+        g.weakGet = &FakeWeakGet;
+        g.weakSet = &FakeWeakSet;
+        g.stageBLayersOrig = origFn;
+        g.uobjObjects = &chunks;
+        g.uobjNumElements = &numElems;
+        g.uobjUnusableMask = 0x30200000u;
+        g.animTaskOff = 0xDC0;
+        g.postProcAnimOff = 0x940;
+        g.stageBPendingN = 0;
+    }
+
+    ~StageBTestEnv()
+    {
+        NpcPacingTestStageBCounts(nullptr, true);
+        g.gtId = savedGt;
+        g.frame = savedFrame;
+        g.enabled.store(savedEnabled, std::memory_order_relaxed);
+        g.allowDefer = savedAllow;
+        g.animBusyFound = savedAnimFound;
+        g.stageBFound = savedStageBFound;
+        g.skeletalMeshClass = savedSkel;
+        g.weakGet = savedWeakGet;
+        g.weakSet = savedWeakSet;
+        g.stageBLayersOrig = savedOrig;
+        g.uobjObjects = savedObjs;
+        g.uobjNumElements = savedNum;
+        g.uobjUnusableMask = savedMask;
+        g.animTaskOff = savedTask;
+        g.postProcAnimOff = savedPostProc;
+        g.stageBPendingN = savedPendN;
+    }
+};
+}  // namespace
+
+bool NpcPacingTestStageBUnit()
+{
+    static StageBTestEnv::FakeObj headMesh, postProc, postProc2;
+    static int origCalls = 0;
+    static uint8_t* lastPostProc = nullptr;
+    memset(&headMesh, 0, sizeof headMesh);
+    memset(&postProc, 0, sizeof postProc);
+    memset(&postProc2, 0, sizeof postProc2);
+    origCalls = 0;
+    lastPostProc = nullptr;
+
+    StageBTestEnv::InitClasses();
+    StageBTestEnv::SetIdx(headMesh.b, 4, 104);
+    StageBTestEnv::SetIdx(postProc.b, 5, 105);
+    StageBTestEnv::SetIdx(postProc2.b, 6, 106);
+    StageBTestEnv::SetPtr(headMesh.b, 0x10, &StageBTestEnv::clsSkel);
+    StageBTestEnv::SetPtr(postProc.b, 0x10, &StageBTestEnv::clsAnim);
+    StageBTestEnv::SetPtr(postProc.b, 0x20, headMesh.b);
+    StageBTestEnv::SetPtr(postProc2.b, 0x10, &StageBTestEnv::clsAnim);
+    StageBTestEnv::SetPtr(postProc2.b, 0x20, headMesh.b);
+    StageBTestEnv::SetPtr(headMesh.b, 0x940, postProc.b);
+
+    StageBTestEnv env(+[](uint8_t* pp) {
+        ++origCalls;
+        lastPostProc = pp;
+    });
+    g.frame = 100;
+
+    // 1. [HeadMesh+0xDC0] == 0 -> immediate pass-through
+    StageBPostProcLayersHook(postProc.b);
+    const bool passThroughOk = (origCalls == 1 && lastPostProc == postProc.b && g.stageBPendingN == 0);
+
+    // 2. [HeadMesh+0xDC0] != 0 -> deferred + deduplicated; stays pending while busy (< 2 frames); flushes when task clears!
+    const void* fakeTask = reinterpret_cast<const void*>(static_cast<uintptr_t>(0xBEEF0010ull));
+    StageBTestEnv::SetPtr(headMesh.b, 0xDC0, fakeTask);
+    StageBPostProcLayersHook(postProc.b);
+    StageBPostProcLayersHook(postProc.b);  // duplicate must dedup
+    const bool deferredOk = (origCalls == 1 && g.stageBPendingN == 1);
+
+    g.frame = 101;
+    FlushDeferredStageBLayers(false);  // age == 1, still busy -> must stay deferred
+    const bool stillWaitingOk = (origCalls == 1 && g.stageBPendingN == 1);
+
+    StageBTestEnv::SetPtr(headMesh.b, 0xDC0, nullptr);
+    FlushDeferredStageBLayers(false);  // cleared -> must run now!
+    const bool flushOnClearOk = (origCalls == 2 && lastPostProc == postProc.b && g.stageBPendingN == 0);
+
+    // 3. Stale/destroyed/replaced safety: RF_BeginDestroyed, RF_FinishDestroyed, GUObjectArray Garbage, serial reuse, replaced postProc
+    bool staleAllOk = true;
+    for (int mode = 0; mode < 5; ++mode) {
+        StageBTestEnv::SetU32(postProc.b, kObjFlagsOff, 0);
+        StageBTestEnv::SetU32(headMesh.b, kObjFlagsOff, 0);
+        StageBTestEnv::items[5].flags = 0;
+        StageBTestEnv::items[5].serial = 105;
+        StageBTestEnv::items[5].obj = postProc.b;
+        StageBTestEnv::SetPtr(headMesh.b, 0x940, postProc.b);
+        StageBTestEnv::SetPtr(headMesh.b, 0xDC0, fakeTask);
+        StageBPostProcLayersHook(postProc.b);
+        if (g.stageBPendingN != 1) staleAllOk = false;
+        StageBTestEnv::SetPtr(headMesh.b, 0xDC0, nullptr);
+        if (mode == 0) StageBTestEnv::SetU32(postProc.b, kObjFlagsOff, kRfBeginDestroyed);        // 0x00008000
+        else if (mode == 1) StageBTestEnv::SetU32(headMesh.b, kObjFlagsOff, kRfFinishDestroyed);  // 0x00010000
+        else if (mode == 2) StageBTestEnv::items[5].flags = 0x00200000u;                          // GUObjectArray Garbage
+        else if (mode == 3) StageBTestEnv::items[5].serial = 999;                                 // weak serial reuse
+        else if (mode == 4) StageBTestEnv::SetPtr(headMesh.b, 0x940, postProc2.b);                // PostProcessAnimInstance replaced
+        const int before = origCalls;
+        FlushDeferredStageBLayers(false);
+        if (origCalls != before || g.stageBPendingN != 0) staleAllOk = false;
+    }
+
+    // 4. Hard bound (age >= 2 frames while still busy) + force drain both flush cleanly without starvation
+    StageBTestEnv::SetU32(postProc.b, kObjFlagsOff, 0);
+    StageBTestEnv::SetU32(headMesh.b, kObjFlagsOff, 0);
+    StageBTestEnv::items[5].flags = 0;
+    StageBTestEnv::items[5].serial = 105;
+    StageBTestEnv::SetPtr(headMesh.b, 0x940, postProc.b);
+    StageBTestEnv::SetPtr(headMesh.b, 0xDC0, fakeTask);
+    g.frame = 200;
+    StageBPostProcLayersHook(postProc.b);
+    g.frame = 202;  // age == 2 >= kStageBMaxDelayFrames
+    FlushDeferredStageBLayers(false);
+    const bool hardBoundOk = (origCalls == 3 && g.stageBPendingN == 0);
+
+    g.frame = 210;
+    StageBPostProcLayersHook(postProc.b);
+    FlushDeferredStageBLayers(true);  // force drain at age 0
+    const bool forceDrainOk = (origCalls == 4 && g.stageBPendingN == 0);
+
+    return passThroughOk && deferredOk && stillWaitingOk && flushOnClearOk && staleAllOk && hardBoundOk && forceDrainOk;
+}
+
+// Stage-B weak-identity unit test: verifies weak-identity re-resolution and re-validation across callbacks in a multi-item Stage B batch.
+// Covers: (1) mid-batch replacement of item B's PostProcessAnimInstance while old instance stays alive,
+// (2) mid-batch serial reuse / destruction of item B, (3) mid-batch newly-busy item B requeued with original deadline preserved,
+// (4) mid-batch re-entrant StageBPostProcLayersHook enqueue + busy -> deduplicated with earlier deadline preserved,
+// (5) force=true drains busy item B as fallback while still skipping destroyed/replaced item B,
+// (6) exact selected == executed + skippedAtDispatch accounting invariant.
+bool NpcPacingTestStageBWeakReResolveUnit()
+{
+    static StageBTestEnv::FakeObj meshA, ppA, meshB, ppB, ppB2;
+    static int callsA = 0, callsB = 0, callsOther = 0;
+    static int scenario = 0;
+    static const void* kFakeTask = reinterpret_cast<const void*>(static_cast<uintptr_t>(0xBEEF0020ull));
+
+    auto resetFixture = [&]() {
+        memset(&meshA, 0, sizeof meshA);
+        memset(&ppA, 0, sizeof ppA);
+        memset(&meshB, 0, sizeof meshB);
+        memset(&ppB, 0, sizeof ppB);
+        memset(&ppB2, 0, sizeof ppB2);
+        StageBTestEnv::InitClasses();
+        StageBTestEnv::SetIdx(meshA.b, 4, 204);
+        StageBTestEnv::SetIdx(ppA.b, 5, 205);
+        StageBTestEnv::SetIdx(meshB.b, 6, 206);
+        StageBTestEnv::SetIdx(ppB.b, 7, 207);
+        StageBTestEnv::SetIdx(ppB2.b, 8, 208);
+        StageBTestEnv::SetPtr(meshA.b, 0x10, &StageBTestEnv::clsSkel);
+        StageBTestEnv::SetPtr(ppA.b, 0x10, &StageBTestEnv::clsAnim);
+        StageBTestEnv::SetPtr(ppA.b, 0x20, meshA.b);
+        StageBTestEnv::SetPtr(meshA.b, 0x940, ppA.b);
+        StageBTestEnv::SetPtr(meshB.b, 0x10, &StageBTestEnv::clsSkel);
+        StageBTestEnv::SetPtr(ppB.b, 0x10, &StageBTestEnv::clsAnim);
+        StageBTestEnv::SetPtr(ppB.b, 0x20, meshB.b);
+        StageBTestEnv::SetPtr(ppB2.b, 0x10, &StageBTestEnv::clsAnim);
+        StageBTestEnv::SetPtr(ppB2.b, 0x20, meshB.b);
+        StageBTestEnv::SetPtr(meshB.b, 0x940, ppB.b);
+        callsA = callsB = callsOther = 0;
+        g.stageBPendingN = 0;
+        NpcPacingTestStageBCounts(nullptr, true);
     };
-    auto getSkel = +[]() -> const uint8_t* { return reinterpret_cast<const uint8_t*>(&clsSkel); };
-    auto fakeOrig = +[](uint8_t* pp) {
+
+    StageBTestEnv env(+[](uint8_t* pp) {
         if (pp == ppA.b) {
             ++callsA;
             if (scenario == 1) {
-                // Mid-batch: replace meshB->PostProcessAnimInstance while ppB stays completely alive!
                 const void* p2 = ppB2.b;
                 memcpy(meshB.b + 0x940, &p2, 8);
             } else if (scenario == 2) {
-                // Mid-batch: bump ppB serial (simulates destroy + slot reuse)
-                items[7].serial = 999;
+                StageBTestEnv::items[7].serial = 999;
             } else if (scenario == 3) {
-                // Mid-batch: mark meshB RF_BeginDestroyed
                 const uint32_t fl = kRfBeginDestroyed;
                 memcpy(meshB.b + kObjFlagsOff, &fl, 4);
             } else if (scenario == 4) {
-                // Mid-batch: kick off a NEW parallel anim eval task on meshB
                 memcpy(meshB.b + 0xDC0, &kFakeTask, 8);
             } else if (scenario == 5) {
-                // Mid-batch: kick off new parallel anim eval task on meshB AND re-entrantly enqueue ppB at newer frame!
                 memcpy(meshB.b + 0xDC0, &kFakeTask, 8);
                 StageBPostProcLayersHook(ppB.b);
             } else if (scenario == 6) {
-                // Mid-batch under force=true: kick off new parallel anim task on meshB (must still drain as fallback)
                 memcpy(meshB.b + 0xDC0, &kFakeTask, 8);
             } else if (scenario == 7) {
-                // Mid-batch under force=true: invalidate meshB via GUObjectArray Garbage flag (must still skip!)
-                items[6].flags = 0x00200000u;
+                StageBTestEnv::items[6].flags = 0x00200000u;
             }
         } else if (pp == ppB.b) {
             ++callsB;
         } else {
             ++callsOther;
         }
-    };
-
-    g.gtId = GetCurrentThreadId();
-    g.enabled.store(true, std::memory_order_relaxed);
-    g.allowDefer = true;
-    g.animBusyFound = true;
-    g.stageBFound = true;
-    g.skeletalMeshClass = getSkel;
-    g.weakGet = fakeWeakGet;
-    g.weakSet = fakeWeakSet;
-    g.stageBLayersOrig = fakeOrig;
-    g.uobjObjects = &chunks;
-    g.uobjNumElements = &numElems;
-    g.uobjUnusableMask = 0x30200000u;
-    g.animTaskOff = 0xDC0;
-    g.postProcAnimOff = 0x940;
+    });
 
     auto deferBothBusyThenIdle = [&](uint64_t deferFrame, uint64_t flushFrame) {
         g.frame = deferFrame;
-        setPtr(meshA.b, 0xDC0, kFakeTask);
-        setPtr(meshB.b, 0xDC0, kFakeTask);
+        StageBTestEnv::SetPtr(meshA.b, 0xDC0, kFakeTask);
+        StageBTestEnv::SetPtr(meshB.b, 0xDC0, kFakeTask);
         StageBPostProcLayersHook(ppA.b);
         StageBPostProcLayersHook(ppB.b);
         g.frame = flushFrame;
-        setPtr(meshA.b, 0xDC0, nullptr);
-        setPtr(meshB.b, 0xDC0, nullptr);
+        StageBTestEnv::SetPtr(meshA.b, 0xDC0, nullptr);
+        StageBTestEnv::SetPtr(meshB.b, 0xDC0, nullptr);
     };
 
     uint64_t c[9] = {};
@@ -5938,23 +5822,6 @@ bool NpcPacingTestStageBWeakReResolveUnit()
     const bool forceDeadOk = (callsA == 1 && callsB == 0 && g.stageBPendingN == 0 &&
                               c[2] == 2 && c[3] == 1 && c[5] == 1 && c[7] == 1);
 
-    NpcPacingTestStageBCounts(nullptr, true);
-    g.gtId = savedGt;
-    g.frame = savedFrame;
-    g.enabled.store(savedEnabled, std::memory_order_relaxed);
-    g.allowDefer = savedAllow;
-    g.animBusyFound = savedAnimFound;
-    g.stageBFound = savedStageBFound;
-    g.skeletalMeshClass = savedSkel;
-    g.weakGet = savedWeakGet;
-    g.weakSet = savedWeakSet;
-    g.stageBLayersOrig = savedOrig;
-    g.uobjObjects = savedObjs;
-    g.uobjNumElements = savedNum;
-    g.uobjUnusableMask = savedMask;
-    g.animTaskOff = savedTask;
-    g.postProcAnimOff = savedPostProc;
-    g.stageBPendingN = savedPendN;
     return replaceOk && serialOk && destroyedOk && requeueStep1Ok && requeueStep2Ok && dedupStep1Ok && dedupStep2Ok &&
            forceBusyOk && forceDeadOk;
 }
@@ -5973,5 +5840,6 @@ void NpcPacingTestAnimBusyCounts(uint64_t* deferred, uint64_t* fallbackBound, bo
         if (fallbackBound) *fallbackBound = s.animBusyFallbackBound.load(std::memory_order_relaxed);
     }
 }
+#endif  // OPF_SELFTEST
 
 }  // namespace opf

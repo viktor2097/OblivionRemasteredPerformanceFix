@@ -21,8 +21,7 @@
 // address: exe+0x492892E (SendCurrentPageUpdated, exe+0x4928920, also the end of Map_Update_Page_Handler) and exe+0x468BDD0 (the
 // Blueprint-callable setter). The opening's way (Set_Map_Page_Handler, exe+0x4733C70: title first, page after it) jumps into the setter. No text of ours, nothing written to the view model. Every other page change passes through untouched. Works with
 // UI mods: a changed page gets the same event any title change gives it. Live switch: off = the game's call.
-#include "common.h"
-#include "rollback_safe.h"
+#include "guard_common.h"
 
 #include <atomic>
 #include <intrin.h>
@@ -134,22 +133,17 @@ bool CommitMapTitlePatch(const MapTitleSites& s, bool liveExposed, const rollbac
         if (errOut) *errOut = "no memory near the game's code";
         return false;
     }
-    const uint8_t jmp[] = {0xFF, 0x25, 0, 0, 0, 0};
-    const uint8_t* const back = s.setPage + kSteal;
-    void* const hook = reinterpret_cast<void*>(&PageHook);
-    memset(mem, 0xCC, 64);
-    memcpy(mem, s.setPage, kSteal);  // position independent; the flags of its cmp survive the jump
-    memcpy(mem + kSteal, jmp, sizeof jmp), memcpy(mem + kSteal + sizeof jmp, &back, 8);
-    memcpy(mem + 32, jmp, sizeof jmp), memcpy(mem + 32 + sizeof jmp, &hook, 8);
-    const int64_t rel = (mem + 32) - (s.setPage + 5);
-    const int32_t r32 = static_cast<int32_t>(rel);
-    if (rel != r32) {
+    if (!util::FitsRel32(s.setPage + 5, mem + 32)) {
         const auto freeFn = ops.freeCode ? ops.freeCode : &FreeOwnCode;
         (void)freeFn(mem);
         if (errOut) *errOut = "trampoline";
         return false;
     }
-    if (!rollback::SealExecMemoryOrFree(mem, 64, "maptitle", ops)) {
+    memset(mem, 0xCC, 64);
+    x64::Emitter tramp(mem, 32), relay(mem + 32, 32);
+    tramp.bytes(s.setPage, kSteal).jmpAbs(s.setPage + kSteal);
+    relay.jmpAbs(reinterpret_cast<void*>(&PageHook));
+    if (!tramp.ok() || !relay.ok() || !rollback::SealExecMemoryOrFree(mem, 64, "maptitle", ops)) {
         if (errOut) *errOut = "trampoline";
         return false;
     }
@@ -157,7 +151,7 @@ bool CommitMapTitlePatch(const MapTitleSites& s, bool liveExposed, const rollbac
     g_id1 = s.id1, g_id2 = s.id2, g_pageOff = s.pageOff;
     g_menuRet[0] = s.menuRet[0], g_menuRet[1] = s.menuRet[1];
     uint8_t code[kSteal] = {0xE9, 0, 0, 0, 0, 0x90, 0x90};
-    memcpy(code + 1, &r32, 4);
+    util::WriteUnaligned<int32_t>(code + 1, static_cast<int32_t>((mem + 32) - (s.setPage + 5)));
     const rollback::PatchSite site = rollback::PatchSite::MakeCode(s.setPage, code, kSteal);
     const rollback::RollbackOutcome ro = rollback::ApplyPatchTransaction(
         std::span<const rollback::PatchSite>(&site, 1), mem, {}, liveExposed, "maptitle", ops);
@@ -256,6 +250,7 @@ void LogMapTitleFixStats()
         static_cast<unsigned long long>(g_unread.load()), static_cast<unsigned long long>(g_inMenu.load()));
 }
 
+#ifdef OPF_SELFTEST
 void MapTitleTestCallers(const uint8_t** inOut)
 {
     std::swap(inOut[0], g_menuRet[0]), std::swap(inOut[1], g_menuRet[1]);
@@ -267,5 +262,6 @@ bool MapTitleFixInfo(MapTitleInfo* out)
     *out = {g_fn, g_mem, reinterpret_cast<void*>(&PageHook), g_changes.load(), g_sent.load(), g_unread.load(), g_inMenu.load()};
     return true;
 }
+#endif  // OPF_SELFTEST
 
 }  // namespace opf

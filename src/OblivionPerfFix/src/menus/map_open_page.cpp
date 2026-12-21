@@ -43,7 +43,10 @@
 // Nothing of ours is written to the game's objects.
 // Works with UI mods: their page gets the same view model in a state the game gives it on most openings. Live: off = the game's order.
 #include "common.h"
+#include "detour.h"
+#include "pattern.h"
 #include "rollback_safe.h"
+#include "util.h"
 
 #include <atomic>
 
@@ -136,12 +139,7 @@ uint32_t g_lines = 0;
 
 bool ReadPages(const uint8_t* vm, uint8_t* page, uint8_t* last)
 {
-    __try {
-        *page = vm[g_sites.pageOff], *last = vm[g_sites.lastOff];
-        return true;
-    } __except (EXCEPTION_EXECUTE_HANDLER) {
-        return false;
-    }
+    return util::SafeReadAt(vm, g_sites.pageOff, *page) && util::SafeReadAt(vm, g_sites.lastOff, *last);
 }
 
 // Will the open block go on to Set_Map_Page after its refresh? Its own tests in its own order, so a later one is only asked in a state in
@@ -243,19 +241,12 @@ bool Fail(const char* why)
     return false;
 }
 
-uint8_t* Only(const GameModule& game, const char* pattern)
-{
-    const auto hits = FindAll(game.text, ParsePattern(pattern));
-    return hits.size() == 1 ? hits[0] : nullptr;
-}
-
 bool Reach(uint8_t code[5], const uint8_t* site, const uint8_t* to)  // a call or a jump, as the site has it
 {
-    const int64_t d = to - (site + 5);
-    const int32_t r = static_cast<int32_t>(d);
+    if (!util::FitsRel32(site + 5, to)) return false;
     code[0] = site[0];
-    memcpy(code + 1, &r, 4);
-    return d == r;
+    util::WriteUnaligned<int32_t>(code + 1, static_cast<int32_t>(to - (site + 5)));
+    return true;
 }
 
 bool CommitMapOpenPagePatch(const MapOpenPageSites& s, const rollback::RollbackOps& ops = {},
@@ -266,19 +257,25 @@ bool CommitMapOpenPagePatch(const MapOpenPageSites& s, const rollback::RollbackO
         if (errOut) *errOut = "no memory near the game's code";
         return false;
     }
-    const uint8_t keys[] = {0x41, 0x8B, 0x8F, 0x98, 0, 0, 0, 0x49, 0x8B, 0xD6};  // mov ecx,[r15+98h], as the open block reads it; mov rdx,r14
-    const uint8_t jmp[] = {0xFF, 0x25, 0, 0, 0, 0};
-    memset(mem, 0xCC, kMem);
-    memcpy(mem, keys, sizeof keys);
     constexpr int kSites = 6;
-    void* const hooks[kSites] = {reinterpret_cast<void*>(&RefreshHook), reinterpret_cast<void*>(&PostHook), reinterpret_cast<void*>(&ReadHook), reinterpret_cast<void*>(&UpdateHook),
-                                 reinterpret_cast<void*>(&PageHook), reinterpret_cast<void*>(&RequestHook)};
-    uint8_t* const at[kSites] = {mem + sizeof keys, mem + 32, mem + 48, mem + 64, mem + 80, mem + 96};
-    for (int i = 0; i < kSites; ++i) memcpy(at[i], jmp, sizeof jmp), memcpy(at[i] + sizeof jmp, &hooks[i], 8);
+    x64::Emitter em(mem, kMem);
+    // mov ecx,[r15+98h], as the open block reads it; mov rdx,r14; jmpAbs(RefreshHook)
+    em.bytes({0x41, 0x8B, 0x8F, 0x98, 0, 0, 0, 0x49, 0x8B, 0xD6})
+        .jmpAbs(reinterpret_cast<void*>(&RefreshHook))
+        .alignCC(32)
+        .jmpAbs(reinterpret_cast<void*>(&PostHook))
+        .alignCC(16)
+        .jmpAbs(reinterpret_cast<void*>(&ReadHook))
+        .alignCC(16)
+        .jmpAbs(reinterpret_cast<void*>(&UpdateHook))
+        .alignCC(16)
+        .jmpAbs(reinterpret_cast<void*>(&PageHook))
+        .alignCC(16)
+        .jmpAbs(reinterpret_cast<void*>(&RequestHook));
     uint8_t* const site[kSites] = {s.request, s.update, s.page, s.read, s.post, s.refresh};  // the first note can only come once all are in
     const uint8_t* const to[kSites] = {mem + 96, mem + 64, mem + 80, mem + 48, mem + 32, mem};
     uint8_t code[kSites][5];
-    bool ok = true;
+    bool ok = em.ok();
     for (int i = 0; i < kSites; ++i) ok = ok && Reach(code[i], site[i], to[i]);
     if (!ok) {
         const auto freeFn = ops.freeCode ? ops.freeCode : &FreeOwnCode;
@@ -318,7 +315,7 @@ bool CommitMapOpenPagePatch(const MapOpenPageSites& s, const rollback::RollbackO
 const char* MapOpenPageDiscover(const GameModule& game, MapOpenPageSites* out)
 {
     *out = {};
-    uint8_t* const refresh = Only(game, kRefresh);
+    uint8_t* const refresh = pat::FindUnique(game.text, kRefresh);
     if (!refresh) return "the open block's refresh of the map";
     const uint8_t* const block = PrimaryFunction(game, refresh);
     const uint8_t* asked = nullptr;
@@ -335,7 +332,7 @@ const char* MapOpenPageDiscover(const GameModule& game, MapOpenPageSites* out)
     if (!game.data.Contains(player) || !game.text.Contains(pause) || !MatchesAt(pause, ParsePattern(kPause))) return "the open block's player and pause menu";
     out->player = reinterpret_cast<void**>(player);
     out->pause = reinterpret_cast<bool (*)()>(pause);
-    uint8_t* const read = Only(game, kRead);
+    uint8_t* const read = pat::FindUnique(game.text, kRead);
     uint8_t* const handler = read ? PrimaryFunction(game, read) : nullptr;
     if (!handler || read - handler > static_cast<ptrdiff_t>(kReadSpan) || !MatchesAt(handler, ParsePattern(kHandler))) return "Show_Map_Menu's handler";
     for (uint8_t* p : FindAll(game.text, ParsePattern(kPost))) {
@@ -344,7 +341,7 @@ const char* MapOpenPageDiscover(const GameModule& game, MapOpenPageSites* out)
         out->post = p + kPostCall;
     }
     if (!out->post) return "Show_Map_Menu's post";
-    uint8_t* const rule = Only(game, kRule);
+    uint8_t* const rule = pat::FindUnique(game.text, kRule);
     if (!rule) return "Set_Map_Page's handler";
     const uint8_t* const last = RipTarget(rule + kRuleLast, 1, 5);
     out->set = RipTarget(rule + kRuleSet, 1, 5);
@@ -363,7 +360,7 @@ const char* MapOpenPageDiscover(const GameModule& game, MapOpenPageSites* out)
         out->update = p + kUpdateSet;
     }
     if (!out->update) return "Map_Update_Page's handler";
-    uint8_t* const req = Only(game, kRequest);
+    uint8_t* const req = pat::FindUnique(game.text, kRequest);
     if (!req) return "the map's position request";
     for (uint8_t* p : FindAll(game.text, ParsePattern(kRequestCall))) {
         if (RipTarget(p + kRequestCallAt, 1, 5) != req) continue;
@@ -404,12 +401,14 @@ bool InstallMapOpenPageFirst(bool beforeGameCode)
     return true;
 }
 
+#ifdef OPF_SELFTEST
 void* MapOpenPageTestSwapRequest(void* fn)
 {
     void* const was = reinterpret_cast<void*>(g_game.request);
     g_game.request = reinterpret_cast<RequestFn>(fn);
     return was;
 }
+#endif
 
 void SetMapOpenPageFirst(bool enabled)
 {
@@ -426,11 +425,13 @@ void LogMapOpenPageFirstStats()
         static_cast<unsigned long long>(g_lost.load()), static_cast<unsigned long long>(g_notMap.load()), static_cast<unsigned long long>(g_waited.load()));
 }
 
+#ifdef OPF_SELFTEST
 bool MapOpenPageFirstInfo(MapOpenPageInfo* out)
 {
     if (!g_mem) return false;
     *out = {g_mem, g_sites, g_posts.load(), g_early.load(), g_right.load(), g_unread.load(), g_dropped.load(), g_notMap.load(), g_waited.load(), g_lost.load()};
     return true;
 }
+#endif
 
 }  // namespace opf

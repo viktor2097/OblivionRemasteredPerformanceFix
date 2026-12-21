@@ -154,10 +154,12 @@ bool PoolDefragPausedFor(int ms)
 bool PoolDefragSwitchFound() { return g_defrag != nullptr; }
 
 
+#ifdef OPF_SELFTEST
 void PoolDefragTestAddresses(uint8_t** defrag, uint8_t** maxCopy)
 {
     *defrag = g_defrag ? reinterpret_cast<uint8_t*>(const_cast<LONG*>(g_defrag)) : nullptr;
     *maxCopy = g_maxCopy ? reinterpret_cast<uint8_t*>(const_cast<LONG*>(g_maxCopy)) : nullptr;
 }
+#endif
 
 }  // namespace opf

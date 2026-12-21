@@ -23,7 +23,9 @@
 // What changes: the resolution lists and the borderless value the Graphics page shows (and so what the player can pick).
 // Nothing else. Installed at start-up only, on in the shipped ini.
 #include "common.h"
-#include "../core/rollback_safe.h"
+#include "detour.h"
+#include "rollback_safe.h"
+#include "util.h"
 
 #include <atomic>
 #include <cstring>
@@ -106,13 +108,6 @@ std::vector<PrefEntry> g_pref;  // under g_prefLock; at most 16
 std::atomic<uint64_t> g_prefAsked{0}, g_prefKept{0}, g_prefQueried{0}, g_prefVerified{0}, g_prefMismatch{0};
 std::atomic<uint64_t> g_queryTicks{0}, g_keyTicks{0}, g_hookCalls{0}, g_hookTicks{0};
 uint64_t g_hookCallsLogged = 0;
-
-uint64_t Qpc()
-{
-    LARGE_INTEGER t;
-    QueryPerformanceCounter(&t);
-    return static_cast<uint64_t>(t.QuadPart);
-}
 
 const PrefApis& Api()
 {
@@ -197,9 +192,9 @@ bool QueryPreferred(const DISPLAYCONFIG_PATH_INFO& p, uint32_t* w, uint32_t* h)
     pref.header.size = sizeof pref;
     pref.header.adapterId = p.targetInfo.adapterId;
     pref.header.id = p.targetInfo.id;
-    const uint64_t t0 = Qpc();
+    const uint64_t t0 = util::NowTicks();
     const LONG r = Api().info(&pref.header);
-    g_queryTicks.fetch_add(Qpc() - t0, std::memory_order_relaxed);
+    g_queryTicks.fetch_add(util::NowTicks() - t0, std::memory_order_relaxed);
     g_prefQueried.fetch_add(1, std::memory_order_relaxed);
     if (r != ERROR_SUCCESS || !pref.width || !pref.height) return false;
     *w = pref.width;
@@ -220,7 +215,7 @@ bool PreferredMode(PrefContext& c, int32_t x, int32_t y, const uint8_t* modeList
         g_prefAsked.fetch_add(1, std::memory_order_relaxed);
         const int mode = g_cacheMode.load(std::memory_order_relaxed);
         if (!mode) return QueryPreferred(c.paths[i], w, h);
-        const uint64_t t0 = Qpc();
+        const uint64_t t0 = util::NowTicks();
         std::vector<uint8_t> key;
         const bool keyed = PrefKey(c, i, modeList, modeBytes, key);
         bool found = false;
@@ -231,7 +226,7 @@ bool PreferredMode(PrefContext& c, int32_t x, int32_t y, const uint8_t* modeList
                 if (e.key == key) { found = true; kw = e.w; kh = e.h; break; }
             ReleaseSRWLockShared(&g_prefLock);
         }
-        g_keyTicks.fetch_add(Qpc() - t0, std::memory_order_relaxed);
+        g_keyTicks.fetch_add(util::NowTicks() - t0, std::memory_order_relaxed);
         if (found && mode == 1) {
             g_prefKept.fetch_add(1, std::memory_order_relaxed);
             *w = kw;
@@ -308,13 +303,26 @@ void CorrectNative(void* monitors)
 // left it (stock).
 void GetMonitorsInfoHook(void* monitors)
 {
-    const uint64_t t0 = Qpc();
+    const uint64_t t0 = util::NowTicks();
     g_getMonitorsInfo(monitors);
     const DWORD lastError = GetLastError();  // what GetMonitorsInfo left, as in the stock game
     CorrectNative(monitors);
     SetLastError(lastError);
     g_hookCalls.fetch_add(1, std::memory_order_relaxed);
-    g_hookTicks.fetch_add(Qpc() - t0, std::memory_order_relaxed);
+    g_hookTicks.fetch_add(util::NowTicks() - t0, std::memory_order_relaxed);
+}
+
+void ReadCacheStats(MonitorNativeCacheStatsOut* out)
+{
+    out->asked = g_prefAsked.load();
+    out->kept = g_prefKept.load();
+    out->queried = g_prefQueried.load();
+    out->verified = g_prefVerified.load();
+    out->mismatch = g_prefMismatch.load();
+    out->hookCalls = g_hookCalls.load();
+    out->queryMs = util::TicksToMs(g_queryTicks.load());
+    out->keyMs = util::TicksToMs(g_keyTicks.load());
+    out->hookMs = util::TicksToMs(g_hookTicks.load());
 }
 
 }  // namespace
@@ -345,23 +353,19 @@ bool InstallMonitorNativeFromWindows()
     if (!i.callSite) return Fail("MonitorNativeFromWindows", "RebuildDisplayMetrics' GetMonitorsInfo call not found");
     uint8_t* const stub = AllocNearGame(32);
     if (!stub) return Fail("MonitorNativeFromWindows", "no memory near the game's code");
-    const int64_t rel = stub - (i.callSite + 5);
-    if (rel != static_cast<int32_t>(rel)) {
+    if (!util::FitsRel32(i.callSite + 5, stub)) {
         FreeOwnCode(stub);
         return Fail("MonitorNativeFromWindows", "the stub is out of reach");
     }
     memset(stub, 0xCC, 32);
-    const uint8_t jmp[6] = {0xFF, 0x25, 0, 0, 0, 0};  // jmp [rip+0]; dq target
-    const void* const target = reinterpret_cast<const void*>(&GetMonitorsInfoHook);
-    memcpy(stub, jmp, sizeof jmp);
-    memcpy(stub + 6, &target, 8);
-    if (!rollback::SealExecMemoryOrFree(stub, 32, "display"))
+    x64::Emitter em(stub, 32);
+    em.jmpAbs(reinterpret_cast<const void*>(&GetMonitorsInfoHook));
+    if (!em.ok() || !rollback::SealExecMemoryOrFree(stub, 32, "display"))
         return Fail("MonitorNativeFromWindows", "could not make the stub executable");
     Api();  // the Windows functions MonitorNativeCache uses, before the first redirected call
     g_getMonitorsInfo = reinterpret_cast<GetMonitorsInfoFn>(i.getMonitorsInfo);
-    uint8_t patch[5] = {0xE8, 0, 0, 0, 0};
-    const int32_t rel32 = static_cast<int32_t>(rel);
-    memcpy(patch + 1, &rel32, 4);
+    uint8_t patch[5] = {0xE8};
+    util::WriteUnaligned<int32_t>(patch + 1, static_cast<int32_t>(stub - (i.callSite + 5)));
     const rollback::PatchSite site = rollback::PatchSite::MakeCode(i.callSite, patch, sizeof patch);
     const rollback::RollbackOutcome ro = rollback::ApplyPatchTransaction(
         std::span<const rollback::PatchSite>(&site, 1), stub, {}, CurrentLoadStage() == LoadStage::Late, "display");
@@ -411,20 +415,10 @@ void SetMonitorNativeCache(int mode)
     }
 }
 
+#ifdef OPF_SELFTEST
 bool MonitorNativeCacheStats(MonitorNativeCacheStatsOut* out)
 {
-    LARGE_INTEGER f;
-    QueryPerformanceFrequency(&f);
-    const double ms = 1000.0 / static_cast<double>(f.QuadPart);
-    out->asked = g_prefAsked.load();
-    out->kept = g_prefKept.load();
-    out->queried = g_prefQueried.load();
-    out->verified = g_prefVerified.load();
-    out->mismatch = g_prefMismatch.load();
-    out->hookCalls = g_hookCalls.load();
-    out->queryMs = static_cast<double>(g_queryTicks.load()) * ms;
-    out->keyMs = static_cast<double>(g_keyTicks.load()) * ms;
-    out->hookMs = static_cast<double>(g_hookTicks.load()) * ms;
+    ReadCacheStats(out);
     return g_nativeInstalled;
 }
 
@@ -464,6 +458,7 @@ size_t MonitorNativeCacheTestEntries()
     ReleaseSRWLockShared(&g_prefLock);
     return n;
 }
+#endif
 
 void LogDisplayNativeStats()
 {
@@ -471,7 +466,7 @@ void LogDisplayNativeStats()
     if (g_nativeInstalled && calls != g_hookCallsLogged) {
         g_hookCallsLogged = calls;
         MonitorNativeCacheStatsOut s{};
-        MonitorNativeCacheStats(&s);
+        ReadCacheStats(&s);
         Log("[display] GetMonitorsInfo calls %llu (%.2f ms on average with the native-size correction); preferred modes asked "
             "%llu: kept %llu, from Windows %llu (%.2f ms on average), key %.3f ms on average; verified %llu, different %llu "
             "(MonitorNativeCache=%d)",

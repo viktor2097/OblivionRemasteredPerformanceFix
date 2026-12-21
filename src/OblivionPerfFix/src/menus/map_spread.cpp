@@ -41,6 +41,7 @@
 // functions) instead of their native tables, so those natives never flushed, and missed the map table's 65th entry; and the
 // ProcessEvent slot is now checked to hold ProcessEvent before it is written (M-S2).
 #include "common.h"
+#include "menu_ue_common.h"
 #include "rollback_safe.h"
 
 #include <atomic>
@@ -60,17 +61,7 @@ int g_runMode = 0;  // the mode latched at the start of the frame's pairing run 
 bool g_testGt = false;
 bool IsGt() { return g_testGt || NpcPacingOnGameThread(); }
 
-uint64_t NowUs()
-{
-    static const LARGE_INTEGER f = [] {
-        LARGE_INTEGER x;
-        QueryPerformanceFrequency(&x);
-        return x;
-    }();
-    LARGE_INTEGER c;
-    QueryPerformanceCounter(&c);
-    return static_cast<uint64_t>(c.QuadPart / f.QuadPart * 1000000 + c.QuadPart % f.QuadPart * 1000000 / f.QuadPart);
-}
+uint64_t NowUs() { return util::NowUs(); }
 
 // 1 drop, 4 reuse, 16 once (maponce: the reuse also holds over the frames between the map's two builds of one open; see
 // OnceQuiet); lab: 8 = event log
@@ -91,9 +82,11 @@ constexpr uint32_t kOffMap = 0x590, kOffFilter = 0x4D8, kOffHover = 0x608, kFilt
 // filter showing all, as guarded); stock's clear + rebuild recounts the same registrations: the same answer to its only
 // reader. So it is not a reuse guard (requiring 0 blocked every reuse: "guards 7" in rel130p's first live check, as the
 // count is never 0 with icons shown). Used by the self-test only.
+#ifdef OPF_SELFTEST
 constexpr uint32_t kFilterShown = 0x5F0;
+#endif
 constexpr uint32_t kOffZoom = 0x580, kOffZoomMin = 0x630, kOffZoomMax = 0x634;
-constexpr uint32_t kObjClass = 0x10, kObjName = 0x18, kObjOuter = 0x20;
+constexpr uint32_t kObjClass = ue::kObjClass, kObjName = ue::kObjName, kObjOuter = ue::kObjOuter;
 int IconCount(const uint8_t* self)
 {
     __try {
@@ -114,9 +107,7 @@ struct TArr {
     uint8_t* data;
     int num, max;
 };
-struct NameId {  // FName: comparison index, number
-    uint32_t index, number;
-};
+using ue::NameId;
 using LoopFn = void (*)(uint8_t* self, TArr* arr, uint8_t flag);
 using SizeFn = void (*)(uint8_t* self);
 using FreeFn = void (*)(void* p);
@@ -235,37 +226,22 @@ bool CarryItem(Pending* p)
 {
     const uint8_t* const obj = p->self;
     if (!g_carry.array) return true;
-    __try {
-        int32_t idx, num, flags;
-        memcpy(&idx, obj + 0xC, 4);
-        memcpy(&num, g_carry.array + 0x24, 4);
-        if (idx < 0 || idx >= num) return false;
-        const uint8_t* const* const chunks = *reinterpret_cast<const uint8_t* const* const*>(g_carry.array + 0x10);
-        const uint8_t* const item = chunks[idx >> 16] + static_cast<size_t>(idx & 0xFFFF) * 24;
-        memcpy(&flags, item + 8, 4);
-        if (*reinterpret_cast<const uint8_t* const*>(item) != obj || (flags & kItemGone)) return false;
-        p->objIndex = idx;
-        memcpy(&p->objSerial, item + 16, 4);
-        memcpy(&p->objClass, obj + 0x10, 8);
-        return true;
-    } __except (EXCEPTION_EXECUTE_HANDLER) {
-        return false;
-    }
+    int32_t idx = -1, flags = 0;
+    if (!util::SafeReadAt(obj, 0xC, idx)) return false;
+    const uint8_t* const item = menu_ue::ObjItem(g_carry.array, idx);
+    if (!item || util::SafeReadPtr(item, 0) != obj || !util::SafeReadAt(item, 8, flags) || (flags & kItemGone)) return false;
+    p->objIndex = idx;
+    return util::SafeReadAt(item, 16, p->objSerial) && util::SafeReadAt(obj, 0x10, p->objClass);
 }
 bool CarryAlive(const Pending& p)
 {
     if (!g_carry.array) return true;
-    __try {  // by the item: the widget's own memory may be gone
-        const uint8_t* const* const chunks = *reinterpret_cast<const uint8_t* const* const*>(g_carry.array + 0x10);
-        const uint8_t* const item = chunks[p.objIndex >> 16] + static_cast<size_t>(p.objIndex & 0xFFFF) * 24;
-        int32_t flags, serial;
-        memcpy(&flags, item + 8, 4);
-        memcpy(&serial, item + 16, 4);
-        return *reinterpret_cast<const uint8_t* const*>(item) == p.self && !(flags & kItemGone) &&
-               (p.objSerial == 0 || serial == p.objSerial) && *reinterpret_cast<const void* const*>(p.self + 0x10) == p.objClass;
-    } __except (EXCEPTION_EXECUTE_HANDLER) {
-        return false;
-    }
+    const uint8_t* const item = menu_ue::ObjItem(g_carry.array, p.objIndex);
+    int32_t flags = 0, serial = 0;
+    const void* cls = nullptr;
+    return item && util::SafeReadPtr(item, 0) == p.self && util::SafeReadAt(item, 8, flags) && !(flags & kItemGone) &&
+           util::SafeReadAt(item, 16, serial) && (p.objSerial == 0 || serial == p.objSerial) &&
+           util::SafeReadAt(p.self, 0x10, cls) && cls == p.objClass;
 }
 void CarryNeeded(int why)
 {
@@ -1585,21 +1561,7 @@ uint32_t (*g_fadeCalls)(bool*) = &FadeToGameCalls;
 int g_testTreeOff = 0, g_testDelegOff[3] = {}, g_testPopupOff = 0, g_testVisOff = 0;
 bool g_testHolderOk = false;  // self-test: the fake holder stands for /Engine/Transient
 
-KItem* KItemAt(int32_t idx)
-{
-    if (!g_objArray || idx < 0) return nullptr;
-    __try {
-        int32_t num;
-        memcpy(&num, g_objArray + 0x24, 4);
-        if (idx >= num) return nullptr;
-        KItem** chunks;
-        memcpy(&chunks, g_objArray + 0x10, 8);
-        if (!chunks || !chunks[idx >> 16]) return nullptr;
-        return chunks[idx >> 16] + (idx & 0xFFFF);
-    } __except (EXCEPTION_EXECUTE_HANDLER) {
-        return nullptr;
-    }
-}
+KItem* KItemAt(int32_t idx) { return reinterpret_cast<KItem*>(const_cast<uint8_t*>(menu_ue::ObjItem(g_objArray, idx))); }
 KItem* LiveItem(void* obj, int32_t* idxOut)
 {
     if (!obj) return nullptr;
@@ -1767,15 +1729,7 @@ void* Outermost(void* obj)
     }
     return nullptr;
 }
-NameId NameOf(const void* obj)
-{
-    NameId n{};
-    __try {
-        memcpy(&n, static_cast<const uint8_t*>(obj) + kObjName, sizeof n);
-    } __except (EXCEPTION_EXECUTE_HANDLER) {
-    }
-    return n;
-}
+NameId NameOf(const void* obj) { return ue::NameOf(obj); }
 
 // ---- bit 4 helpers (game thread) ----
 // a native bool function of the widget (UWidget IsHovered / HasAnyUserFocus / HasFocusedDescendants / IsVisible, UButton
@@ -3519,35 +3473,29 @@ size_t BuildNotifyStub(uint8_t* p, int id, const void* target)
 }
 size_t BuildAbsJmp(uint8_t* p, const void* target)
 {
-    const uint8_t jmpAbs[6] = {0xFF, 0x25, 0, 0, 0, 0};
-    memcpy(p, jmpAbs, 6);
-    memcpy(p + 6, &target, 8);
-    return 14;
+    x64::Emitter em(p, 14);
+    em.jmpAbs(target);
+    return em.size();
 }
 // Trampoline: the function's first len bytes (whole instructions, no RIP-relative operand), then jmp back to fn + len.
 size_t BuildTrampoline(uint8_t* p, uint8_t* fn, size_t len)
 {
-    memcpy(p, fn, len);
-    return len + BuildAbsJmp(p + len, fn + len);
+    x64::Emitter em(p, len + 14);
+    em.bytes(fn, len).jmpAbs(fn + len);
+    return em.size();
 }
 rollback::PatchSite MakeJmpSite(uint8_t* at, size_t len, const uint8_t* to)
 {
-    if (!at || len < 5 || len > 16) return rollback::PatchSite{};
-    const int64_t rel = to - (at + 5);
-    if (rel != static_cast<int32_t>(rel)) return rollback::PatchSite{};
+    if (!at || len < 5 || len > 16 || !util::FitsRel32(at + 5, to)) return rollback::PatchSite{};
     uint8_t code[16];
-    memset(code, 0x90, sizeof code);
-    code[0] = 0xE9;
-    const int32_t r = static_cast<int32_t>(rel);
-    memcpy(code + 1, &r, 4);
+    x64::Emitter em(code, len);
+    em.u8(0xE9).i32(static_cast<int32_t>(to - (at + 5))).nopPad(len - 5);
     return rollback::PatchSite::MakeCode(at, code, len);
 }
 rollback::PatchSite MakeCallSite(uint8_t* call, const uint8_t* to)
 {
-    if (!call || call[0] != 0xE8) return rollback::PatchSite{};
-    const int64_t nrel = to - (call + 5);
-    if (nrel != static_cast<int32_t>(nrel)) return rollback::PatchSite{};
-    const int32_t r = static_cast<int32_t>(nrel);
+    if (!call || call[0] != 0xE8 || !util::FitsRel32(call + 5, to)) return rollback::PatchSite{};
+    const int32_t r = static_cast<int32_t>(to - (call + 5));
     return rollback::PatchSite::MakeCode(call + 1, &r, 4);
 }
 
@@ -4419,7 +4367,9 @@ uint64_t MapHiddenListOwedBuilt() { return g_ls.owedBuilt; }
 uint64_t MapSpreadListsBuilt(int kind) { return kind == 0 ? g_worldListsBuilt : kind == 1 ? g_localListsBuilt : g_listsBuilt; }
 uint64_t MapSpreadSparesHanded() { return g_as.handed; }
 int MapSpreadHiddenPage(const void* w) { return w ? HiddenPage(const_cast<void*>(w)) : -1; }
+#ifdef OPF_SELFTEST
 const char* MapIconAheadTestFind(const GameModule& game, uint8_t** create, uint8_t** take) { return FindAhead(game, create, take); }
+#endif
 const char* MapPopupSpreadReaderName(int why)  // for the log: what made the icons be built early
 {
     return why == 0 ? "-" : why < kWhyEvent ? "a map function" : why < kWhySafety ? "a map event" : why == kWhySafety ? "the key off" : "another list or the frame's end";
@@ -4525,6 +4475,7 @@ void LogMapPopupSpreadStats()
         static_cast<unsigned long long>(g_rs.mouseQuietEv), static_cast<unsigned long long>(g_rs.mouseQuietNative));
 }
 
+#ifdef OPF_SELFTEST
 // ---- self-test ----
 // Discovery on a module image (no writes): sites found, the three native tables' entry counts, the ProcessEvent slot offset.
 const char* MapSpreadTestDiscover(const GameModule& game, MapSpreadFound* out)
@@ -7770,5 +7721,6 @@ int MapColdTestLogic()
     g_carry = Carry{};
     return fail;
 }
+#endif  // OPF_SELFTEST
 
 }  // namespace opf

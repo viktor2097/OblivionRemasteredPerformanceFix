@@ -36,7 +36,10 @@
 // code and compared, and the call targets are cross-checked. Any mismatch installs nothing (the guard first: no copy without it),
 // with one log line. Log tag [rigtmpl]; addresses below are build 19115871's (exe+0x...).
 #include "common.h"
+#include "npc_common.h"
+#include "pattern.h"
 #include "rollback_safe.h"
+#include "util.h"
 
 #include <intrin.h>
 
@@ -240,7 +243,6 @@ bool g_installed = false;
 bool g_guardOn = false;
 bool g_testing = false;  // self-test: Set acts without the hooks
 DWORD g_gameThread = 0;
-uint64_t g_freq = 1;
 thread_local int t_cbDepth = 0;
 thread_local uint8_t* t_cbRig = nullptr;
 thread_local std::vector<uint8_t> t_preBuf;
@@ -293,16 +295,6 @@ std::atomic<uint32_t> g_unsupportedTypeMask{0};
 std::atomic<int> g_preElemMin{INT_MAX}, g_preElemMax{-1};
 std::atomic<int> g_preBoneMin{INT_MAX}, g_preBoneMax{-1};
 
-void AtomicMinInt(std::atomic<int>& a, int v)
-{
-    int cur = a.load(std::memory_order_relaxed);
-    while (v < cur && !a.compare_exchange_weak(cur, v, std::memory_order_relaxed)) {}
-}
-void AtomicMaxInt(std::atomic<int>& a, int v)
-{
-    int cur = a.load(std::memory_order_relaxed);
-    while (v > cur && !a.compare_exchange_weak(cur, v, std::memory_order_relaxed)) {}
-}
 // Read-only bounded count of pre-import elements & bones in a live Altar URigHierarchy.
 int RecordPreCounts(const uint8_t* hier, int* outBones = nullptr)
 {
@@ -317,20 +309,15 @@ int RecordPreCounts(const uint8_t* hier, int* outBones = nullptr)
                 if (elems[i] && elems[i][kElemType] == kElemTypeBone) ++bones;
         }
     }
-    AtomicMinInt(g_preElemMin, n);
-    AtomicMaxInt(g_preElemMax, n);
-    AtomicMinInt(g_preBoneMin, bones);
-    AtomicMaxInt(g_preBoneMax, bones);
+    util::AtomicMin(g_preElemMin, n);
+    util::AtomicMax(g_preElemMax, n);
+    util::AtomicMin(g_preBoneMin, bones);
+    util::AtomicMax(g_preBoneMax, bones);
     if (outBones) *outBones = bones;
     return n;
 }
 
-uint64_t Now()
-{
-    LARGE_INTEGER c;
-    QueryPerformanceCounter(&c);
-    return static_cast<uint64_t>(c.QuadPart);
-}
+uint64_t Now() { return util::NowTicks(); }
 
 bool IsMarked(const uint8_t* hier)
 {
@@ -1262,17 +1249,13 @@ bool RedirectCall(uint8_t* call, void* hook, const rollback::RollbackOps& ops = 
     uint8_t* const stub = AllocNearGame(16);
     if (!stub) return false;
     const auto freeFn = ops.freeCode ? ops.freeCode : &FreeOwnCode;
-    const int64_t rel = stub - (call + 5);
-    if (rel != static_cast<int32_t>(rel)) {
+    rollback::PatchSite site{};
+    if (!npc::MakeDisp4Patch(call, stub, &site)) {
         (void)freeFn(stub);
         return false;
     }
-    const uint8_t jmpAbs[6] = {0xFF, 0x25, 0, 0, 0, 0};
-    memcpy(stub, jmpAbs, sizeof jmpAbs);
-    memcpy(stub + sizeof jmpAbs, &hook, sizeof hook);
+    npc::WriteJumpStub(stub, hook);
     if (!rollback::SealExecMemoryOrFree(stub, 16, "rigtmpl", ops)) return false;
-    const int32_t rel32 = static_cast<int32_t>(rel);
-    const rollback::PatchSite site = rollback::PatchSite::MakeCode(call + 1, &rel32, 4);
     const rollback::RollbackOutcome ro =
         rollback::ApplyPatchTransaction(std::span<const rollback::PatchSite>(&site, 1), stub, rollback::UnwindReg{},
                                         /*liveExposed=*/false, "rigtmpl", ops);
@@ -1295,14 +1278,9 @@ struct Sites {
     const char* missing = nullptr;
     char detail[160] = {};
 };
-uint8_t* CallTarget(uint8_t* call) { return call && call[0] == 0xE8 ? RipTarget(call, 1, 5) : nullptr; }
+uint8_t* CallTarget(uint8_t* call) { return pat::FollowCall(call); }
 uint32_t D8(const uint8_t* p) { return *p; }
-uint32_t D32(const uint8_t* p)
-{
-    uint32_t v;
-    memcpy(&v, p, 4);
-    return v;
-}
+uint32_t D32(const uint8_t* p) { return util::ReadUnaligned<uint32_t>(p); }
 bool Inside(const uint8_t* at, const uint8_t* fn, size_t len) { return at && fn && at > fn && at < fn + len; }
 
 Sites Discover(const GameModule& game)
@@ -1540,6 +1518,7 @@ void SetRigImportTemplate(int mode)
                         : "the game's import runs; the guard stays");
 }
 
+#ifdef OPF_SELFTEST
 bool RigImportTemplateDiscover(const GameModule& game, const char** missing, const char** detail)
 {
     static Sites s;  // the detail text outlives the call
@@ -1548,6 +1527,7 @@ bool RigImportTemplateDiscover(const GameModule& game, const char** missing, con
     if (detail) *detail = s.detail;
     return !s.missing;
 }
+#endif
 
 bool InstallRigImportTemplate(bool beforeGameCode)
 {
@@ -1557,9 +1537,6 @@ bool InstallRigImportTemplate(bool beforeGameCode)
         return false;
     }
     g_gameThread = GetCurrentThreadId();  // DllMain of the statically imported version.dll runs on the main (= game) thread
-    LARGE_INTEGER f;
-    QueryPerformanceFrequency(&f);
-    g_freq = f.QuadPart ? static_cast<uint64_t>(f.QuadPart) : 1;
     const GameModule& game = Game();
     const Sites s = Discover(game);
     if (s.missing) {
@@ -1673,7 +1650,7 @@ void LogRigImportTemplateStats()
     const int bMax = g_preBoneMax.load(std::memory_order_relaxed);
     const int bMin = bMax >= 0 ? g_preBoneMin.load(std::memory_order_relaxed) : 0;
     const uint32_t badMask = g_unsupportedTypeMask.load(std::memory_order_relaxed);
-    const double toMs = 1000.0 / static_cast<double>(g_freq);
+    const double toMs = 1000.0 / static_cast<double>(util::QpcFreq());
     const long long c = now[0];
     char verifyText[64] = {};
     if (verifyOk || verifyDiff) snprintf(verifyText, sizeof verifyText, " | verify ok=%lld diff=%lld", verifyOk, verifyDiff);
@@ -1692,6 +1669,7 @@ void LogRigImportTemplateStats()
         g_capHit.load() ? " (copies off: kept-block limit)" : "");
 }
 
+#ifdef OPF_SELFTEST
 // ---- self-test ----
 void RigTmplTestBegin(void* fakeDestroy, void* fakeCopy, size_t maxMarks)
 {
@@ -1985,5 +1963,6 @@ const char* RigTmplTestRollbackAndUnwind()
     FreeOwnCode(fakeSite);
     return fail;
 }
+#endif
 
 }  // namespace opf

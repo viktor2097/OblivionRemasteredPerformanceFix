@@ -24,7 +24,7 @@
 //
 // 100% universal across all GPUs/CPUs/resolutions, zero INI knobs, zero visual regressions.
 #include "common.h"
-#include "../core/rollback_safe.h"
+#include "render_common.h"
 
 #include <immintrin.h>
 
@@ -127,9 +127,7 @@ struct AddCtx {
 
 inline uint32_t BodyPair(const FWaterNode& n)
 {
-    uint32_t v;
-    memcpy(&v, &n.waterBodyIdx, 4);
-    return v;
+    return util::ReadUnaligned<uint32_t>(&n.waterBodyIdx);
 }
 
 void FastAddNodesRec(uint32_t nodeIdx, int32_t depth, const AddCtx& ctx)
@@ -373,26 +371,20 @@ void WaterNodesShrinkHook(UeArray* arr)
 bool DetourFn(uint8_t* fn, const uint8_t* prologue, size_t len, void* hook, uint8_t* region, bool* canClearOrig)
 {
     if (canClearOrig) *canClearOrig = false;
-    const int64_t rel = (region + 32) - (fn + 5);
-    if (len < 5 || len > 16 || memcmp(fn, prologue, len) != 0 || rel != static_cast<int32_t>(rel)) {
+    uint8_t jmp[5]{};
+    if (len < 5 || len > 16 || memcmp(fn, prologue, len) != 0 ||
+        !render::BuildRelJmpBytes(fn, sizeof jmp, region + 32, jmp)) {
         FreeOwnCode(region);
         if (canClearOrig) *canClearOrig = true;
         return false;
     }
-    const uint8_t jmpAbs[6] = {0xFF, 0x25, 0, 0, 0, 0};
-    uint8_t* const resume = fn + len;
     memcpy(region, prologue, len);
-    memcpy(region + len, jmpAbs, sizeof jmpAbs);
-    memcpy(region + len + 6, &resume, sizeof resume);
-    memcpy(region + 32, jmpAbs, sizeof jmpAbs);
-    memcpy(region + 38, &hook, sizeof hook);
+    render::WriteJmpAbs(region + len, fn + len);
+    render::WriteJmpAbs(region + 32, hook);
     if (!rollback::SealExecMemoryOrFree(region, 64, "waterqt")) {
         if (canClearOrig) *canClearOrig = true;
         return false;
     }
-    uint8_t jmp[5] = {0xE9, 0, 0, 0, 0};
-    const int32_t rel32 = static_cast<int32_t>(rel);
-    memcpy(jmp + 1, &rel32, 4);
     const rollback::PatchSite site = rollback::PatchSite::MakeCode(fn, jmp, sizeof jmp);
     const rollback::RollbackOutcome outcome =
         rollback::ApplyPatchTransaction(std::span<const rollback::PatchSite>(&site, 1), region, {}, /*liveExposed=*/false, "waterqt");
@@ -400,11 +392,10 @@ bool DetourFn(uint8_t* fn, const uint8_t* prologue, size_t len, void* hook, uint
     return outcome.applied;
 }
 
-uint8_t* SearchSpan(uint8_t* from, size_t len, const Pattern& pat)
+uint8_t* SearchSpan(uint8_t* from, size_t len, const char* patText)
 {
-    for (size_t i = 0; i + pat.size() <= len; ++i)
-        if (MatchesAt(from + i, pat)) return from + i;
-    return nullptr;
+    const auto hits = FindAll(Section{from, from + len}, ParsePattern(patText));
+    return hits.empty() ? nullptr : hits[0];
 }
 
 }  // namespace
@@ -420,82 +411,58 @@ bool InstallWaterQuadTreeFast(bool beforeGameCode)
     bool okAdd = false, okSplit = false, okCap = false;
 
     // 1. FWaterQuadTree::FNode::AddNodes
-    {
-        const auto hits = FindAll(game.text, ParsePattern(kAddNodesSig));
-        if (hits.size() == 1) {
-            uint8_t* const fn = hits[0];
-            uint8_t* const growHit = SearchSpan(fn, 0x380, ParsePattern(kAddNodesGrowCall));
-            uint8_t* const growFn = growHit ? RipTarget(growHit + 6, 1, 5) : nullptr;
-            uint8_t* const region = (growFn && game.text.Contains(growFn)) ? AllocNearGame(64) : nullptr;
-            if (region) {
-                g_nodesGrow = reinterpret_cast<ResizeGrowFn>(growFn);
-                g_origAddNodes = reinterpret_cast<AddNodesFn>(region);
-                bool canClear = false;
-                if (DetourFn(fn, kAddNodesPrologue, sizeof kAddNodesPrologue, reinterpret_cast<void*>(&FastAddNodesEntry), region, &canClear)) {
-                    okAdd = true;
-                } else if (canClear) {
-                    g_origAddNodes = nullptr;
-                }
-            }
+    if (uint8_t* const fn = pat::FindUnique(game.text, kAddNodesSig)) {
+        uint8_t* const growHit = SearchSpan(fn, 0x380, kAddNodesGrowCall);
+        uint8_t* const growFn = growHit ? RipTarget(growHit + 6, 1, 5) : nullptr;
+        if (uint8_t* const region = (growFn && game.text.Contains(growFn)) ? AllocNearGame(64) : nullptr) {
+            g_nodesGrow = reinterpret_cast<ResizeGrowFn>(growFn);
+            g_origAddNodes = reinterpret_cast<AddNodesFn>(region);
+            bool canClear = false;
+            if (DetourFn(fn, kAddNodesPrologue, sizeof kAddNodesPrologue, reinterpret_cast<void*>(&FastAddNodesEntry), region, &canClear))
+                okAdd = true;
+            else if (canClear)
+                g_origAddNodes = nullptr;
         }
     }
 
     // 2. FWaterQuadTree::SplitPolyWithLine
-    {
-        const auto hits = FindAll(game.text, ParsePattern(kSplitPolySig));
-        if (hits.size() == 1) {
-            uint8_t* const fn = hits[0];
-            uint8_t* const growHit = SearchSpan(fn, 0x260, ParsePattern(kSplitGrowCall));
-            uint8_t* const growFn = growHit ? RipTarget(growHit + 5, 1, 5) : nullptr;
-            uint8_t* const region = (growFn && game.text.Contains(growFn)) ? AllocNearGame(64) : nullptr;
-            if (region) {
-                g_vec2Grow = reinterpret_cast<ResizeGrowFn>(growFn);
-                g_origSplitPoly = reinterpret_cast<SplitPolyFn>(region);
-                bool canClear = false;
-                if (DetourFn(fn, kSplitPolyPrologue, sizeof kSplitPolyPrologue, reinterpret_cast<void*>(&FastSplitPolyWithLine), region, &canClear)) {
-                    okSplit = true;
-                } else if (canClear) {
-                    g_origSplitPoly = nullptr;
-                }
-            }
+    if (uint8_t* const fn = pat::FindUnique(game.text, kSplitPolySig)) {
+        uint8_t* const growHit = SearchSpan(fn, 0x260, kSplitGrowCall);
+        uint8_t* const growFn = growHit ? RipTarget(growHit + 5, 1, 5) : nullptr;
+        if (uint8_t* const region = (growFn && game.text.Contains(growFn)) ? AllocNearGame(64) : nullptr) {
+            g_vec2Grow = reinterpret_cast<ResizeGrowFn>(growFn);
+            g_origSplitPoly = reinterpret_cast<SplitPolyFn>(region);
+            bool canClear = false;
+            if (DetourFn(fn, kSplitPolyPrologue, sizeof kSplitPolyPrologue, reinterpret_cast<void*>(&FastSplitPolyWithLine), region, &canClear))
+                okSplit = true;
+            else if (canClear)
+                g_origSplitPoly = nullptr;
         }
     }
 
-    // 3. Bounded Nodes capacity retention (InitTree `je` -> `jge` + Unlock Shrink skip <= 131072 nodes)
-    {
-        const auto initHits = FindAll(game.text, ParsePattern(kInitTreeReserve));
-        const auto unlockHits = FindAll(game.text, ParsePattern(kUnlockShrink));
-        if (initHits.size() == 1 && unlockHits.size() == 1) {
-            uint8_t* const initJe = initHits[0] + 7;      // 0x74 -> 0x7D
-            uint8_t* const shrinkCall = unlockHits[0] + 8;  // E8 rel32
-            uint8_t* const shrinkFn = RipTarget(shrinkCall, 1, 5);
-            uint8_t* const stub = (shrinkFn && game.text.Contains(shrinkFn)) ? AllocNearGame(64) : nullptr;
-            if (stub) {
-                const int64_t rel = stub - (shrinkCall + 5);
-                if (rel != static_cast<int32_t>(rel)) {
-                    FreeOwnCode(stub);
-                } else {
-                    const uint8_t jmpAbs[6] = {0xFF, 0x25, 0, 0, 0, 0};
-                    void* const hook = reinterpret_cast<void*>(&WaterNodesShrinkHook);
-                    memcpy(stub, jmpAbs, sizeof jmpAbs);
-                    memcpy(stub + 6, &hook, sizeof hook);
-                    if (rollback::SealExecMemoryOrFree(stub, 64, "waterqt")) {
-                        g_nodesShrink = reinterpret_cast<ShrinkFn>(shrinkFn);
-                        const uint8_t jge = 0x7D;
-                        const int32_t rel32 = static_cast<int32_t>(rel);
-                        // Patch InitTree `je -> jge` first (always safe even if Unlock shrink still runs), then Unlock shrink.
-                        const rollback::PatchSite sites[2] = {
-                            rollback::PatchSite::MakeCode(initJe, &jge, 1),
-                            rollback::PatchSite::MakeCode(shrinkCall + 1, &rel32, 4),
-                        };
-                        const rollback::RollbackOutcome outcome = rollback::ApplyPatchTransaction(
-                            std::span<const rollback::PatchSite>(sites, 2), stub, {}, /*liveExposed=*/false, "waterqt");
-                        if (outcome.applied) {
-                            okCap = true;
-                        } else if (outcome.canClearOriginals) {
-                            g_nodesShrink = nullptr;
-                        }
-                    }
+    // 3. Bounded Nodes capacity retention (InitTree `je` -> `jge` + Unlock Shrink skip <= 524288 nodes)
+    uint8_t* const initHit = pat::FindUnique(game.text, kInitTreeReserve);
+    uint8_t* const unlockHit = pat::FindUnique(game.text, kUnlockShrink);
+    if (initHit && unlockHit) {
+        uint8_t* const initJe = initHit + 7;
+        uint8_t* const shrinkCall = unlockHit + 8;
+        uint8_t* const shrinkFn = RipTarget(shrinkCall, 1, 5);
+        if (uint8_t* const stub = (shrinkFn && game.text.Contains(shrinkFn)) ? AllocNearGame(64) : nullptr) {
+            if (!util::FitsRel32(shrinkCall + 5, stub)) {
+                FreeOwnCode(stub);
+            } else {
+                render::WriteJmpAbs(stub, reinterpret_cast<const void*>(&WaterNodesShrinkHook));
+                if (rollback::SealExecMemoryOrFree(stub, 64, "waterqt")) {
+                    g_nodesShrink = reinterpret_cast<ShrinkFn>(shrinkFn);
+                    const uint8_t jge = 0x7D;
+                    const rollback::PatchSite sites[2] = {
+                        rollback::PatchSite::MakeCode(initJe, &jge, 1),
+                        render::MakeRel32DispSite(shrinkCall, stub),
+                    };
+                    const rollback::RollbackOutcome outcome = rollback::ApplyPatchTransaction(
+                        std::span<const rollback::PatchSite>(sites, 2), stub, {}, /*liveExposed=*/false, "waterqt");
+                    if (outcome.applied) okCap = true;
+                    else if (outcome.canClearOriginals) g_nodesShrink = nullptr;
                 }
             }
         }

@@ -18,7 +18,7 @@
 //
 // Zero visual difference, zero VRAM increase (strictly fewer transient staging allocations), 100% vendor/resolution agnostic.
 #include "common.h"
-#include "../core/rollback_safe.h"
+#include "render_common.h"
 
 #include <cstring>
 
@@ -57,33 +57,32 @@ bool g_installed = false;
 
 bool Discover(const GameModule& game, Found* out, const char** why)
 {
-    const auto st = FindAll(game.text, ParsePattern(kStagingPat));
-    if (st.size() != 1) { *why = "Nanite RT staging hysteresis site not found once"; return false; }
-    if (st[0][kStagingOpOff] != 0xD1 || st[0][kStagingModOff] != 0xEA) {
+    uint8_t* const st = pat::FindUnique(game.text, kStagingPat);
+    if (!st) { *why = "Nanite RT staging hysteresis site not found once"; return false; }
+    if (st[kStagingOpOff] != 0xD1 || st[kStagingModOff] != 0xEA) {
         *why = "unexpected opcode at Nanite RT staging site";
         return false;
     }
 
-    const auto d1 = FindAll(game.text, ParsePattern(kDirty1Pat));
-    const auto d2 = FindAll(game.text, ParsePattern(kDirty2Pat));
-    if (d1.size() != 1 || d2.size() != 1) {
+    uint8_t* const d1 = pat::FindUnique(game.text, kDirty1Pat);
+    uint8_t* const d2 = pat::FindUnique(game.text, kDirty2Pat);
+    if (!d1 || !d2) {
         *why = "Nanite RT Update AddPrimitiveToUpdate sites not found once";
         return false;
     }
 
-    uint32_t off1 = 0, off2 = 0;
-    memcpy(&off1, d1[0] + kDirty1AddOff, 4);
-    memcpy(&off2, d2[0] + kDirty2AddOff, 4);
-    uint8_t* const target1 = RipTarget(d1[0] + kDirty1CallOff, 1, 5);
-    uint8_t* const target2 = RipTarget(d2[0] + kDirty2CallOff, 1, 5);
+    const uint32_t off1 = render::Rd<uint32_t>(d1, kDirty1AddOff);
+    const uint32_t off2 = render::Rd<uint32_t>(d2, kDirty2AddOff);
+    uint8_t* const target1 = RipTarget(d1 + kDirty1CallOff, 1, 5);
+    uint8_t* const target2 = RipTarget(d2 + kDirty2CallOff, 1, 5);
     if (off1 != off2 || target1 != target2 || !game.text.Contains(target1)) {
         *why = "Nanite RT Update sites disagree on GPUScene offset or AddPrimitiveToUpdate target";
         return false;
     }
 
-    out->stagingByte = st[0] + kStagingModOff;
-    out->dirty1Byte = d1[0] + kDirtyImmOff;
-    out->dirty2Byte = d2[0] + kDirtyImmOff;
+    out->stagingByte = st + kStagingModOff;
+    out->dirty1Byte = d1 + kDirtyImmOff;
+    out->dirty2Byte = d2 + kDirtyImmOff;
     out->addPrimToUpdate = target1;
     return true;
 }
@@ -127,6 +126,7 @@ bool InstallNaniteRtFixes(bool beforeGameCode)
     return true;
 }
 
+#ifdef OPF_SELFTEST
 bool NaniteRtFixesTestDiscover(const GameModule& game, uint32_t rva[4], const char** why)
 {
     Found f{};
@@ -138,5 +138,6 @@ bool NaniteRtFixesTestDiscover(const GameModule& game, uint32_t rva[4], const ch
     rva[3] = static_cast<uint32_t>(f.addPrimToUpdate - game.base);
     return true;
 }
+#endif
 
 }  // namespace opf

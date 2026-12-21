@@ -153,6 +153,7 @@ void LogVtStreamingUploadsStats()
         (*g_slot)[0], g_replaced, g_rewrites);
 }
 
+#ifdef OPF_SELFTEST
 void VtStreamingUploadsTestSetup(int32_t* volatile* slot)
 {
     g_slot = slot;
@@ -166,5 +167,6 @@ int32_t* volatile* VtStreamingUploadsSlotForTest()
 {
     return g_slot;
 }
+#endif
 
 }  // namespace opf

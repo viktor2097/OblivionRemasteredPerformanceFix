@@ -276,6 +276,7 @@ void LogInventoryScriptWalkStats()
     g_restartsLogged = restarts;
 }
 
+#ifdef OPF_SELFTEST
 bool InventoryScriptWalkInfo(InventoryScriptWalkInfoOut* out)
 {
     if (!g_stub) return false;
@@ -295,5 +296,6 @@ void InventoryScriptWalkTestSetup(void* fakeScriptRun)
     g_restarts = 0;
     g_tooLong = 0;
 }
+#endif  // OPF_SELFTEST
 
 }  // namespace opf

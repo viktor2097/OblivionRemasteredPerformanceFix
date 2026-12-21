@@ -23,6 +23,7 @@
 //    read from the engine's own code) are never held: the batch is submitted, then the list.
 // Only active while parallel translate is on (the monitor thread couples the two).
 #include "common.h"
+#include "render_common.h"
 #include "rollback_safe.h"
 
 #include <atomic>
@@ -112,7 +113,7 @@ struct Stats {
     std::atomic<uint64_t> failCheck[kMaxChecks]{};
 } g_stats;
 
-uint32_t ReadU32(const uint8_t* p) { uint32_t v; memcpy(&v, p, sizeof v); return v; }
+uint32_t ReadU32(const uint8_t* p) { return util::ReadUnaligned<uint32_t>(p); }
 
 // Decodes the engine's merge test: a run of "cmp <size> [rcx|rax + disp], 0 ; jne <same label>".
 bool ParseMergeChecks(const uint8_t* q)
@@ -224,9 +225,7 @@ void SubmitListsHook(void* rhi, const View* lists, bool flushResources)
         }
         ++g.curFrameLists;
         if (g.pending.empty()) {
-            LARGE_INTEGER now;
-            QueryPerformanceCounter(&now);
-            g.since = now.QuadPart;
+            g.since = static_cast<LONGLONG>(util::NowTicks());
             SetEvent(g.wake);
         }
         g.pending.push_back(item);
@@ -284,16 +283,14 @@ DWORD WINAPI AgeThread(LPVOID)
             EnterCriticalSection(&g.cs);
             LONGLONG wait = -1;
             if (!g.pending.empty()) {
-                LARGE_INTEGER now;
-                QueryPerformanceCounter(&now);
-                const LONGLONG age = now.QuadPart - g.since;
+                const LONGLONG age = static_cast<LONGLONG>(util::NowTicks()) - g.since;
                 const LONGLONG maxAge = (g.frameFlushes == 0) ? g.maxAge.load() : g.wave2MaxAge.load();
                 if (age >= maxAge) FlushLocked(false, g_stats.byAge);
                 else wait = maxAge - age;
             }
             LeaveCriticalSection(&g.cs);
             if (wait < 0) break;  // nothing left: sleep until the next list is held back
-            const LONGLONG us = static_cast<LONGLONG>(QpcToMicroseconds(static_cast<uint64_t>(wait), static_cast<uint64_t>(g.qpcPerSecond))) + 20;
+            const LONGLONG us = static_cast<LONGLONG>(util::TicksToUs(static_cast<uint64_t>(wait))) + 20;
             if (timer) {
                 LARGE_INTEGER due;
                 due.QuadPart = -us * 10;  // relative, 100 ns units
@@ -359,11 +356,9 @@ bool Find(const GameModule& game)
     }
 
     // The vtable slot holding RHISubmitCommandLists.
-    int slots = 0;
-    for (auto** slot = reinterpret_cast<void**>(game.rdata.begin); slot + 1 <= reinterpret_cast<void**>(game.rdata.end); ++slot)
-        if (*slot == g.submitLists) { g.vtableSlot = slot; ++slots; }
-    if (slots != 1) {
-        Log("[rdg] submit batching: RHISubmitCommandLists is in %d vtable slots (expected 1): unavailable", slots);
+    g.vtableSlot = render::FindUniqueRdataSlot(game, g.submitLists);
+    if (!g.vtableSlot) {
+        Log("[rdg] submit batching: RHISubmitCommandLists not in a unique vtable slot: unavailable");
         return false;
     }
 
@@ -405,18 +400,13 @@ bool InstallRdgSubmitBatching(bool rhiMayBeRunning)
     auto* tramp = static_cast<uint8_t*>(RegisterOwnCode(VirtualAlloc(nullptr, 64, MEM_COMMIT | MEM_RESERVE, PAGE_READWRITE)));
     if (!tramp) return false;
     memcpy(tramp, g.submitPayloads, kPrologueSize);
-    const uint8_t jmpAbs[6] = {0xFF, 0x25, 0, 0, 0, 0};
-    memcpy(tramp + kPrologueSize, jmpAbs, sizeof jmpAbs);
-    const uint64_t back = reinterpret_cast<uint64_t>(g.submitPayloads + kPrologueSize);
-    memcpy(tramp + kPrologueSize + sizeof jmpAbs, &back, sizeof back);
+    render::WriteJmpAbs(tramp + kPrologueSize, g.submitPayloads + kPrologueSize);
     if (!rollback::SealExecMemoryOrFree(tramp, 64, "rdg")) return false;
 
     InitializeCriticalSection(&g.cs);
     g.pending.reserve(256);
     g.wake = CreateEventW(nullptr, FALSE, FALSE, nullptr);
-    LARGE_INTEGER freq;
-    QueryPerformanceFrequency(&freq);
-    g.qpcPerSecond = freq.QuadPart;
+    g.qpcPerSecond = static_cast<LONGLONG>(util::QpcFreq());
     g.submit = reinterpret_cast<SubmitListsFn>(g.submitLists);
     g.payloads = reinterpret_cast<SubmitPayloadsFn>(tramp);
     if (!g.wake) { FreeOwnCode(tramp); return false; }
@@ -424,12 +414,8 @@ bool InstallRdgSubmitBatching(bool rhiMayBeRunning)
     else { FreeOwnCode(tramp); return false; }
 
     // Detour: mov rax, SubmitPayloadsHook ; jmp rax ; nop   (13 bytes, replaces the prologue)
-    uint8_t detour[kPrologueSize] = {0x48, 0xB8};
-    const uint64_t hook = reinterpret_cast<uint64_t>(&SubmitPayloadsHook);
-    memcpy(detour + 2, &hook, sizeof hook);
-    detour[10] = 0xFF;
-    detour[11] = 0xE0;
-    detour[12] = 0x90;
+    uint8_t detour[kPrologueSize] = {0x48, 0xB8, 0, 0, 0, 0, 0, 0, 0, 0, 0xFF, 0xE0, 0x90};
+    util::WriteUnaligned<const void*>(detour + 2, reinterpret_cast<const void*>(&SubmitPayloadsHook));
     const rollback::PatchSite sites[2] = {
         rollback::PatchSite::MakeCode(g.submitPayloads, detour, kPrologueSize),
         rollback::PatchSite::MakePointer(g.vtableSlot, reinterpret_cast<void*>(&SubmitListsHook)),
@@ -509,6 +495,7 @@ void LogRdgSubmitStats()
         d[6], d[7], d[8], d[9], d[10], DescriptorHeapGuardHits());
 }
 
+#ifdef OPF_SELFTEST
 bool RdgSubmitBatchingInfo(RdgSubmitInfo* out)
 {
     if (!g.submitLists) return false;
@@ -535,5 +522,6 @@ void RdgSubmitBatchingTestHooks(void* fakeSubmitLists, void* fakeSubmitPayloads,
     *hookLists = reinterpret_cast<void*>(&SubmitListsHook);
     *hookPayloads = reinterpret_cast<void*>(&SubmitPayloadsHook);
 }
+#endif
 
 }  // namespace opf

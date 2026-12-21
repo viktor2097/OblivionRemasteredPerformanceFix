@@ -1,40 +1,10 @@
-// AnimTeardownParallel (working name, lab prototype 2026-10-17, off by default): when the old engine destroys
-// an NPC's animation data at a cell-row crossing, the sequences' interpolators are destroyed on helper threads.
-//
-// Why: every ~4,100 units the
-// OblivionThread (OT) changes the loaded cell grid and the game thread waits for it (24-39 ms pairing waits). About a
-// third of the outgoing teardown is NPC animation data (0x67EFB60 under 0x667B260): at the worst crossing 14-16 ms of a
-// 37-41 ms grid change for 8-10 NPCs. Of that, 62-66 % is one loop: each dying sequence's block array (the
-// NiControllerSequence destructor's `eh vector destructor iterator'(blocks, 0x20, n, block release)), 130-150k blocks at
-// that crossing. The census of the same run: every dying sequence is a BSAnimGroupSequence, inactive, destroyed inside
-// its AnimSequenceSingle wrapper (none inside RemoveAllSequences or a KF release); each block's controller slot (+8) is
-// already empty (RemoveAllSequences released it), and its interpolator (+0) is always the last reference: one of four
-// classes (NiTransformInterpolator, NiBSplineCompTransformInterpolator, NiFloatInterpolator,
-// NiBSplineCompFloatInterpolator). Their destructors only release their data / basis objects (NiTransformData,
-// NiFloatData, NiBSplineData, NiBSplineBasisData) with atomic reference counts, decrement the global NiObject counter
-// atomically, free their key arrays through the game's start-up key-deleter tables and free their memory through the
-// thread-safe game allocator: no scene graph, cache, KF map or controller (audit docs/npc-animation-teardown-audit.md;
-// shapes verified below).
-//
-// What the fix does: inside 0x667B260's call of the animation-data destruction (one call site, retargeted), the OT does
-// everything as before except two calls in the sequence destructor: the block array's iterator call and the array's free
-// right after it. For an array whose every block has an empty +8 and a +0 that is null or one of the four classes
-// with reference count 1, the OT queues the array (it stays owned by the queue; the sequence no longer refers to it
-// after its destructor) instead of destroying it; otherwise it calls the iterator as before. Helper threads (and the
-// OT itself at the end) take queued arrays, check the data / basis objects' classes, and run the game's own iterator and
-// free on them. Before 0x67EFB60's call returns to 0x667B260, the OT waits until every queued array is done; an array
-// whose data classes were not as expected is destroyed by the OT there, in queue order. So every object of an actor's
-// animation data is destroyed before the actor's clean-up goes on, as before; what changes is which thread destroys the
-// interpolators (and their data, when the last reference was theirs) and that they die after the rest of their
-// sequence instead of before it. Nothing holds them but their block (count 1); data objects shared with the KF cache's
-// sequences are released with the same atomic counts in either order, and whichever release is last deletes. Heap
-// addresses differ (other threads' caches), which the game does not depend on.
-//
-// Off (ini 0, live): the two calls behave exactly as the game's. Found by shape (build 19115871 RVAs in comments).
+// AnimTeardownParallel ([Fixes] AnimTeardownParallel): destroys dying NPC animation sequences' interpolator block
+// arrays on helper threads during old-engine animation-data teardown, joining before returning to the actor cleanup.
 #include "common.h"
+#include "npc_common.h"
+#include "pattern.h"
 #include "rollback_safe.h"
-
-#include <emmintrin.h>
+#include "util.h"
 
 #include <atomic>
 #include <cstdio>
@@ -44,44 +14,33 @@
 namespace opf {
 namespace {
 
-// ---- shapes ----
-// NiControllerSequence's destructor body 0x67D7050 (called by BSAnimGroupSequence's destructor; NiControllerSequence's
-// own deleting destructor 0x67D71E0 has an inlined copy, left alone): prologue, deactivation if active, name free, the
-// block array (iterator 0x6BF0878 with the block release 0x67D6FF0) and its free (0xD989C0)
 constexpr char kSeqBlocks[] =
     "48 89 5C 24 08 57 48 83 EC 20 48 8B F9 48 8D 05 ?? ?? ?? ?? 48 89 01 83 79 68 00 74 0B 45 33 C0 0F 57 C9 E8 ?? ?? ?? ?? "
     "48 8B 4F 10 E8 ?? ?? ?? ?? 48 8B 4F 20 48 85 C9 74 2C 48 8D 59 F8 4C 8D 0D ?? ?? ?? ?? 4C 8B 03 BA 20 00 00 00 "
     "E8 ?? ?? ?? ?? 48 8B 13 48 C1 E2 05 48 83 C2 08 48 8B CB E8 ?? ?? ?? ?? 90";
 constexpr size_t kSeqNameFree = 0x2C, kSeqLea = 0x3E, kSeqIter = 0x4D, kSeqFree = 0x60;
-// BSAnimGroupSequence's deleting destructor 0x67EE5D0: releases its anim group, then calls the body above (at +0x41)
 constexpr char kGroupSeqDtor[] =
     "48 89 5C 24 08 57 48 83 EC 20 48 8D 05 ?? ?? ?? ?? 48 8B D9 48 89 01 8B FA 48 8B 89 A0 00 00 00 48 85 C9 74 19 B8 FF FF "
     "FF FF F0 0F C1 41 08 83 F8 01 75 0A 48 8B 01 BA 01 00 00 00 FF 10 48 8B CB E8";
 constexpr size_t kGroupSeqCall = 0x41;
-// the block release: count-released +8, then +0 (virtual slot 0 with 1 = deleting destructor)
 constexpr char kBlockRelease[] =
     "48 89 5C 24 08 57 48 83 EC 20 48 8B F9 BB FF FF FF FF 48 8B 49 08 48 85 C9 74 14 8B C3 F0 0F C1 41 08 83 F8 01 75 08 "
     "48 8B 01 8D 53 02 FF 10 48 8B 0F 48 85 C9 74 11 F0 0F C1 59 08 83 FB 01 75 07 48 8B 01 8B D3 FF 10 48 8B 5C 24 30 "
     "48 83 C4 20 5F C3";
-// the iterator's prologue (MSVC `eh vector destructor iterator')
 constexpr char kIterator[] = "48 8B C4 4C 89 48 20 4C 89 40 18 48 89 50 10 53 56 57 41 56 48 83 EC 38 4D 8B F1 49 8B D8";
-// 0x667B260: ad = process+0x290; if (ad && ad != arg) { AnimDataDestroy(ad) 0x67EFB60; Free(ad, 0x140) }; process+0x290 = arg
 constexpr char kAnimCall[] =
     "48 8B 99 90 02 00 00 48 8B FA 48 8B F1 48 85 DB 74 ?? 48 3B DA 74 ?? 48 8B CB E8 ?? ?? ?? ?? BA 40 01 00 00 48 8B CB "
     "E8 ?? ?? ?? ?? 48 89 BE 90 02 00 00";
 constexpr size_t kAnimCallAt = 0x1A, kAnimFreeAt = 0x27;
-// 0x67EFB60's prologue up to its first sequence-slot release
 constexpr char kAnimData[] =
     "48 89 5C 24 10 48 89 6C 24 18 48 89 74 24 20 57 41 56 41 57 48 83 EC 20 48 8B F9 48 83 B9 18 01 00 00 00 74 ?? "
     "48 8D 91 18 01 00 00 E8";
 
-// Destructor shapes (the vtable's slot 0, the deleting destructor; ?? = rel32 / rip displacements). `calls` names the
-// direct call / jmp targets in order: each must be the function of that shape (or the allocator's free).
 enum Fn { fFree, fObject, fInterp, fKeyBased, fBSpline, fEuler, fFloatDataBase, fCount };
 struct Shape {
     const char* name;
     const char* bytes;
-    int calls[3];  // Fn ids, -1 = end
+    int calls[3];
 };
 const Shape kBase[fCount] = {
     {"free", nullptr, {-1}},
@@ -103,11 +62,11 @@ const Shape kBase[fCount] = {
      "FF 14 C2 48 8B CB 48 83 C4 20 5B E9 ?? ?? ?? ??",
      {fObject, -1}},
 };
-// the classes, by RTTI name; data offsets the interpolator releases
+
 enum Cls { cTI, cBCTI, cFI, cBCFI, cTD, cFD, cBD, cBBD, cGroupSeq, cClasses };
 struct ClassShape {
     const char* rtti;
-    const char* bytes;  // slot 0
+    const char* bytes;
     int calls[4];
 };
 const ClassShape kClasses[cClasses] = {
@@ -148,10 +107,8 @@ const ClassShape kClasses[cClasses] = {
      "48 89 5C 24 08 57 48 83 EC 20 48 8D 05 ?? ?? ?? ?? 8B DA 48 89 01 48 8B F9 E8 ?? ?? ?? ?? F6 C3 01 74 0D BA 30 00 00 00 "
      "48 8B CF E8 ?? ?? ?? ?? 48 8B 5C 24 30 48 8B C7",
      {fObject, fFree, -1}},
-    {".?AVBSAnimGroupSequence@@", nullptr, {-1}},  // checked separately (kGroupSeqDtor)
+    {".?AVBSAnimGroupSequence@@", nullptr, {-1}},
 };
-// key-deleter helpers in the tables (exe+0x9488D80, 18 slots): null, the empty function (ret 0), or "if (p) {
-// iterator(p - 8, size, [p - 8], empty); free(p - 8, ...) }"
 constexpr char kKeyFree[] = "48 85 C9 74 ?? 53 48 83 EC 20 48 8D 59 F8 4C 8D 0D ?? ?? ?? ?? 4C 8B 03 BA ?? 00 00 00 E8 ?? ?? ?? ??";
 constexpr int kKeySlots = 18;
 
@@ -167,49 +124,35 @@ struct State {
     uintptr_t vt[cClasses] = {};
     uint8_t* keyTable = nullptr;
     uint8_t* empty = nullptr;
-    uint8_t* sites[3] = {};  // the iterator call, the array free call, 0x667B260's call
+    uint8_t* sites[3] = {};
     bool found = false, installed = false;
-    int keysOk = -1;  // key-deleter tables checked at the first use: 1 ok, 0 not as expected (the fix stays off)
+    int keysOk = -1;
     std::atomic<int> on{0};
 } s;
 
-// ---- queue (one owner at a time: the thread inside AnimDataHook) ----
 constexpr uint32_t kCap = 16384;
 struct Item {
     uint8_t* arr;
     uint64_t count;
-    std::atomic<uint32_t> state;  // 0 queued, 1 claimed, 2 done, 3 for the owner (data classes not as expected)
+    std::atomic<uint32_t> state;
 };
 Item g_items[kCap];
-// generation (bits 48-63) | arrays queued (bits 24-47) | next to claim (bits 0-23): a helper's claim from an earlier
-// window fails its compare-exchange on the generation
 std::atomic<uint64_t> g_claim{0};
 std::atomic<uint32_t> g_done{0};
 constexpr uint64_t kPushOne = 1ull << 24;
 uint32_t Pushed(uint64_t c) { return static_cast<uint32_t>((c >> 24) & 0xFFFFFF); }
 std::atomic<uint32_t> g_owner{0};
 std::atomic<bool> g_window{false};
-HANDLE g_active = nullptr;  // manual reset: set while an owner is inside the destruction
-WaitGate g_claimGate;       // idle helpers waiting for a new array or the window's end (both change g_claim)
-WaitGate g_doneGate;        // the owner waiting for arrays a helper is destroying
+HANDLE g_active = nullptr;
+WaitGate g_claimGate, g_doneGate;
 int g_helpers = 0;
-thread_local uint8_t* t_lastQueued = nullptr;  // the base (arr - 8) of the array queued last: its free is skipped
-thread_local int t_nested = 0;  // the owner inside a nested animation-data destruction: nothing queued there
+thread_local uint8_t* t_lastQueued = nullptr;
+thread_local int t_nested = 0;
 
 std::atomic<uint64_t> g_actors{0}, g_arrays{0}, g_blocks{0}, g_inline{0}, g_byHelper{0}, g_byOwner{0}, g_fallback{0},
     g_full{0}, g_waitUs{0}, g_adataUs{0};
 uint64_t g_logged = 0;
 
-uint64_t Us()
-{
-    static LARGE_INTEGER f{};
-    if (!f.QuadPart) QueryPerformanceFrequency(&f);
-    LARGE_INTEGER t;
-    QueryPerformanceCounter(&t);
-    return QpcToMicroseconds(static_cast<uint64_t>(t.QuadPart), static_cast<uint64_t>(f.QuadPart));
-}
-
-// The OT's check before it queues: +8 empty; +0 null or one of the four interpolator classes, count 1.
 bool QueueEligible(uint8_t* arr, uint64_t n)
 {
     for (uint64_t j = 0; j < n; ++j) {
@@ -224,7 +167,6 @@ bool QueueEligible(uint8_t* arr, uint64_t n)
     return true;
 }
 
-// The worker's check before it destroys: each interpolator's data / basis objects are of the expected classes.
 bool DataEligible(uint8_t* arr, uint64_t n)
 {
     for (uint64_t j = 0; j < n; ++j) {
@@ -236,7 +178,7 @@ bool DataEligible(uint8_t* arr, uint64_t n)
             if (!is(*reinterpret_cast<uint8_t**>(o + 0x38), cTD)) return false;
         } else if (vt == s.vt[cFI]) {
             if (!is(*reinterpret_cast<uint8_t**>(o + 0x20), cFD)) return false;
-        } else {  // the two compressed B-spline classes (QueueEligible let only these four through)
+        } else {
             if (!is(*reinterpret_cast<uint8_t**>(o + 0x20), cBD) || !is(*reinterpret_cast<uint8_t**>(o + 0x28), cBBD)) return false;
         }
     }
@@ -249,7 +191,6 @@ void Destroy(const Item& it)
     s.free(it.arr - 8, it.count * 0x20 + 8);
 }
 
-// Claim and run one queued array; false when none is left to claim.
 bool RunOne(bool owner)
 {
     uint64_t c = g_claim.load(std::memory_order_acquire);
@@ -276,28 +217,27 @@ DWORD WINAPI HelperMain(void*)
 {
     for (;;) {
         WaitForSingleObject(g_active, INFINITE);
-        HelperThreadCache();  // ParallelStaticBodies's allocator caches for this helper (between jobs)
+        HelperThreadCache();
         while (g_window.load(std::memory_order_acquire)) {
             const uint64_t c = g_claim.load(std::memory_order_acquire);
             if (RunOne(false)) continue;
-            WaitWord(g_claim, g_claimGate, [c](uint64_t v) { return v != c; });  // spins ~50 us, then sleeps until a push or the end
+            WaitWord(g_claim, g_claimGate, [c](uint64_t v) { return v != c; });
         }
     }
 }
 
-// The sequence destructor's block-array iterator call (rcx = array, rdx = 0x20, r8 = count, r9 = block release).
 void IterHook(void* arr, uint64_t size, uint64_t count, void* dtor)
 {
     if (g_window.load(std::memory_order_relaxed) && !t_nested && g_owner.load(std::memory_order_relaxed) == GetCurrentThreadId() &&
         dtor == s.blockDtor && size == 0x20 && count && count < (1u << 24)) {
         uint8_t* const a = static_cast<uint8_t*>(arr);
-        const uint32_t i = Pushed(g_claim.load(std::memory_order_relaxed));  // only the owner queues
+        const uint32_t i = Pushed(g_claim.load(std::memory_order_relaxed));
         if (i < kCap && QueueEligible(a, count)) {
             Item& it = g_items[i];
             it.arr = a;
             it.count = count;
             it.state.store(0, std::memory_order_relaxed);
-            g_claim.fetch_add(kPushOne, std::memory_order_acq_rel);  // publishes the item (helpers only add to bits 0-23)
+            g_claim.fetch_add(kPushOne, std::memory_order_acq_rel);
             WakeWord(g_claim, g_claimGate);
             t_lastQueued = a - 8;
             g_arrays.fetch_add(1, std::memory_order_relaxed);
@@ -309,24 +249,19 @@ void IterHook(void* arr, uint64_t size, uint64_t count, void* dtor)
     s.iterator(arr, size, count, dtor);
 }
 
-// The free right after it (rcx = array - 8, rdx = count * 0x20 + 8): skipped for the array just queued.
 void FreeHook(void* p, uint64_t size)
 {
-    if (p && p == t_lastQueued) {
-        t_lastQueued = nullptr;
-        return;
-    }
+    if (p && p == t_lastQueued) { t_lastQueued = nullptr; return; }
     s.free(p, size);
 }
 
 bool KeyTablesOk();
 
-// 0x667B260's call of the animation-data destruction 0x67EFB60.
 uint64_t AnimDataHook(uint64_t ad, uint64_t b, uint64_t c, uint64_t d)
 {
     uint32_t expected = 0;
     const uint32_t me = GetCurrentThreadId();
-    if (g_owner.load(std::memory_order_relaxed) == me) {  // nested: as the game does it
+    if (g_owner.load(std::memory_order_relaxed) == me) {
         ++t_nested;
         const uint64_t r = s.animData(ad, b, c, d);
         --t_nested;
@@ -339,31 +274,27 @@ uint64_t AnimDataHook(uint64_t ad, uint64_t b, uint64_t c, uint64_t d)
         g_owner.store(0, std::memory_order_release);
         return s.animData(ad, b, c, d);
     }
-    const uint64_t t0 = Us();
+    const uint64_t t0 = util::NowUs();
     g_done.store(0, std::memory_order_relaxed);
     g_claim.store(((g_claim.load(std::memory_order_relaxed) >> 48) + 1) << 48, std::memory_order_release);
     t_lastQueued = nullptr;
     g_window.store(true, std::memory_order_release);
     SetEvent(g_active);
     const uint64_t r = s.animData(ad, b, c, d);
-    // join: take part, then wait for the helpers' arrays
-    const uint64_t t1 = Us();
-    while (RunOne(true)) {
-    }
+    const uint64_t t1 = util::NowUs();
+    while (RunOne(true)) {}
     const uint32_t n = Pushed(g_claim.load(std::memory_order_acquire));
-    WaitWord(g_done, g_doneGate, [n](uint32_t d) { return d >= n; });
+    WaitWord(g_done, g_doneGate, [n](uint32_t done) { return done >= n; });
     g_window.store(false, std::memory_order_release);
     ResetEvent(g_active);
-    // a new generation with nothing queued: idle helpers wake, see the window closed and go back to g_active
     g_claim.store(((g_claim.load(std::memory_order_relaxed) >> 48) + 1) << 48, std::memory_order_release);
     WakeWord(g_claim, g_claimGate);
-    // arrays whose data classes were not as expected: destroyed here, in queue order
     for (uint32_t i = 0; i < n; ++i)
         if (g_items[i].state.load(std::memory_order_acquire) == 3) {
             Destroy(g_items[i]);
             g_fallback.fetch_add(1, std::memory_order_relaxed);
         }
-    const uint64_t t2 = Us();
+    const uint64_t t2 = util::NowUs();
     g_waitUs.fetch_add(t2 - t1, std::memory_order_relaxed);
     g_adataUs.fetch_add(t2 - t0, std::memory_order_relaxed);
     g_actors.fetch_add(1, std::memory_order_relaxed);
@@ -371,7 +302,6 @@ uint64_t AnimDataHook(uint64_t ad, uint64_t b, uint64_t c, uint64_t d)
     return r;
 }
 
-// ---- finding ----
 bool Fail(const char* why)
 {
     Log("[animpar] %s: fix not installed", why);
@@ -380,9 +310,6 @@ bool Fail(const char* why)
 
 const GameModule* g_game = nullptr;
 
-uint8_t* CallTarget(const uint8_t* at) { return RipTarget(at, 1, 5); }
-
-// `fn` has the shape and its direct calls / jmps (E8 / E9 rel32 at wildcard positions, in order) go to calls[].
 bool CheckShape(const uint8_t* fn, const char* bytes, const int* calls, int nCalls, uint8_t* const* fns, int depth);
 
 bool CheckFn(const uint8_t* fn, int id, uint8_t** fns, int depth)
@@ -404,7 +331,7 @@ bool CheckShape(const uint8_t* fn, const char* bytes, const int* calls, int nCal
     for (size_t i = 0; i + 5 <= p.size(); ++i) {
         if ((p.bytes[i] != 0xE8 && p.bytes[i] != 0xE9) || !p.care[i] || p.care[i + 1]) continue;
         if (k >= nCalls || calls[k] < 0) return false;
-        if (!CheckFn(CallTarget(fn + i), calls[k], fns, depth)) return false;
+        if (!CheckFn(util::ReadRel32(fn + i + 1), calls[k], fns, depth)) return false;
         ++k;
         i += 4;
     }
@@ -413,8 +340,6 @@ bool CheckShape(const uint8_t* fn, const char* bytes, const int* calls, int nCal
 
 struct Col { uint32_t signature, offset, cdOffset, typeDescriptor, hierarchy, self; };
 
-// The complete-object vtables of the classes (RTTI: type descriptors in .data by name; their locators and the
-// vtables after them in .rdata); one pass over .rdata for all. False if any is missing or ambiguous.
 bool FindVtables()
 {
     const GameModule& game = *g_game;
@@ -459,7 +384,16 @@ bool FindVtables()
     return true;
 }
 
-void ResolveEmpty();
+void ResolveEmpty()
+{
+    for (int i = 0; i < kKeySlots && !s.empty; ++i) {
+        uint8_t* const f = reinterpret_cast<uint8_t**>(s.keyTable)[i];
+        if (f && g_game->text.Contains(f) && MatchesAt(f, ParsePattern(kKeyFree))) {
+            uint8_t* const e = RipTarget(f + 14, 3, 7);
+            if (g_game->text.Contains(e) && e[0] == 0xC2 && e[1] == 0 && e[2] == 0) s.empty = e;
+        }
+    }
+}
 
 bool KeyTablesOk()
 {
@@ -477,11 +411,11 @@ bool KeyTablesOk()
         if (!f) { ++nul; continue; }
         if (f == s.empty) { ++emp; continue; }
         ok = game.text.Contains(f) && MatchesAt(f, ParsePattern(kKeyFree)) && RipTarget(f + 14, 3, 7) == s.empty &&
-             CallTarget(f + 29) == reinterpret_cast<uint8_t*>(s.iterator);
-        if (ok) {  // its free within the next 30 bytes
+             pat::FollowCall(f + 29) == reinterpret_cast<uint8_t*>(s.iterator);
+        if (ok) {
             bool fr = false;
             for (int k = 34; k < 64 && !fr; ++k)
-                fr = f[k] == 0xE8 && CallTarget(f + k) == reinterpret_cast<uint8_t*>(s.free);
+                fr = pat::FollowCall(f + k) == reinterpret_cast<uint8_t*>(s.free);
             ok = fr;
         }
         ++hel;
@@ -506,7 +440,7 @@ bool StartHelpers(int n = 0)
 {
     if (g_helpers) return true;
     if (n <= 0) {
-        n = static_cast<int>(UsableLogicalProcessors()) / 4;  // 16 hardware threads -> 4 helpers (+ the OT)
+        n = static_cast<int>(UsableLogicalProcessors()) / 4;
         n = n < 1 ? 1 : n > 4 ? 4 : n;
     }
     g_active = CreateEventW(nullptr, TRUE, FALSE, nullptr);
@@ -532,22 +466,21 @@ bool FindAnimTeardownParallel()
     uint8_t* const seq = FindOne(kSeqBlocks, "the sequence destructor's block array");
     if (!seq) return false;
     uint8_t* fns[fCount] = {};
-    fns[fFree] = CallTarget(seq + kSeqNameFree);
-    if (CallTarget(seq + kSeqFree) != fns[fFree]) return Fail("the two frees differ");
-    uint8_t* const iter = CallTarget(seq + kSeqIter);
+    fns[fFree] = pat::FollowCall(seq + kSeqNameFree);
+    if (!fns[fFree] || pat::FollowCall(seq + kSeqFree) != fns[fFree]) return Fail("the two frees differ");
+    uint8_t* const iter = pat::FollowCall(seq + kSeqIter);
     uint8_t* const blk = RipTarget(seq + kSeqLea, 3, 7);
-    if (!MatchesAt(iter, ParsePattern(kIterator))) return Fail("the iterator is not as expected");
+    if (!iter || !MatchesAt(iter, ParsePattern(kIterator))) return Fail("the iterator is not as expected");
     if (!MatchesAt(blk, ParsePattern(kBlockRelease))) return Fail("the block release is not as expected");
     uint8_t* const call = FindOne(kAnimCall, "the animation data's destruction call");
     if (!call) return false;
-    uint8_t* const ad = CallTarget(call + kAnimCallAt);
-    if (!MatchesAt(ad, ParsePattern(kAnimData)) || CallTarget(call + kAnimFreeAt) != fns[fFree])
+    uint8_t* const ad = pat::FollowCall(call + kAnimCallAt);
+    if (!ad || !MatchesAt(ad, ParsePattern(kAnimData)) || pat::FollowCall(call + kAnimFreeAt) != fns[fFree])
         return Fail("the animation data's destruction is not as expected");
     if (!FindVtables()) return Fail("the classes' vtables (RTTI) not found");
     {
-        // RiderBindGuard may hold slot 0 (installed later at start-up, earlier in the self-test): the game's destructor
         const auto* gs = static_cast<const uint8_t*>(RiderBindGuardGroupSeqDtor(reinterpret_cast<void* const*>(s.vt[cGroupSeq])));
-        if (!g_game->text.Contains(gs) || !MatchesAt(gs, ParsePattern(kGroupSeqDtor)) || CallTarget(gs + kGroupSeqCall) != seq)
+        if (!g_game->text.Contains(gs) || !MatchesAt(gs, ParsePattern(kGroupSeqDtor)) || pat::FollowCall(gs + kGroupSeqCall) != seq)
             return Fail("BSAnimGroupSequence's destructor does not call the destructor body found");
     }
     for (int c = 0; c < cGroupSeq; ++c) {
@@ -557,12 +490,11 @@ bool FindAnimTeardownParallel()
             return Fail("destructor shape");
         }
     }
-    // one key-deleter table base for the transform data, the float data and the Euler keys (lea r14 / rdx)
     uint8_t* const td = *reinterpret_cast<uint8_t* const*>(s.vt[cTD]);
     uint8_t* const kt = RipTarget(td + 0x28, 3, 7);
     if (RipTarget(fns[fFloatDataBase] + 0x20, 3, 7) != kt || RipTarget(fns[fEuler] + 0x29, 3, 7) != kt || !g_game->data.Contains(kt))
         return Fail("the key-deleter tables differ");
-    s.keyTable = kt;  // its entries are written by the game's static initialisers: checked at the first use
+    s.keyTable = kt;
     s.iterator = reinterpret_cast<IterFn>(iter);
     s.free = reinterpret_cast<FreeFn>(fns[fFree]);
     s.blockDtor = blk;
@@ -573,24 +505,10 @@ bool FindAnimTeardownParallel()
     s.found = true;
     Log("[animpar] found: sequence block array exe+0x%llX, animation data destruction exe+0x%llX (call exe+0x%llX), "
         "9 classes by RTTI, key-deleter tables exe+0x%llX",
-        static_cast<unsigned long long>(seq - g_game->base), static_cast<unsigned long long>(ad - g_game->base),
-        static_cast<unsigned long long>(s.sites[2] - g_game->base), static_cast<unsigned long long>(kt - g_game->base));
+        static_cast<unsigned long long>(npc::RvaOf(*g_game, seq)), static_cast<unsigned long long>(npc::RvaOf(*g_game, ad)),
+        static_cast<unsigned long long>(npc::RvaOf(*g_game, s.sites[2])), static_cast<unsigned long long>(npc::RvaOf(*g_game, kt)));
     return true;
 }
-
-namespace {
-// The empty key deleter ("ret 0"): the callback of the first helper-shaped entry of the tables.
-void ResolveEmpty()
-{
-    for (int i = 0; i < kKeySlots && !s.empty; ++i) {
-        uint8_t* const f = reinterpret_cast<uint8_t**>(s.keyTable)[i];
-        if (f && g_game->text.Contains(f) && MatchesAt(f, ParsePattern(kKeyFree))) {
-            uint8_t* const e = RipTarget(f + 14, 3, 7);
-            if (g_game->text.Contains(e) && e[0] == 0xC2 && e[1] == 0 && e[2] == 0) s.empty = e;
-        }
-    }
-}
-}  // namespace
 
 bool InstallAnimTeardownParallel(bool beforeGameCode)
 {
@@ -600,22 +518,15 @@ bool InstallAnimTeardownParallel(bool beforeGameCode)
     if (!StartHelpers()) return Fail("no helper threads");
     uint8_t* const region = AllocNearGame(64);
     if (!region) return Fail("no free memory near the game's code");
-    const uint8_t jmpAbs[6] = {0xFF, 0x25, 0, 0, 0, 0};
     void* const hooks[3] = {reinterpret_cast<void*>(&IterHook), reinterpret_cast<void*>(&FreeHook),
                             reinterpret_cast<void*>(&AnimDataHook)};
-    for (int i = 0; i < 3; ++i) {
-        memcpy(region + i * 16, jmpAbs, 6);
-        memcpy(region + i * 16 + 6, &hooks[i], 8);
-    }
     rollback::PatchSite patchSites[3]{};
     for (int i = 0; i < 3; ++i) {
-        const int64_t rel = region + i * 16 - (s.sites[i] + 5);
-        if (rel != static_cast<int32_t>(rel)) {
+        npc::WriteJumpStub(region + i * 16, hooks[i]);
+        if (!npc::MakeDisp4Patch(s.sites[i], region + i * 16, &patchSites[i])) {
             FreeOwnCode(region);
             return Fail("stubs out of reach");
         }
-        const int32_t rel32 = static_cast<int32_t>(rel);
-        patchSites[i] = rollback::PatchSite::MakeCode(s.sites[i] + 1, &rel32, 4);
     }
     if (!rollback::SealExecMemoryOrFree(region, 64, "animpar"))
         return Fail("could not make stubs executable");
@@ -649,7 +560,7 @@ void LogAnimTeardownParallelStats()
         static_cast<unsigned long long>(g_full.load()));
 }
 
-// ---- self-test ----
+#ifdef OPF_SELFTEST
 bool AnimTeardownParallelTestKeyTables(uint8_t* table)
 {
     s.keyTable = table;
@@ -685,5 +596,6 @@ AnimTeardownCounts AnimTeardownParallelTestCounts()
     return {g_actors.load(), g_arrays.load(), g_blocks.load(), g_byHelper.load(), g_byOwner.load(), g_fallback.load(),
             g_inline.load()};
 }
+#endif
 
 }  // namespace opf

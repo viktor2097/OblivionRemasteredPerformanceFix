@@ -68,7 +68,7 @@
 //
 // 100% bit-identical to stock, baseline x64 (no AVX/BMI), zero INI knobs, GPU/CPU/scene universal.
 #include "common.h"
-#include "rollback_safe.h"
+#include "render_common.h"
 
 #include <emmintrin.h>
 #include <intrin.h>
@@ -224,62 +224,12 @@ constexpr uint64_t kFusedParMinRefs = 16384;
 constexpr int32_t kSortParMinElems = 32768;
 constexpr size_t kSortParMinWords = 1024;
 
-inline int ParallelWorkerCount()
-{
-    static const int cached = [] {
-        SYSTEM_INFO si{};
-        GetSystemInfo(&si);
-        int w = static_cast<int>(si.dwNumberOfProcessors / 2u);
-        if (w < 2) w = 1;
-        if (w > kMaxParWorkers) w = kMaxParWorkers;
-        return w;
-    }();
-    return cached;
-}
-
 inline uint32_t Popcnt64(uint64_t x)
 {
     x -= (x >> 1) & 0x5555555555555555ull;
     x = (x & 0x3333333333333333ull) + ((x >> 2) & 0x3333333333333333ull);
     x = (x + (x >> 4)) & 0x0F0F0F0F0F0F0F0Full;
     return static_cast<uint32_t>((x * 0x0101010101010101ull) >> 56);
-}
-
-struct ParDispatch {
-    void (*fn)(int worker, void* ctx);
-    void* ctx;
-    std::atomic<int> nextWorker;
-};
-
-void CALLBACK ParTpCallback(PTP_CALLBACK_INSTANCE, PVOID context, PTP_WORK)
-{
-    auto* const d = static_cast<ParDispatch*>(context);
-    const int w = d->nextWorker.fetch_add(1, std::memory_order_relaxed);
-    d->fn(w, d->ctx);
-}
-
-void RunParallelWork(int workers, void (*fn)(int, void*), void* ctx)
-{
-    if (workers <= 1) {
-        fn(0, ctx);
-        return;
-    }
-    ParDispatch d{fn, ctx, {1}};
-    PTP_WORK work = CreateThreadpoolWork(ParTpCallback, &d, nullptr);
-    if (!work) {
-        for (int w = 0; w < workers; ++w) fn(w, ctx);
-        return;
-    }
-    for (int w = 1; w < workers; ++w) SubmitThreadpoolWork(work);
-    fn(0, ctx);
-    WaitForThreadpoolWorkCallbacks(work, FALSE);
-    CloseThreadpoolWork(work);
-}
-
-inline void UpdateMax(std::atomic<uint64_t>& dst, uint64_t val)
-{
-    uint64_t cur = dst.load(std::memory_order_relaxed);
-    while (val > cur && !dst.compare_exchange_weak(cur, val, std::memory_order_relaxed)) {}
 }
 
 // ============================================================================
@@ -345,6 +295,25 @@ void RadixPass8(const FSpan* src, FSpan* dst, int32_t n, unsigned shift)
     }
 }
 
+const FSpan* RadixSortSpans(const FSpan* src, FSpan* bufA, FSpan* bufB, int32_t num, int32_t minS, int32_t maxS, bool* outDup)
+{
+    RadixPass8(src, bufA, num, 0);
+    RadixPass8(bufA, bufB, num, 8);
+    RadixPass8(bufB, bufA, num, 16);
+    const bool needPass3 = ((static_cast<uint32_t>(minS) ^ static_cast<uint32_t>(maxS)) >> 24) != 0;
+    if (needPass3) RadixPass8(bufA, bufB, num, 24);
+    const FSpan* const sorted = needPass3 ? bufB : bufA;
+    bool dup = false;
+    for (int32_t i = 1; i < num; ++i) {
+        if (sorted[i].start <= sorted[i - 1].start) {
+            dup = true;
+            break;
+        }
+    }
+    *outDup = dup;
+    return sorted;
+}
+
 void FastConsolidateSortImpl(FSpan* data, int32_t num, uint8_t predVal, void* predPtr, SortFn stockFn)
 {
     if (!data || num < kSortMinFast) {
@@ -407,7 +376,7 @@ void FastConsolidateSortImpl(FSpan* data, int32_t num, uint8_t predVal, void* pr
                 stockFn(data, num, predVal, predPtr);
                 return;
             }
-            const int parW = (num >= kSortParMinElems && words >= kSortParMinWords) ? ParallelWorkerCount() : 1;
+            const int parW = (num >= kSortParMinElems && words >= kSortParMinWords) ? render::MaxRenderParWorkers(kMaxParWorkers) : 1;
             if (parW > 1) {
                 struct SortExtractCtx {
                     const uint64_t* bits;
@@ -431,7 +400,7 @@ void FastConsolidateSortImpl(FSpan* data, int32_t num, uint8_t predVal, void* pr
                     for (size_t wi = lo; wi < hi; ++wi) cnt += Popcnt64(bits[wi]);
                     running += static_cast<int32_t>(cnt);
                 }
-                RunParallelWork(parW, [](int w, void* rawCtx) {
+                render::RunParallelWork(parW, [](int w, void* rawCtx) noexcept {
                     auto* const c = static_cast<SortExtractCtx*>(rawCtx);
                     int32_t out = c->outBase[w];
                     const int32_t baseMin = c->minS;
@@ -476,21 +445,8 @@ void FastConsolidateSortImpl(FSpan* data, int32_t num, uint8_t predVal, void* pr
         const int slot = AcquireScratch(bytes, &raw);
         if (slot >= 0) {
             auto* const bufA = reinterpret_cast<FSpan*>(raw);
-            auto* const bufB = bufA + num;
-            RadixPass8(data, bufA, num, 0);
-            RadixPass8(bufA, bufB, num, 8);
-            RadixPass8(bufB, bufA, num, 16);
-            const bool needPass3 = ((static_cast<uint32_t>(minS) ^ static_cast<uint32_t>(maxS)) >> 24) != 0;
-            if (needPass3) RadixPass8(bufA, bufB, num, 24);
-            const FSpan* const sorted = needPass3 ? bufB : bufA;
-
             bool dup = false;
-            for (int32_t i = 1; i < num; ++i) {
-                if (sorted[i].start <= sorted[i - 1].start) {
-                    dup = true;
-                    break;
-                }
-            }
+            const FSpan* const sorted = RadixSortSpans(data, bufA, bufA + num, num, minS, maxS, &dup);
             if (dup) {
                 ReleaseScratch(slot);
                 s_sortFallback.fetch_add(1, std::memory_order_relaxed);
@@ -778,20 +734,6 @@ int32_t* FastLoopBProcessImpl(uint8_t* scene, int32_t* cur, int32_t* end)
     if (!dirtyWords) dirtyWords = reinterpret_cast<uint32_t*>(dirtyBitsBase);
     if (dirtyNum < 0 || dirtyMax < 0 || dirtyBitsNum < 0) return cur;
 
-    // Exact 76-byte stock reset constants (exe+0x1F96480..0x1F96502):
-    //   +00..0F: {0, 0, 0, 0}
-    //   +10..1F: {0, 1, -1, -1}
-    //   +20..2F: {-1, +FLT_MAX, +FLT_MAX, +FLT_MAX}
-    //   +30..3F: {-FLT_MAX, -FLT_MAX, -FLT_MAX, -1}
-    //   +40..47: 0x000000003F800000ULL (1.0f at +40, ZERO at +44..47!)
-    //   +48..4B: -1
-    //   +4C..4F: PRESERVED!
-    const __m128i kR0 = _mm_setzero_si128();
-    const __m128i kR1 = _mm_setr_epi32(0, 1, -1, -1);
-    const __m128i kR2 = _mm_setr_epi32(-1, 0x7F7FFFFF, 0x7F7FFFFF, 0x7F7FFFFF);
-    const __m128i kR3 = _mm_setr_epi32(static_cast<int>(0xFF7FFFFFu), static_cast<int>(0xFF7FFFFFu), static_cast<int>(0xFF7FFFFFu), -1);
-    constexpr uint64_t kR40 = 0x000000003F800000ull;
-
     uint64_t processed = 0;
     while (cur < end) {
         const int32_t idx = *cur;
@@ -815,12 +757,7 @@ int32_t* FastLoopBProcessImpl(uint8_t* scene, int32_t* cur, int32_t* end)
         if (!alreadyDirty && (dirtyNum >= dirtyMax || !dirtyData)) break;
 
         // 1. Exact 76-byte reset (+0x4C..4F untouched).
-        _mm_storeu_si128(reinterpret_cast<__m128i*>(g + 0x00), kR0);
-        _mm_storeu_si128(reinterpret_cast<__m128i*>(g + 0x10), kR1);
-        _mm_storeu_si128(reinterpret_cast<__m128i*>(g + 0x20), kR2);
-        _mm_storeu_si128(reinterpret_cast<__m128i*>(g + 0x30), kR3);
-        *reinterpret_cast<uint64_t*>(g + 0x40) = kR40;
-        *reinterpret_cast<int32_t*>(g + 0x48) = -1;
+        render::ResetLumenGroup76(g);
 
         // 2. Append {idx, 1} to PendingFreeSpans.
         pendingData[pendingNum].start = idx;
@@ -846,7 +783,7 @@ int32_t* FastLoopBProcessImpl(uint8_t* scene, int32_t* cur, int32_t* end)
         *reinterpret_cast<int32_t*>(dirtyList + 0x08) = dirtyNum;
         s_loopBFast.fetch_add(processed, std::memory_order_relaxed);
         s_loopBBursts.fetch_add(1, std::memory_order_relaxed);
-        UpdateMax(s_loopBMaxBurst, processed);
+        util::AtomicMax(s_loopBMaxBurst, processed);
     }
     if (cur < end) {
         s_loopBStock.fetch_add(1, std::memory_order_relaxed);
@@ -891,39 +828,57 @@ bool EnsureFusedBuf(void** ptr, size_t* capElems, size_t needElems, size_t elemB
     return true;
 }
 
+template <class T>
+void TrimFusedBuf(T*& ptr, size_t& cap)
+{
+    if (ptr && cap * sizeof(T) > kFusedKeepScratchBytes) {
+        VirtualFree(ptr, 0, MEM_RELEASE);
+        ptr = nullptr;
+        cap = 0;
+    }
+}
+
 void ReleaseFusedScratch(FusedScratch* sc, uint32_t dirtyCount)
 {
     for (uint32_t i = 0; i < dirtyCount; ++i) {
         sc->stateWords[sc->dirtyWords[i]] = 0;
     }
     if (!g_keepCapacityOn.load(std::memory_order_relaxed)) {
-        if (sc->stateWords && sc->stateCapWords * sizeof(uint64_t) > kFusedKeepScratchBytes) {
-            VirtualFree(sc->stateWords, 0, MEM_RELEASE);
-            sc->stateWords = nullptr;
-            sc->stateCapWords = 0;
-        }
-        if (sc->dirtyWords && sc->dirtyCap * sizeof(uint32_t) > kFusedKeepScratchBytes) {
-            VirtualFree(sc->dirtyWords, 0, MEM_RELEASE);
-            sc->dirtyWords = nullptr;
-            sc->dirtyCap = 0;
-        }
-        if (sc->fbIndices && sc->fbCap * sizeof(int32_t) > kFusedKeepScratchBytes) {
-            VirtualFree(sc->fbIndices, 0, MEM_RELEASE);
-            sc->fbIndices = nullptr;
-            sc->fbCap = 0;
-        }
-        if (sc->parFbBuf && sc->parFbCap * sizeof(FusedFbItem) > kFusedKeepScratchBytes) {
-            VirtualFree(sc->parFbBuf, 0, MEM_RELEASE);
-            sc->parFbBuf = nullptr;
-            sc->parFbCap = 0;
-        }
-        if (sc->parTouchedBuf && sc->parTouchedCap * sizeof(uint32_t) > kFusedKeepScratchBytes) {
-            VirtualFree(sc->parTouchedBuf, 0, MEM_RELEASE);
-            sc->parTouchedBuf = nullptr;
-            sc->parTouchedCap = 0;
-        }
+        TrimFusedBuf(sc->stateWords, sc->stateCapWords);
+        TrimFusedBuf(sc->dirtyWords, sc->dirtyCap);
+        TrimFusedBuf(sc->fbIndices, sc->fbCap);
+        TrimFusedBuf(sc->parFbBuf, sc->parFbCap);
+        TrimFusedBuf(sc->parTouchedBuf, sc->parTouchedCap);
     }
     sc->inUse.store(false, std::memory_order_release);
+}
+
+void FallbackRemovePrimAndHf(uint8_t* scene, uint8_t* g, void* primPtr, HeightfieldRemoveFn hfRemoveFn)
+{
+    if (g[0x46] != 0) {
+        void** const hfData = *reinterpret_cast<void***>(scene + 0x370);
+        const int32_t hfNum = *reinterpret_cast<const int32_t*>(scene + 0x378);
+        if (hfData && hfNum > 0) {
+            for (int32_t h = 0; h < hfNum; ++h) {
+                if (hfData[h] == primPtr) {
+                    hfRemoveFn(scene + 0x370, h, 1, 1);
+                    break;
+                }
+            }
+        }
+    }
+    const int32_t pNum = *reinterpret_cast<const int32_t*>(g + 0x10);
+    if (pNum > 0) {
+        void** const pSec = *reinterpret_cast<void***>(g + 0x08);
+        void** const pData = pSec ? pSec : reinterpret_cast<void**>(g + 0x00);
+        for (int32_t pi = 0; pi < pNum; ++pi) {
+            if (pData[pi] == primPtr) {
+                if (pi != pNum - 1) pData[pi] = pData[pNum - 1];
+                *reinterpret_cast<int32_t*>(g + 0x10) = pNum - 1;
+                break;
+            }
+        }
+    }
 }
 
 uint8_t FastFusedLoopAImpl(uint8_t* scene, uint8_t* groupsToRemoveArr, ArrReserveFn reserveFn,
@@ -1081,19 +1036,13 @@ uint8_t FastFusedLoopAImpl(uint8_t* scene, uint8_t* groupsToRemoveArr, ArrReserv
     uint32_t fbCount = 0;
     uint64_t fastCount = 0;
 
-    // Exact 76-byte stock reset constants (exe+0x1F96480..0x1F96502; +0x4C..4F preserved).
-    const __m128i kR0 = _mm_setzero_si128();
-    const __m128i kR1 = _mm_setr_epi32(0, 1, -1, -1);
-    const __m128i kR2 = _mm_setr_epi32(-1, 0x7F7FFFFF, 0x7F7FFFFF, 0x7F7FFFFF);
-    const __m128i kR3 = _mm_setr_epi32(static_cast<int>(0xFF7FFFFFu), static_cast<int>(0xFF7FFFFFu), static_cast<int>(0xFF7FFFFFu), -1);
-    constexpr uint64_t kR40 = 0x000000003F800000ull;
     constexpr int32_t kPrefetchDist = 16;
 
     // 4. Single-pass fused walk over PrimitivesToRemove with software prefetching on FLumenPrimitiveGroup.
     // For large bursts (>= 16K group refs), shard flatly across Win32 threadpool workers using atomic stateWords
     // ownership so each group is touched once in parallel with zero data races, then compact and replay any
     // fallback (<1%) items sequentially in exact (r, k) stock order.
-    const int parWorkers = ParallelWorkerCount();
+    const int parWorkers = render::MaxRenderParWorkers(kMaxParWorkers);
     bool useParallel = (totalRefs >= kFusedParMinRefs && parWorkers > 1 && dirtyData != nullptr &&
                         maxGroupIdx < allocBitsNum && maxGroupIdx < dirtyBitsNum &&
                         static_cast<uint64_t>(origPendingNum) + totalRefs <= static_cast<uint64_t>(pendingMax) &&
@@ -1173,17 +1122,10 @@ uint8_t FastFusedLoopAImpl(uint8_t* scene, uint8_t* groupsToRemoveArr, ArrReserv
             pctx.slices[w].touchedBuf = g_fusedScratch.parTouchedBuf + lo;
         }
 
-        RunParallelWork(parWorkers, [](int w, void* rawCtx) {
+        render::RunParallelWork(parWorkers, [](int w, void* rawCtx) noexcept {
             auto* const c = static_cast<FusedParCtx*>(rawCtx);
             ParSlice& sl = c->slices[w];
             if (sl.itemCount == 0) return;
-
-            const __m128i lR0 = _mm_setzero_si128();
-            const __m128i lR1 = _mm_setr_epi32(0, 1, -1, -1);
-            const __m128i lR2 = _mm_setr_epi32(-1, 0x7F7FFFFF, 0x7F7FFFFF, 0x7F7FFFFF);
-            const __m128i lR3 = _mm_setr_epi32(static_cast<int>(0xFF7FFFFFu), static_cast<int>(0xFF7FFFFFu),
-                                               static_cast<int>(0xFF7FFFFFu), -1);
-            constexpr uint64_t lR40 = 0x000000003F800000ull;
 
             FSpan* const myPend = c->pendingBasePtr + sl.outOff;
             int32_t* const myDirty = c->dirtyBasePtr + sl.outOff;
@@ -1250,12 +1192,7 @@ uint8_t FastFusedLoopAImpl(uint8_t* scene, uint8_t* groupsToRemoveArr, ArrReserv
                         *reinterpret_cast<const int32_t*>(g + 0x1C) < 0 &&
                         *reinterpret_cast<const int32_t*>(g + 0x3C) == -1 &&
                         (curAlloc & bitMask) != 0u) {
-                        _mm_storeu_si128(reinterpret_cast<__m128i*>(g + 0x00), lR0);
-                        _mm_storeu_si128(reinterpret_cast<__m128i*>(g + 0x10), lR1);
-                        _mm_storeu_si128(reinterpret_cast<__m128i*>(g + 0x20), lR2);
-                        _mm_storeu_si128(reinterpret_cast<__m128i*>(g + 0x30), lR3);
-                        *reinterpret_cast<uint64_t*>(g + 0x40) = lR40;
-                        *reinterpret_cast<int32_t*>(g + 0x48) = -1;
+                        render::ResetLumenGroup76(g);
 
                         myPend[localPend].start = idx;
                         myPend[localPend].length = 1;
@@ -1321,30 +1258,7 @@ uint8_t FastFusedLoopAImpl(uint8_t* scene, uint8_t* groupsToRemoveArr, ArrReserv
                 if (st == 1u) continue;  // duplicate of a fast-reset single-primitive group: no-op
 
                 uint8_t* const g = groupsData + static_cast<size_t>(uIdx) * 80u;
-                if (g[0x46] != 0) {
-                    void** const hfData = *reinterpret_cast<void***>(scene + 0x370);
-                    const int32_t hfNum = *reinterpret_cast<const int32_t*>(scene + 0x378);
-                    if (hfData && hfNum > 0) {
-                        for (int32_t h = 0; h < hfNum; ++h) {
-                            if (hfData[h] == primPtr) {
-                                hfRemoveFn(scene + 0x370, h, 1, 1);
-                                break;
-                            }
-                        }
-                    }
-                }
-                const int32_t pNum = *reinterpret_cast<const int32_t*>(g + 0x10);
-                if (pNum > 0) {
-                    void** pSec = *reinterpret_cast<void***>(g + 0x08);
-                    void** const pData = pSec ? pSec : reinterpret_cast<void**>(g + 0x00);
-                    for (int32_t pi = 0; pi < pNum; ++pi) {
-                        if (pData[pi] == primPtr) {
-                            if (pi != pNum - 1) pData[pi] = pData[pNum - 1];
-                            *reinterpret_cast<int32_t*>(g + 0x10) = pNum - 1;
-                            break;
-                        }
-                    }
-                }
+                FallbackRemovePrimAndHf(scene, g, primPtr, hfRemoveFn);
                 if (st == 3u) {
                     stateWords[swIdx] = (stateWords[swIdx] & ~(3ull << shift)) | (2ull << shift);
                     fbIdx[fbCount++] = idx;
@@ -1407,12 +1321,7 @@ uint8_t FastFusedLoopAImpl(uint8_t* scene, uint8_t* groupsToRemoveArr, ArrReserv
                 const bool alreadyDirty = (dirtyWords[wordIdx] & bitMask) != 0;
                 if (alreadyDirty || (dirtyNum < dirtyMax && dirtyData != nullptr)) {
                     // Exact 76-byte reset (+0x4C..4F preserved).
-                    _mm_storeu_si128(reinterpret_cast<__m128i*>(g + 0x00), kR0);
-                    _mm_storeu_si128(reinterpret_cast<__m128i*>(g + 0x10), kR1);
-                    _mm_storeu_si128(reinterpret_cast<__m128i*>(g + 0x20), kR2);
-                    _mm_storeu_si128(reinterpret_cast<__m128i*>(g + 0x30), kR3);
-                    *reinterpret_cast<uint64_t*>(g + 0x40) = kR40;
-                    *reinterpret_cast<int32_t*>(g + 0x48) = -1;
+                    render::ResetLumenGroup76(g);
 
                     pendingData[pendingNum].start = idx;
                     pendingData[pendingNum].length = 1;
@@ -1434,32 +1343,7 @@ uint8_t FastFusedLoopAImpl(uint8_t* scene, uint8_t* groupsToRemoveArr, ArrReserv
             }
 
             // Fallback path (~1-2% shared, heightfield, Secondary!=null, card-bearing, or RT-map groups):
-            // 1) Exact stock bHeightfield removal (exe+0x1F96075..0x1F960C8).
-            if (g[0x46] != 0) {
-                void** const hfData = *reinterpret_cast<void***>(scene + 0x370);
-                const int32_t hfNum = *reinterpret_cast<const int32_t*>(scene + 0x378);
-                if (hfData && hfNum > 0) {
-                    for (int32_t h = 0; h < hfNum; ++h) {
-                        if (hfData[h] == primPtr) {
-                            hfRemoveFn(scene + 0x370, h, 1, 1);
-                            break;
-                        }
-                    }
-                }
-            }
-            // 2) Exact stock RemoveSingleSwap from group->Primitives (exe+0x1F960CF..0x1F9613B).
-            const int32_t pNum = *reinterpret_cast<const int32_t*>(g + 0x10);
-            if (pNum > 0) {
-                void** pSec = *reinterpret_cast<void***>(g + 0x08);
-                void** const pData = pSec ? pSec : reinterpret_cast<void**>(g + 0x00);
-                for (int32_t pi = 0; pi < pNum; ++pi) {
-                    if (pData[pi] == primPtr) {
-                        if (pi != pNum - 1) pData[pi] = pData[pNum - 1];
-                        *reinterpret_cast<int32_t*>(g + 0x10) = pNum - 1;
-                        break;
-                    }
-                }
-            }
+            FallbackRemovePrimAndHf(scene, g, primPtr, hfRemoveFn);
             // 3) Deduplicate into fbIndices so Loop B processes each fallback group once in stock first-seen order.
             if (st == 0u) {
                 if (curWord == 0ull) touchedWords[touchedCount++] = swIdx;
@@ -1488,7 +1372,7 @@ uint8_t FastFusedLoopAImpl(uint8_t* scene, uint8_t* groupsToRemoveArr, ArrReserv
     s_fusedCalls.fetch_add(1, std::memory_order_relaxed);
     s_fusedFast.fetch_add(fastCount, std::memory_order_relaxed);
     s_fusedFbGroups.fetch_add(fbCount, std::memory_order_relaxed);
-    UpdateMax(s_fusedMaxBatch, fastCount + fbCount);
+    util::AtomicMax(s_fusedMaxBatch, fastCount + fbCount);
     return 1;
 }
 
@@ -1794,19 +1678,7 @@ void FastConsolidateImpl(uint8_t* alloc, PendingResizeFn resizeToFn, Consolidate
                     bail = true;
                 } else {
                     auto* const bufA = reinterpret_cast<FSpan*>(rawRad);
-                    auto* const bufB = bufA + pendNum;
-                    RadixPass8(pendData, bufA, pendNum, 0);
-                    RadixPass8(bufA, bufB, pendNum, 8);
-                    RadixPass8(bufB, bufA, pendNum, 16);
-                    const bool needPass3 = ((static_cast<uint32_t>(minS) ^ static_cast<uint32_t>(maxS)) >> 24) != 0;
-                    if (needPass3) RadixPass8(bufA, bufB, pendNum, 24);
-                    sortedPend = needPass3 ? bufB : bufA;
-                    for (int32_t i = 1; i < pendNum; ++i) {
-                        if (sortedPend[i].start <= sortedPend[i - 1].start) {
-                            bail = true;
-                            break;
-                        }
-                    }
+                    sortedPend = RadixSortSpans(pendData, bufA, bufA + pendNum, pendNum, minS, maxS, &bail);
                 }
             } else {
                 bail = true;
@@ -1909,177 +1781,57 @@ void FastConsolidateHook(uint8_t* alloc)
 // Adapter machine-code builders (genuine x64 functions with own UNWIND_INFO)
 // ============================================================================
 
-void WriteJmpAbs(uint8_t* m, const void* target)
-{
-    const uint8_t jmp[6] = {0xFF, 0x25, 0, 0, 0, 0};
-    memcpy(m, jmp, 6);
-    memcpy(m + 6, &target, 8);
-}
-
-// UploadAdapter: called from exe+0x1F41EDE.
-//   sub rsp, 38h                  ; 4 bytes (PrologSize=4, UWOP_ALLOC_SMALL 0x38)
-//   mov [rsp+20h], r10
-//   mov [rsp+28h], r11
-//   mov rcx, rdi                  ; lsd
-//   mov rdx, rbx                  ; ub
-//   mov r8, r10                   ; begin
-//   mov r9, r11                   ; end
-//   mov rax, target; call rax
-//   test al, al
-//   jne done
-//   mov r10, [rsp+20h]
-//   mov r11, [rsp+28h]
-//   movss xmm4, [rip + half]      ; loads 0.5f, clears upper 96 bits
-// done:
-//   add rsp, 38h
-//   ret
-//   align 4: dd 3F000000h
 size_t BuildUploadAdapter(uint8_t* base, const void* target, size_t* codeLenOut)
 {
-    uint8_t* m = base;
-    const auto Put = [&m](std::initializer_list<uint8_t> b) { for (uint8_t x : b) *m++ = x; };
-    const auto Ptr = [&m](const void* p) { memcpy(m, &p, 8); m += 8; };
-
-    Put({0x48, 0x83, 0xEC, 0x38});                    // sub rsp, 38h
-    Put({0x4C, 0x89, 0x54, 0x24, 0x20});              // mov [rsp+20h], r10
-    Put({0x4C, 0x89, 0x5C, 0x24, 0x28});              // mov [rsp+28h], r11
-    Put({0x48, 0x8B, 0xCF});                          // mov rcx, rdi
-    Put({0x48, 0x8B, 0xD3});                          // mov rdx, rbx
-    Put({0x4D, 0x8B, 0xC2});                          // mov r8, r10
-    Put({0x4D, 0x8B, 0xCB});                          // mov r9, r11
-    Put({0x48, 0xB8}); Ptr(target);                   // mov rax, target
-    Put({0xFF, 0xD0});                                // call rax
-    Put({0x84, 0xC0});                                // test al, al
-    uint8_t* const jneOp = m;
-    Put({0x75, 0x00});                                // jne done (patched below)
-    Put({0x4C, 0x8B, 0x54, 0x24, 0x20});              // mov r10, [rsp+20h]
-    Put({0x4C, 0x8B, 0x5C, 0x24, 0x28});              // mov r11, [rsp+28h]
-    uint8_t* const movssOp = m;
-    Put({0xF3, 0x0F, 0x10, 0x25, 0, 0, 0, 0});        // movss xmm4, [rip+disp32]
-    uint8_t* const doneLbl = m;
-    Put({0x48, 0x83, 0xC4, 0x38});                    // add rsp, 38h
-    Put({0xC3});                                      // ret
-    *codeLenOut = static_cast<size_t>(m - base);
-
-    // Align 4 for 0.5f constant.
-    while ((reinterpret_cast<uintptr_t>(m) & 3u) != 0) *m++ = 0xCC;
-    uint8_t* const halfAddr = m;
-    const uint32_t halfBits = 0x3F000000u;
-    memcpy(m, &halfBits, 4);
-    m += 4;
-
-    jneOp[1] = static_cast<uint8_t>(doneLbl - (jneOp + 2));
-    const int32_t halfDisp = static_cast<int32_t>(halfAddr - (movssOp + 8));
-    memcpy(movssOp + 4, &halfDisp, 4);
-    return static_cast<size_t>(m - base);
+    x64::Emitter em(base, 0x70);
+    em.bytes({0x48, 0x83, 0xEC, 0x38, 0x4C, 0x89, 0x54, 0x24, 0x20, 0x4C, 0x89, 0x5C, 0x24, 0x28,
+              0x48, 0x8B, 0xCF, 0x48, 0x8B, 0xD3, 0x4D, 0x8B, 0xC2, 0x4D, 0x8B, 0xCB})
+      .movRax(reinterpret_cast<uintptr_t>(target))
+      .bytes({0xFF, 0xD0, 0x84, 0xC0});
+    uint8_t* const jneOp = em.cursor();
+    em.bytes({0x75, 0x00, 0x4C, 0x8B, 0x54, 0x24, 0x20, 0x4C, 0x8B, 0x5C, 0x24, 0x28});
+    uint8_t* const movssOp = em.cursor();
+    em.bytes({0xF3, 0x0F, 0x10, 0x25, 0, 0, 0, 0});
+    uint8_t* const doneLbl = em.cursor();
+    em.bytes({0x48, 0x83, 0xC4, 0x38, 0xC3});
+    *codeLenOut = em.size();
+    em.alignCC(4);
+    uint8_t* const halfAddr = em.cursor();
+    em.u32(0x3F000000u);
+    if (em.ok()) {
+        jneOp[1] = static_cast<uint8_t>(doneLbl - (jneOp + 2));
+        util::WriteRel32(movssOp + 4, halfAddr);
+    }
+    return em.ok() ? em.size() : 0x71;
 }
 
-// LoopBAdapter: called from exe+0x1F96250 (replaces 13 bytes: movsxd r12,[rbx]; mov rcx,r13; mov rsi,[r13+1B0h]).
-// At entry: rsp = orig_rsp - 8. After sub rsp, 28h: rsp = orig_rsp - 30h -> orig_rsp + 48h == rsp + 78h.
-//   sub rsp, 28h                  ; 4 bytes (PrologSize=4, UWOP_ALLOC_SMALL 0x28)
-//   mov rcx, r13                  ; scene
-//   mov rdx, rbx                  ; cur
-//   mov r8, [rbp-40h]             ; end
-//   mov rax, target; call rax     ; -> rax = newCur
-//   mov rbx, rax
-//   mov [rsp+78h], rax            ; update [orig_rsp+48h]
-//   cmp rax, [rbp-40h]
-//   je done_all
-//   <13 displaced bytes verbatim: movsxd r12,[rbx]; mov rcx,r13; mov rsi,[r13+1B0h]>
-//   xor eax, eax                  ; al = 0 -> resume at 0x1F9625D
-//   add rsp, 28h
-//   ret
-// done_all:
-//   mov al, 1                     ; al = 1 -> jump to 0x1F9662F
-//   add rsp, 28h
-//   ret
 size_t BuildLoopBAdapter(uint8_t* base, const void* target, const uint8_t displaced[kLoopBPatchLen])
 {
-    uint8_t* m = base;
-    const auto Put = [&m](std::initializer_list<uint8_t> b) { for (uint8_t x : b) *m++ = x; };
-    const auto Ptr = [&m](const void* p) { memcpy(m, &p, 8); m += 8; };
-
-    Put({0x48, 0x83, 0xEC, 0x28});                    // sub rsp, 28h
-    Put({0x49, 0x8B, 0xCD});                          // mov rcx, r13
-    Put({0x48, 0x8B, 0xD3});                          // mov rdx, rbx
-    Put({0x4C, 0x8B, 0x45, 0xC0});                    // mov r8, [rbp-40h]
-    Put({0x48, 0xB8}); Ptr(target);                   // mov rax, target
-    Put({0xFF, 0xD0});                                // call rax
-    Put({0x48, 0x8B, 0xD8});                          // mov rbx, rax
-    Put({0x48, 0x89, 0x44, 0x24, 0x78});              // mov [rsp+78h], rax
-    Put({0x48, 0x3B, 0x45, 0xC0});                    // cmp rax, [rbp-40h]
-    uint8_t* const jeOp = m;
-    Put({0x74, 0x00});                                // je done_all (patched below)
-    memcpy(m, displaced, kLoopBPatchLen);
-    m += kLoopBPatchLen;
-    Put({0x31, 0xC0});                                // xor eax, eax
-    Put({0x48, 0x83, 0xC4, 0x28});                    // add rsp, 28h
-    Put({0xC3});                                      // ret
-    uint8_t* const doneLbl = m;
-    Put({0xB0, 0x01});                                // mov al, 1
-    Put({0x48, 0x83, 0xC4, 0x28});                    // add rsp, 28h
-    Put({0xC3});                                      // ret
-
-    jeOp[1] = static_cast<uint8_t>(doneLbl - (jeOp + 2));
-    return static_cast<size_t>(m - base);
+    x64::Emitter em(base, 0x80);
+    em.bytes({0x48, 0x83, 0xEC, 0x28, 0x49, 0x8B, 0xCD, 0x48, 0x8B, 0xD3, 0x4C, 0x8B, 0x45, 0xC0})
+      .movRax(reinterpret_cast<uintptr_t>(target))
+      .bytes({0xFF, 0xD0, 0x48, 0x8B, 0xD8, 0x48, 0x89, 0x44, 0x24, 0x78, 0x48, 0x3B, 0x45, 0xC0});
+    uint8_t* const jeOp = em.cursor();
+    em.bytes({0x74, 0x00}).bytes(displaced, kLoopBPatchLen).bytes({0x31, 0xC0, 0x48, 0x83, 0xC4, 0x28, 0xC3});
+    uint8_t* const doneLbl = em.cursor();
+    em.bytes({0xB0, 0x01, 0x48, 0x83, 0xC4, 0x28, 0xC3});
+    if (em.ok()) jeOp[1] = static_cast<uint8_t>(doneLbl - (jeOp + 2));
+    return em.ok() ? em.size() : 0x81;
 }
 
-// FusedLoopAAdapter: called from exe+0x1F96008 (replaces 26 bytes up to `cmp rdi, rax; je 0x1F96209`).
-//   sub rsp, 28h                  ; 4 bytes (PrologSize=4, UWOP_ALLOC_SMALL 0x28)
-//   mov rcx, r13                  ; scene
-//   lea rdx, [rbp+0A0h]           ; GroupsToRemove
-//   mov rax, target; call rax     ; -> al = 1 (handled) or 0 (fallback)
-//   test al, al
-//   je fallback
-//   xor edi, edi                  ; rdi = 0
-//   xor eax, eax                  ; rax = 0 -> caller `cmp rdi, rax; je 0x1F96209` skips Loop A
-//   add rsp, 28h
-//   ret
-// fallback:
-//   <26 displaced bytes verbatim> ; rdi = begin, rax = end, [rbp-40h] = end
-//   mov r11d, 1                   ; restore live volatile r11d = 1
-//   xor r8d, r8d                  ; restore live volatile r8 = 0
-//   add rsp, 28h
-//   ret
 size_t BuildFusedLoopAAdapter(uint8_t* base, const void* target, const uint8_t displaced[kLoopAEntryPatchLen])
 {
-    uint8_t* m = base;
-    const auto Put = [&m](std::initializer_list<uint8_t> b) { for (uint8_t x : b) *m++ = x; };
-    const auto Ptr = [&m](const void* p) { memcpy(m, &p, 8); m += 8; };
-
-    Put({0x48, 0x83, 0xEC, 0x28});                    // sub rsp, 28h
-    Put({0x49, 0x8B, 0xCD});                          // mov rcx, r13
-    Put({0x48, 0x8D, 0x95, 0xA0, 0x00, 0x00, 0x00});  // lea rdx, [rbp+0A0h]
-    Put({0x48, 0xB8}); Ptr(target);                   // mov rax, target
-    Put({0xFF, 0xD0});                                // call rax
-    Put({0x84, 0xC0});                                // test al, al
-    uint8_t* const jeOp = m;
-    Put({0x74, 0x00});                                // je fallback (patched below)
-    Put({0x31, 0xFF});                                // xor edi, edi
-    Put({0x31, 0xC0});                                // xor eax, eax
-    Put({0x48, 0x83, 0xC4, 0x28});                    // add rsp, 28h
-    Put({0xC3});                                      // ret
-    uint8_t* const fbLbl = m;
-    memcpy(m, displaced, kLoopAEntryPatchLen);
-    m += kLoopAEntryPatchLen;
-    Put({0x41, 0xBB, 0x01, 0x00, 0x00, 0x00});        // mov r11d, 1
-    Put({0x45, 0x31, 0xC0});                          // xor r8d, r8d
-    Put({0x48, 0x83, 0xC4, 0x28});                    // add rsp, 28h
-    Put({0xC3});                                      // ret
-
-    jeOp[1] = static_cast<uint8_t>(fbLbl - (jeOp + 2));
-    return static_cast<size_t>(m - base);
-}
-
-void WriteAllocSmallUnwind(uint8_t out[8], uint8_t allocBytes)
-{
-    memset(out, 0, 8);
-    out[0] = 0x01;  // Version=1, Flags=0
-    out[1] = 4;     // SizeOfProlog = 4 (sub rsp, imm8)
-    out[2] = 1;     // CountOfCodes = 1
-    out[3] = 0;     // FrameRegister = 0
-    out[4] = 4;     // CodeOffset = 4
-    out[5] = static_cast<uint8_t>(2u | (((allocBytes / 8u) - 1u) << 4));  // UWOP_ALLOC_SMALL
+    x64::Emitter em(base, 0xA0);
+    em.bytes({0x48, 0x83, 0xEC, 0x28, 0x49, 0x8B, 0xCD, 0x48, 0x8D, 0x95, 0xA0, 0x00, 0x00, 0x00})
+      .movRax(reinterpret_cast<uintptr_t>(target))
+      .bytes({0xFF, 0xD0, 0x84, 0xC0});
+    uint8_t* const jeOp = em.cursor();
+    em.bytes({0x74, 0x00, 0x31, 0xFF, 0x31, 0xC0, 0x48, 0x83, 0xC4, 0x28, 0xC3});
+    uint8_t* const fbLbl = em.cursor();
+    em.bytes(displaced, kLoopAEntryPatchLen)
+      .bytes({0x41, 0xBB, 0x01, 0x00, 0x00, 0x00, 0x45, 0x31, 0xC0, 0x48, 0x83, 0xC4, 0x28, 0xC3});
+    if (em.ok()) jeOp[1] = static_cast<uint8_t>(fbLbl - (jeOp + 2));
+    return em.ok() ? em.size() : 0xA1;
 }
 
 struct DiscoveredSites {
@@ -2245,14 +1997,6 @@ bool DiscoverAll(const GameModule& game, DiscoveredSites* out, const char** why)
     return true;
 }
 
-rollback::PatchSite MakeCallRel32Site(uint8_t* callSite, uint8_t* target)
-{
-    const int64_t d = target - (callSite + 5);
-    const int32_t rel = static_cast<int32_t>(d);
-    if (d != rel) return rollback::PatchSite{};
-    return rollback::PatchSite::MakeCode(callSite + 1, &rel, 4);
-}
-
 }  // namespace
 
 void SetLumenRemoveFastKeep(bool keepEnabled)
@@ -2300,13 +2044,13 @@ bool InstallLumenRemoveFast(bool beforeGameCode)
     }
     memset(mem, 0xCC, kBlockSize);
 
-    WriteJmpAbs(mem + kOffTrampSort, reinterpret_cast<const void*>(&ConsolidateSortHook));
-    WriteJmpAbs(mem + kOffTrampPend, reinterpret_cast<const void*>(&PendingResizeHook));
-    WriteJmpAbs(mem + kOffTrampChg, reinterpret_cast<const void*>(&ChangedResizeHook));
-    WriteJmpAbs(mem + kOffTrampHash, reinterpret_cast<const void*>(&HashInsertPresizeHook));
-    WriteJmpAbs(mem + kOffTrampConsolHook, reinterpret_cast<const void*>(&FastConsolidateHook));
+    render::WriteJmpAbs(mem + kOffTrampSort, reinterpret_cast<const void*>(&ConsolidateSortHook));
+    render::WriteJmpAbs(mem + kOffTrampPend, reinterpret_cast<const void*>(&PendingResizeHook));
+    render::WriteJmpAbs(mem + kOffTrampChg, reinterpret_cast<const void*>(&ChangedResizeHook));
+    render::WriteJmpAbs(mem + kOffTrampHash, reinterpret_cast<const void*>(&HashInsertPresizeHook));
+    render::WriteJmpAbs(mem + kOffTrampConsolHook, reinterpret_cast<const void*>(&FastConsolidateHook));
     memcpy(mem + kOffTrampConsolOrig, s.consolidateEntry, kConsolidatePrologLen);
-    WriteJmpAbs(mem + kOffTrampConsolOrig + kConsolidatePrologLen, s.consolidateEntry + kConsolidatePrologLen);
+    render::WriteJmpAbs(mem + kOffTrampConsolOrig + kConsolidatePrologLen, s.consolidateEntry + kConsolidatePrologLen);
 
     size_t uploadCodeLen = 0;
     const size_t uploadTotalLen = BuildUploadAdapter(mem + kOffUploadAdapter, reinterpret_cast<const void*>(&FastPrimitiveGroupUploadImpl), &uploadCodeLen);
@@ -2315,49 +2059,35 @@ bool InstallLumenRemoveFast(bool beforeGameCode)
     if (kOffUploadAdapter + uploadTotalLen > kOffLoopBAdapter ||
         kOffLoopBAdapter + loopBLen > kOffFusedAdapter ||
         kOffFusedAdapter + fusedLen > kOffUnwindUpload) {
+        FreeOwnCode(mem);
         Log("[lumenfast] adapter size overflow: not installed");
         return false;
     }
 
-    WriteAllocSmallUnwind(mem + kOffUnwindUpload, 0x38);
-    WriteAllocSmallUnwind(mem + kOffUnwindLoopB, 0x28);
-    WriteAllocSmallUnwind(mem + kOffUnwindFused, 0x28);
-    // Register exact x64 UNWIND_INFO for Consolidate displaced prologue trampoline
-    // (+0x00 push rbp [2B], +0x02 push rsi [1B], +0x03 lea rbp,[rsp-4Fh] [5B], +0x08 sub rsp,0B8h [7B]).
+    render::WriteAllocSmallUnwind(mem + kOffUnwindUpload, 0x38);
+    render::WriteAllocSmallUnwind(mem + kOffUnwindLoopB, 0x28);
+    render::WriteAllocSmallUnwind(mem + kOffUnwindFused, 0x28);
     {
         const uint8_t consolUnwind[12] = {
-            0x01, 0x0F, 0x04, 0x00,  // Version=1, Flags=0, SizeOfProlog=15, CountOfCodes=4
-            0x0F, 0x01, 0x17, 0x00,  // +0x0F: UWOP_ALLOC_LARGE(0xB8 = 23*8)
-            0x03, 0x60,              // +0x03: UWOP_PUSH_NONVOL(RSI=6)
-            0x02, 0x50,              // +0x02: UWOP_PUSH_NONVOL(RBP=5)
+            0x01, 0x0F, 0x04, 0x00,
+            0x0F, 0x01, 0x17, 0x00,
+            0x03, 0x60,
+            0x02, 0x50,
         };
         memcpy(mem + kOffUnwindConsol, consolUnwind, sizeof consolUnwind);
     }
 
     auto* const table = reinterpret_cast<RUNTIME_FUNCTION*>(mem + kOffFuncTable);
-    table[0].BeginAddress = static_cast<DWORD>(kOffUploadAdapter);
-    table[0].EndAddress = static_cast<DWORD>(kOffUploadAdapter + uploadCodeLen);
-    table[0].UnwindData = static_cast<DWORD>(kOffUnwindUpload);
-    table[1].BeginAddress = static_cast<DWORD>(kOffLoopBAdapter);
-    table[1].EndAddress = static_cast<DWORD>(kOffLoopBAdapter + loopBLen);
-    table[1].UnwindData = static_cast<DWORD>(kOffUnwindLoopB);
-    table[2].BeginAddress = static_cast<DWORD>(kOffFusedAdapter);
-    table[2].EndAddress = static_cast<DWORD>(kOffFusedAdapter + fusedLen);
-    table[2].UnwindData = static_cast<DWORD>(kOffUnwindFused);
-    table[3].BeginAddress = static_cast<DWORD>(kOffTrampConsolOrig);
-    table[3].EndAddress = static_cast<DWORD>(kOffTrampConsolOrig + kConsolidatePrologLen + 14);
-    table[3].UnwindData = static_cast<DWORD>(kOffUnwindConsol);
+    table[0] = RUNTIME_FUNCTION{static_cast<DWORD>(kOffUploadAdapter), static_cast<DWORD>(kOffUploadAdapter + uploadCodeLen), static_cast<DWORD>(kOffUnwindUpload)};
+    table[1] = RUNTIME_FUNCTION{static_cast<DWORD>(kOffLoopBAdapter), static_cast<DWORD>(kOffLoopBAdapter + loopBLen), static_cast<DWORD>(kOffUnwindLoopB)};
+    table[2] = RUNTIME_FUNCTION{static_cast<DWORD>(kOffFusedAdapter), static_cast<DWORD>(kOffFusedAdapter + fusedLen), static_cast<DWORD>(kOffUnwindFused)};
+    table[3] = RUNTIME_FUNCTION{static_cast<DWORD>(kOffTrampConsolOrig), static_cast<DWORD>(kOffTrampConsolOrig + kConsolidatePrologLen + 14), static_cast<DWORD>(kOffUnwindConsol)};
 
-    // Verify all rel32 displacements fit BEFORE protecting RX, registering unwind, or modifying any code.
-    const auto fits = [](const uint8_t* from, const uint8_t* to) {
-        const int64_t d = to - from;
-        return d == static_cast<int32_t>(d);
-    };
-    if (!fits(s.sortCall + 5, mem + kOffTrampSort) || !fits(s.pendingCall + 5, mem + kOffTrampPend) ||
-        !fits(s.changedCall + 5, mem + kOffTrampChg) || !fits(s.loopAInsertCall + 5, mem + kOffTrampHash) ||
-        !fits(s.uploadPatch + 5, mem + kOffUploadAdapter) || !fits(s.uploadPatch + 13, s.uploadExit) ||
-        !fits(s.loopBHead + 5, mem + kOffLoopBAdapter) || !fits(s.loopBHead + 13, s.loopBExit) ||
-        !fits(s.loopAEntry + 5, mem + kOffFusedAdapter) || !fits(s.consolidateEntry + 5, mem + kOffTrampConsolHook)) {
+    if (!util::FitsRel32(s.sortCall + 5, mem + kOffTrampSort) || !util::FitsRel32(s.pendingCall + 5, mem + kOffTrampPend) ||
+        !util::FitsRel32(s.changedCall + 5, mem + kOffTrampChg) || !util::FitsRel32(s.loopAInsertCall + 5, mem + kOffTrampHash) ||
+        !util::FitsRel32(s.uploadPatch + 5, mem + kOffUploadAdapter) || !util::FitsRel32(s.uploadPatch + 13, s.uploadExit) ||
+        !util::FitsRel32(s.loopBHead + 5, mem + kOffLoopBAdapter) || !util::FitsRel32(s.loopBHead + 13, s.loopBExit) ||
+        !util::FitsRel32(s.loopAEntry + 5, mem + kOffFusedAdapter) || !util::FitsRel32(s.consolidateEntry + 5, mem + kOffTrampConsolHook)) {
         FreeOwnCode(mem);
         Log("[lumenfast] stub out of rel32 range: not installed");
         return false;
@@ -2434,10 +2164,10 @@ bool InstallLumenRemoveFast(bool beforeGameCode)
     }
 
     const rollback::PatchSite sites[8] = {
-        MakeCallRel32Site(s.sortCall, mem + kOffTrampSort),
-        MakeCallRel32Site(s.pendingCall, mem + kOffTrampPend),
-        MakeCallRel32Site(s.changedCall, mem + kOffTrampChg),
-        MakeCallRel32Site(s.loopAInsertCall, mem + kOffTrampHash),
+        render::MakeRel32DispSite(s.sortCall, mem + kOffTrampSort),
+        render::MakeRel32DispSite(s.pendingCall, mem + kOffTrampPend),
+        render::MakeRel32DispSite(s.changedCall, mem + kOffTrampChg),
+        render::MakeRel32DispSite(s.loopAInsertCall, mem + kOffTrampHash),
         rollback::PatchSite::MakeCode(s.uploadPatch, uploadPatch, sizeof uploadPatch),
         rollback::PatchSite::MakeCode(s.loopBHead, loopBPatch, sizeof loopBPatch),
         rollback::PatchSite::MakeCode(s.loopAEntry, loopAPatch, sizeof loopAPatch),
@@ -2531,6 +2261,7 @@ void LogLumenRemoveFastStats()
 // ============================================================================
 // Self-test entry points
 // ============================================================================
+#ifdef OPF_SELFTEST
 
 bool LumenRemoveFastTestDiscover(const GameModule& game, uint32_t rvas[13], const char** why)
 {
@@ -2628,9 +2359,9 @@ int LumenRemoveFastTestAdapters()
     const size_t faLen = BuildFusedLoopAAdapter(mem + 0x100, reinterpret_cast<const void*>(fakeFusedFn), kFusedDisp);
     if (upTotal > 0x80 || lbLen > 0x80 || faLen > 0xA0) fail |= 2;
 
-    WriteAllocSmallUnwind(mem + 0x1B0, 0x38);
-    WriteAllocSmallUnwind(mem + 0x1B8, 0x28);
-    WriteAllocSmallUnwind(mem + 0x1C0, 0x28);
+    render::WriteAllocSmallUnwind(mem + 0x1B0, 0x38);
+    render::WriteAllocSmallUnwind(mem + 0x1B8, 0x28);
+    render::WriteAllocSmallUnwind(mem + 0x1C0, 0x28);
     auto* const table = reinterpret_cast<RUNTIME_FUNCTION*>(mem + 0x1D0);
     table[0] = RUNTIME_FUNCTION{0x00u, static_cast<DWORD>(upCodeLen), 0x1B0u};
     table[1] = RUNTIME_FUNCTION{0x80u, static_cast<DWORD>(0x80u + lbLen), 0x1B8u};
@@ -2846,7 +2577,7 @@ bool LumenRemoveFastTestParallelUnit()
         const uint64_t parBefore = s_sortParallel.load(std::memory_order_relaxed);
         FastConsolidateSortImpl(spans.data(), kN, 0, nullptr, dummyStock);
         const uint64_t parAfter = s_sortParallel.load(std::memory_order_relaxed);
-        if (ParallelWorkerCount() > 1 && parAfter <= parBefore) ok = false;
+        if (render::MaxRenderParWorkers(kMaxParWorkers) > 1 && parAfter <= parBefore) ok = false;
         for (int32_t i = 0; i < kN; ++i) {
             if (spans[i].start != 100 + i * 2 || spans[i].length != 1) {
                 ok = false;
@@ -3006,7 +2737,7 @@ bool LumenRemoveFastTestParallelUnit()
         const uint8_t rSeq = FastFusedLoopAImpl(seqEnv.scene, seqEnv.gtrArr, fakeReserve, fakeHfRemove, fakeGrow, fakeGrow, fakeBitsAdd);
 
         if (rPar != 1 || rSeq != 1) ok = false;
-        if (ParallelWorkerCount() > 1 && parAfter <= parBefore) ok = false;
+        if (render::MaxRenderParWorkers(kMaxParWorkers) > 1 && parAfter <= parBefore) ok = false;
         // Group 500 uses heap-allocated Secondary pointers (different addresses in parEnv vs seqEnv): check its Num==0,
         // then normalize its +0x08 pointer before byte-for-byte comparison of all 42,000 groups.
         if (*reinterpret_cast<const int32_t*>(parEnv.groups.data() + 500u * 80u + 0x10) != 0 ||
@@ -3046,5 +2777,6 @@ bool LumenRemoveFastTestParallelUnit()
 
     return ok;
 }
+#endif  // OPF_SELFTEST
 
 }  // namespace opf

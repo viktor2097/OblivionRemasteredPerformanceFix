@@ -48,7 +48,10 @@
 //
 // [Fixes] GpuPoolKeepMB = 0: not installed (start-up); > 0: installed, the budget in MB, live (0 later = give back).
 #include "common.h"
+#include "detour.h"
+#include "pattern.h"
 #include "rollback_safe.h"
+#include "util.h"
 
 #include <windows.h>
 
@@ -100,7 +103,9 @@ constexpr int kMaxCand = 512;            // one allocator's empty pools past 20 
 
 using CleanFn = void (*)(void* allocator, uint64_t frameLag, bool forceFree);
 CleanFn g_orig = nullptr;
+#ifdef OPF_SELFTEST
 CleanFn g_testOrig = nullptr;  // self-test only
+#endif
 bool g_installed = false;
 std::atomic<uint64_t> g_budget{0};  // bytes; 0 = the game's 20 frames (kept pools given back one per allocator per frame)
 uint64_t g_budgetMB = 0;
@@ -185,7 +190,11 @@ PoolView View(const uint8_t* p)
 
 void Hook(void* self, uint64_t lag, bool force)
 {
+#ifdef OPF_SELFTEST
     CleanFn const orig = g_testOrig ? g_testOrig : g_orig;
+#else
+    CleanFn const orig = g_orig;
+#endif
     uint8_t* const a = static_cast<uint8_t*>(self);
     // LoadPeakDrain: behind a loading screen near the budget an emptied pool of an allocator we keep nothing for (no defragmentation:
     // the ray-tracing pools) goes after 2 frames instead of 20 (the game's own rule otherwise; empty pools only)
@@ -340,23 +349,22 @@ bool ImportIsEnterCriticalSection(const GameModule& game, const uint8_t* slot)
 
 bool Discover(const GameModule& game, Found* f, const char** why)
 {
-    const auto a = FindAll(game.text, ParsePattern(kPrologue));
-    if (a.size() != 1) { *why = "CleanUpAllocations' start not found once"; return false; }
-    uint8_t* const fn = a[0];
+    uint8_t* const fn = pat::FindUnique(game.text, kPrologue);
+    if (!fn) { *why = "CleanUpAllocations' start not found once"; return false; }
     if (!InRange(fn, kFenceLoop)) { *why = "CleanUpAllocations' frame-fence read does not match"; return false; }
     if (!InRange(fn, kTrimLoop)) { *why = "CleanUpAllocations' empty-pool loop does not match"; return false; }
     if (!ImportIsEnterCriticalSection(game, RipTarget(fn + kLockCall, 2, 6))) {
         *why = "CleanUpAllocations' lock is not EnterCriticalSection";
         return false;
     }
-    const auto de = FindAll(game.text, ParsePattern(kDefragEntry));
-    const auto ds = FindAll(game.text, ParsePattern(kDefragStep));
-    if (de.size() != 1 || ds.size() != 1 || ds[0] <= de[0] || static_cast<size_t>(ds[0] - de[0]) > kDefragSpan) {
+    uint8_t* const de = pat::FindUnique(game.text, kDefragEntry);
+    uint8_t* const ds = pat::FindUnique(game.text, kDefragStep);
+    if (!de || !ds || ds <= de || static_cast<size_t>(ds - de) > kDefragSpan) {
         *why = "Defrag's switch (+24h) or cursor (+60h) does not match";
         return false;
     }
-    f->defragEntry = de[0];
-    f->defragStep = ds[0];
+    f->defragEntry = de;
+    f->defragStep = ds;
     for (uint8_t* p : FindAll(game.text, ParsePattern(kSite))) {
         uint8_t* const call = p + kSiteCall;
         if (RipTarget(call, 1, 5) != fn) continue;
@@ -388,15 +396,11 @@ bool InstallGpuPoolKeep(bool beforeGameCode)
     if (!mem) { Log("[poolkeep] GpuPoolKeepMB: no memory near the game's code: not installed"); return false; }
     rollback::PatchSite patchSites[kMaxSites]{};
     for (int i = 0; i < f.n; ++i) {  // all in reach before sealing or writing
-        const int64_t d = mem - (f.calls[i] + 5);
-        if (d != static_cast<int32_t>(d)) { FreeOwnCode(mem); Log("[poolkeep] GpuPoolKeepMB: the stub is out of reach: not installed"); return false; }
-        const int32_t rel = static_cast<int32_t>(d);
+        if (!util::FitsRel32(f.calls[i] + 5, mem)) { FreeOwnCode(mem); Log("[poolkeep] GpuPoolKeepMB: the stub is out of reach: not installed"); return false; }
+        const int32_t rel = static_cast<int32_t>(mem - (f.calls[i] + 5));
         patchSites[i] = rollback::PatchSite::MakeCode(f.calls[i] + 1, &rel, 4);
     }
-    const uint8_t jmpAbs[6] = {0xFF, 0x25, 0, 0, 0, 0};
-    const void* hook = reinterpret_cast<const void*>(&Hook);
-    memcpy(mem, jmpAbs, 6);
-    memcpy(mem + 6, &hook, 8);
+    x64::Emitter(mem, 16).jmpAbs(reinterpret_cast<const void*>(&Hook));
     if (!rollback::SealExecMemoryOrFree(mem, 16, "poolkeep")) {
         Log("[poolkeep] GpuPoolKeepMB: stub not executable: not installed");
         return false;
@@ -479,6 +483,7 @@ void LogGpuPoolKeepStats()
         overflow ? "; an allocator had more empty pools than listed (given back one per frame)" : "");
 }
 
+#ifdef OPF_SELFTEST
 // ---- self-test ----
 int GpuPoolKeepTestDiscover(const GameModule& game, uint32_t* fn, uint32_t* sites, int max)
 {
@@ -542,5 +547,6 @@ uint64_t GpuPoolKeepTestReused() { return g_reused.load(); }
 uint64_t GpuPoolKeepTestCursorMoves() { return g_cursorMoves.load(); }
 bool GpuPoolKeepTestFailed() { return g_failed.load(); }
 bool GpuPoolKeepTestInstalled() { return g_installed; }
+#endif
 
 }  // namespace opf

@@ -52,8 +52,7 @@
 //   cast succeeded): the door's detour at +0xAC, the null exit = the handler's cast-failed branch (+0xBC: the error note,
 //   exit). Where stock does not crash (first cast failed) it takes that same branch with the same registers that branch
 //   reads, so the result is identical there too.
-#include "common.h"
-#include "rollback_safe.h"
+#include "guard_common.h"
 
 namespace opf {
 namespace {
@@ -238,23 +237,15 @@ alignas(64) uint8_t g_scratch[0x100] = {};  // ReverseAltarRefLoadedState: the r
 // branch a zero value does not take)
 alignas(64) uint8_t g_standIn[0x200] = {};
 
-// the getter stub, for a counter and a stand-in block
 size_t BuildStub(uint8_t* out, volatile uint64_t* counter, uint8_t* scratch)
 {
-    static const uint8_t head[] = {0x48, 0x8B, 0x01, 0x48, 0x85, 0xC0, 0x74, 0x01, 0xC3, 0x48, 0xB9};
-    size_t n = 0;
-    memcpy(out + n, head, sizeof head);
-    n += sizeof head;
-    const uint64_t c = reinterpret_cast<uint64_t>(counter), s = reinterpret_cast<uint64_t>(scratch);
-    memcpy(out + n, &c, 8);
-    n += 8;
-    static const uint8_t inc[] = {0xF0, 0x48, 0xFF, 0x01, 0x48, 0xB8};
-    memcpy(out + n, inc, sizeof inc);
-    n += sizeof inc;
-    memcpy(out + n, &s, 8);
-    n += 8;
-    out[n++] = 0xC3;
-    return n;  // 34
+    x64::Emitter em(out, 64);
+    em.bytes({0x48, 0x8B, 0x01, 0x48, 0x85, 0xC0, 0x74, 0x01, 0xC3, 0x48, 0xB9})
+        .u64(reinterpret_cast<uint64_t>(counter))
+        .bytes({0xF0, 0x48, 0xFF, 0x01, 0x48, 0xB8})
+        .u64(reinterpret_cast<uint64_t>(scratch))
+        .u8(0xC3);
+    return em.size();  // 34
 }
 
 // the detour stub (51 bytes; the entry in rdi):
@@ -265,28 +256,15 @@ size_t BuildStub(uint8_t* out, volatile uint64_t* counter, uint8_t* scratch)
 // leaves no promise about it, and both continue with code that sets what it uses.
 size_t BuildDoorStub(uint8_t* out, volatile uint64_t* counter, const uint8_t* back, const uint8_t* exit)
 {
-    static const uint8_t head[] = {0x48, 0x8B, 0xCF, 0x48, 0x8B, 0x01, 0x48, 0x85, 0xC0, 0x74, 0x0D, 0x49, 0xBB};
-    static const uint8_t jmpR11[] = {0x41, 0xFF, 0xE3};
-    static const uint8_t inc[] = {0xF0, 0x48, 0xFF, 0x01, 0x49, 0xBB};
-    size_t n = 0;
-    memcpy(out + n, head, sizeof head);
-    n += sizeof head;
-    memcpy(out + n, &back, 8);
-    n += 8;
-    memcpy(out + n, jmpR11, sizeof jmpR11);
-    n += sizeof jmpR11;
-    out[n++] = 0x48;
-    out[n++] = 0xB9;
-    const uint64_t c = reinterpret_cast<uint64_t>(counter);
-    memcpy(out + n, &c, 8);
-    n += 8;
-    memcpy(out + n, inc, sizeof inc);
-    n += sizeof inc;
-    memcpy(out + n, &exit, 8);
-    n += 8;
-    memcpy(out + n, jmpR11, sizeof jmpR11);
-    n += sizeof jmpR11;
-    return n;  // 51
+    x64::Emitter em(out, 64);
+    em.bytes({0x48, 0x8B, 0xCF, 0x48, 0x8B, 0x01, 0x48, 0x85, 0xC0, 0x74, 0x0D, 0x49, 0xBB})
+        .u64(reinterpret_cast<uint64_t>(back))
+        .bytes({0x41, 0xFF, 0xE3, 0x48, 0xB9})
+        .u64(reinterpret_cast<uint64_t>(counter))
+        .bytes({0xF0, 0x48, 0xFF, 0x01, 0x49, 0xBB})
+        .u64(reinterpret_cast<uint64_t>(exit))
+        .bytes({0x41, 0xFF, 0xE3});
+    return em.size();  // 51
 }
 
 // A detour stub's unwind info: it runs in the handler's frame after its prolog, so the handler's own unwind codes with
@@ -469,6 +447,7 @@ bool InstallPairedRefLoadedGuard(bool beforeGameCode, unsigned sites)
     return guarded > 0;
 }
 
+#ifdef OPF_SELFTEST
 bool PairedRefState(int which, PairedRefInfo* out, uint64_t* skips)
 {
     if (which < 0 || which >= kPairedRefSites) return false;
@@ -496,6 +475,7 @@ size_t PairedRefTestUnwind(const uint8_t* base, const uint8_t* fnAt, uint8_t* ou
 uint8_t* PairedRefScratch() { return g_scratch; }
 uint8_t* PairedRefStandIn() { return g_standIn; }
 size_t PairedRefStandInSize() { return sizeof g_standIn; }
+#endif  // OPF_SELFTEST
 
 void LogPairedRefStats()
 {

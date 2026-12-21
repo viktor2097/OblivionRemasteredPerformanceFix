@@ -140,6 +140,7 @@ void SetGpuSceneParallelUpload(bool enabled)
     }
 }
 
+#ifdef OPF_SELFTEST
 void GpuSceneParallelUploadTestSetup(int32_t* volatile* slot)
 {
     g_slot = slot;
@@ -153,5 +154,6 @@ int32_t* volatile* GpuSceneParallelUploadSlotForTest()
 {
     return g_slot;
 }
+#endif
 
 }  // namespace opf

@@ -61,7 +61,7 @@
 // WaterVelocityAndHeight, scalars WaterZMin/Max, GroundZMin; WaterBodyComponent.cpp:1725-1745): render only, no gameplay.
 // EQUIVALENT: intermediate textures of a crossing are not drawn; the final one has the same inputs as stock's last redraw.
 #include "common.h"
-#include "rollback_safe.h"
+#include "render_common.h"
 #include "water_zone.h"
 
 #include <algorithm>
@@ -120,24 +120,25 @@ std::atomic<int> g_afterMs{0}, g_quietMs{150};       // WaterInfoAfterCrossing (
 std::atomic<double> g_lastStreamMs{-1e30};           // game thread: the last level add / remove step seen by the stream hooks
 std::atomic<bool> g_stream{false};                   // a stream hook has reported at least once (for the log line)
 std::atomic<int> g_localState{0};                    // bEnableLocalOnlyTessellation's offset confirmed: 0 not checked, 1 yes, -1 no
-int (*g_testLoading)() = nullptr;                    // self-test: the loading mode
-
-// Test hooks (self-test only)
+#ifdef OPF_SELFTEST
+int (*g_testLoading)() = nullptr;
 double (*g_testNow)() = nullptr;
 bool (*g_testPos)(double*, double*) = nullptr;
+#endif
 
 double NowMs()
 {
+#ifdef OPF_SELFTEST
     if (g_testNow) return g_testNow();
-    static const int64_t f = [] { LARGE_INTEGER x; QueryPerformanceFrequency(&x); return static_cast<int64_t>(x.QuadPart); }();
-    LARGE_INTEGER q;
-    QueryPerformanceCounter(&q);
-    return static_cast<double>(q.QuadPart / f) * 1000.0 + static_cast<double>(q.QuadPart % f) * 1000.0 / static_cast<double>(f);
+#endif
+    return util::NowMs();
 }
 
 bool PlayerXY(double* x, double* y)
 {
+#ifdef OPF_SELFTEST
     if (g_testPos) return g_testPos(x, y);
+#endif
     double z = 0;
     if (NpcPacingPlayerPos(x, y, &z)) return true;
     float p[3], fwd[3];
@@ -174,12 +175,6 @@ struct Stats {
         maxFrames{0}, heldUs{0}, maxUs{0}, first{0}, nearGo{0}, noPos{0}, flushGo{0}, flushes{0}, forced{0},
         crossHeld{0}, crossQuiet{0}, crossBound{0}, crossMaxUs{0}, streamNotes{0}, loadEnds{0};
 } st;
-
-void Max(std::atomic<uint64_t>& a, uint64_t v)
-{
-    uint64_t c = a.load(std::memory_order_relaxed);
-    while (v > c && !a.compare_exchange_weak(c, v)) {}
-}
 
 Zone& Entry(const uint8_t* z, const void* tex)
 {
@@ -242,7 +237,7 @@ Why Decide(Zone& e, const uint8_t* z, int mode, double now, double* distOut)
             e.merging = false;     // a merge hold before the crossing is over too
             e.askFrame = s.frame;  // the spread's frame bound counts from here: released zones still go one per frame
             (streaming ? st.crossBound : st.crossQuiet).fetch_add(1, std::memory_order_relaxed);
-            Max(st.crossMaxUs, static_cast<uint64_t>((now - e.pendMs) * 1000.0));
+            util::AtomicMax(st.crossMaxUs, static_cast<uint64_t>((now - e.pendMs) * 1000.0));
         }
     }
     if (!after && e.crossing) {  // switched off live while held: the spread's rules (or at once), its frame bound restarted
@@ -313,10 +308,10 @@ bool WaterSpreadHook(void* zone)
     if (frames > 0) {
         st.goHeld.fetch_add(1, std::memory_order_relaxed);
         st.heldFrames.fetch_add(frames, std::memory_order_relaxed);
-        Max(st.maxFrames, frames);
+        util::AtomicMax(st.maxFrames, frames);
         const uint64_t us = static_cast<uint64_t>(heldMs * 1000.0);
         st.heldUs.fetch_add(us, std::memory_order_relaxed);
-        Max(st.maxUs, us);
+        util::AtomicMax(st.maxUs, us);
     } else {
         st.goNow.fetch_add(1, std::memory_order_relaxed);
     }
@@ -348,7 +343,11 @@ void TickStart(void* self)
     s.lastTickMs = now;
     // WaterInfoAfterCrossing: Altar's loading mode, read once a frame; its end flushes as a tick gap does
     if (g_afterMs.load(std::memory_order_relaxed) > 0) {
+#ifdef OPF_SELFTEST
         s.loading = g_testLoading ? g_testLoading() : StreamLoadingModeNow();
+#else
+        s.loading = StreamLoadingModeNow();
+#endif
         if (s.loadingPrev == 1 && s.loading != 1) {
             s.flushUntilMs = now + 1000.0;
             st.flushes.fetch_add(1, std::memory_order_relaxed);
@@ -357,8 +356,11 @@ void TickStart(void* self)
         s.loadingPrev = s.loading;
         // Diagnosis (once): steps are seen (the removal hook) but the loading mode can't be read for a while: nothing is held
         static int unknownTicks = 0;
-        if (s.loading == -1 && g_stream.load(std::memory_order_relaxed) && unknownTicks >= 0 && ++unknownTicks >= 600 &&
-            !g_testLoading) {
+        if (s.loading == -1 && g_stream.load(std::memory_order_relaxed) && unknownTicks >= 0 && ++unknownTicks >= 600
+#ifdef OPF_SELFTEST
+            && !g_testLoading
+#endif
+        ) {
             unknownTicks = -1;
             Log("[waterspread] WaterInfoAfterCrossing: Altar's loading mode can't be read (no AddToWorld hook: StreamRegisterGranularity "
                 "and StreamInBudget off, or its console variable not found): nothing is held");
@@ -429,11 +431,8 @@ bool Discover(const GameModule& game, Found* f, const char** why)
     }
     const auto ticks = FindAll(game.text, ParsePattern(kTickPro));
     if (ticks.size() != 1 || c < ticks[0] || c > ticks[0] + 0x400) { *why = "UWaterSubsystem::Tick not found once before the call"; return false; }
-    int n = 0;
-    void** slot = nullptr;
-    for (uint8_t* p = game.rdata.begin; p + 8 <= game.rdata.end; p += 8)
-        if (*reinterpret_cast<uint8_t**>(p) == ticks[0]) { slot = reinterpret_cast<void**>(p); ++n; }
-    if (n != 1) { *why = "UWaterSubsystem::Tick has not exactly one vtable slot"; return false; }
+    void** const slot = render::FindUniqueRdataSlot(game, ticks[0]);
+    if (!slot) { *why = "UWaterSubsystem::Tick has not exactly one vtable slot"; return false; }
     f->site = c + kCallAt;
     f->uwit = uwit;
     f->bounds = bounds;
@@ -453,12 +452,8 @@ bool Install(const GameModule& game, const char** why)
     if (!Discover(game, &f, why)) return false;
     uint8_t* const mem = AllocNearGame(64);
     if (!mem) { *why = "no memory near the game's code"; return false; }
-    const int64_t d = mem - (f.site + 5);
-    if (d != static_cast<int32_t>(d)) { FreeOwnCode(mem); *why = "stub out of reach"; return false; }
-    const uint8_t jmpAbs[6] = {0xFF, 0x25, 0, 0, 0, 0};  // jmp [rip+0]; the hook's address follows
-    const void* const hook = reinterpret_cast<void*>(&WaterSpreadHook);
-    memcpy(mem, jmpAbs, 6);
-    memcpy(mem + 6, &hook, 8);
+    if (!util::FitsRel32(f.site + 5, mem)) { FreeOwnCode(mem); *why = "stub out of reach"; return false; }
+    render::WriteJmpAbs(mem, reinterpret_cast<const void*>(&WaterSpreadHook));
     if (!rollback::SealExecMemoryOrFree(mem, 64, "waterspread")) { *why = "could not make stub executable"; return false; }
     g_uwit = reinterpret_cast<UwitFn>(f.uwit);
     g_bounds = reinterpret_cast<BoundsFn>(f.bounds);
@@ -467,10 +462,9 @@ bool Install(const GameModule& game, const char** why)
     g_flagOff = f.flag;
     g_texOff = f.tex;
     g_resOff = f.res;
-    const int32_t rel = static_cast<int32_t>(d);
     const rollback::PatchSite sites[2] = {
         rollback::PatchSite::MakePointer(f.slot, reinterpret_cast<void*>(&TickHook)),
-        rollback::PatchSite::MakeCode(f.site + 1, &rel, 4),
+        render::MakeRel32DispSite(f.site, mem),
     };
     const rollback::RollbackOutcome outcome = rollback::ApplyPatchTransaction(
         sites, mem, {}, CurrentLoadStage() == LoadStage::Late, "waterspread");
@@ -561,8 +555,7 @@ void WaterCrossingNoteStream()
 bool WaterCrossingWatching() { return g_installed && g_afterMs.load(std::memory_order_relaxed) > 0; }
 void WaterCrossingNoteAdd(int64_t qpcTicks)
 {
-    static const double perUs = [] { LARGE_INTEGER f; QueryPerformanceFrequency(&f); return static_cast<double>(f.QuadPart) / 1e6; }();
-    if (qpcTicks > 0 && static_cast<double>(qpcTicks) / perUs >= 50.0) WaterCrossingNoteStream();
+    if (qpcTicks > 0 && util::TicksToUs(static_cast<uint64_t>(qpcTicks)) >= 50.0) WaterCrossingNoteStream();
 }
 
 // Monitor thread (live once installed). A change of value takes effect at the zone's next ask; requests left waiting when it is
@@ -610,6 +603,7 @@ void LogWaterInfoSpreadStats()
 }
 
 // ---- self-test ----
+#ifdef OPF_SELFTEST
 int WaterSpreadTestLocalTess(const GameModule& game) { return static_cast<int>(FindLocalTessOffset(game)); }
 int WaterSpreadTestDiscover(const GameModule& game, uint32_t* flag, uint32_t* tex, uint32_t* extents, uint32_t* groundZ)
 {
@@ -1041,5 +1035,6 @@ int WaterSpreadTestLogic()
 }
 
 int WaterSpreadTestCrossingBits() { return t_crossBits; }
+#endif  // OPF_SELFTEST
 
 }  // namespace opf

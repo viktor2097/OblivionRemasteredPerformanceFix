@@ -24,7 +24,9 @@
 //
 // Changes the picture on purpose (the menu background in HDR only), so off by default. Start-up install, then live.
 #include "common.h"
+#include "detour.h"
 #include "rollback_safe.h"
+#include "util.h"
 
 #include <algorithm>
 #include <atomic>
@@ -71,7 +73,12 @@ constexpr wchar_t kHdrOut[] = L"r.HDR.EnableHDROutput";
 constexpr wchar_t kDevice[] = L"r.HDR.Display.OutputDevice";
 
 uint8_t* g_call = nullptr;
+#ifdef OPF_SELFTEST
 uint8_t* g_stub = nullptr;
+const int32_t* g_testHdr = nullptr;
+const int32_t* g_testDevice = nullptr;
+const float* g_testUi = nullptr;
+#endif
 ResizeFn g_original = nullptr;
 void** g_manager = nullptr;  // &GConsoleManager
 std::atomic<bool> g_on{false};
@@ -79,10 +86,6 @@ std::atomic<uint64_t> g_converted{0}, g_left{0};
 std::atomic<double> g_ms{0};  // the conversions' time (game thread only)
 uint64_t g_convertedLogged = 0, g_leftLogged = 0;
 bool g_firstLogged = false;
-// self-test: values used instead of the console variables when set
-const int32_t* g_testHdr = nullptr;
-const int32_t* g_testDevice = nullptr;
-const float* g_testUi = nullptr;
 
 void** VTable(void* obj) { return *static_cast<void***>(obj); }
 
@@ -98,11 +101,14 @@ bool Hdr10(float* uiNits, int32_t* deviceOut)
 {
     int32_t hdr = 0, device = 0;
     float ui = 0;
+#ifdef OPF_SELFTEST
     if (g_testHdr) {
         hdr = *g_testHdr;
         device = *g_testDevice;
         ui = *g_testUi;
-    } else {
+    } else
+#endif
+    {
         static void* cvHdr = nullptr;
         static void* cvDevice = nullptr;
         static void* cvUi = nullptr;
@@ -225,14 +231,11 @@ void ResizeWrapper(int32_t srcW, int32_t srcH, const ColorArray* src, int32_t ds
         return;
     }
     const int64_t n = std::min<int64_t>(static_cast<int64_t>(dstW) * dstH, dst->num);
-    LARGE_INTEGER t0, t1, f;
-    QueryPerformanceCounter(&t0);
+    const uint64_t t0 = util::NowTicks();
     uint8_t table[256];
     HdrMenuBackgroundTable(ui, table);
     ConvertPixels(reinterpret_cast<uint8_t*>(dst->data), n, table);
-    QueryPerformanceCounter(&t1);
-    QueryPerformanceFrequency(&f);
-    const double ms = 1000.0 * static_cast<double>(t1.QuadPart - t0.QuadPart) / static_cast<double>(f.QuadPart);
+    const double ms = util::TicksToMs(util::NowTicks() - t0);
     g_ms.store(g_ms.load(std::memory_order_relaxed) + ms, std::memory_order_relaxed);
     g_converted.fetch_add(1, std::memory_order_relaxed);
     if (!g_firstLogged) {
@@ -241,6 +244,36 @@ void ResizeWrapper(int32_t srcW, int32_t srcH, const ColorArray* src, int32_t ds
             "%.2f ms",
             dstW, dstH, ui, device, ms);
     }
+}
+
+uint8_t* AllocNearJumpStub(const char* tag, const char* fixName, uint8_t* call, void* hook)
+{
+    constexpr size_t kRegion = 0x1000;
+    uint8_t* const region = AllocNearGame(kRegion);
+    if (!region) {
+        Log("[%s] no free memory near the game's code for the call stub: %s not installed", tag, fixName);
+        return nullptr;
+    }
+    if (!util::FitsRel32(call + 5, region)) {
+        FreeOwnCode(region);
+        Log("[%s] call stub out of reach: %s not installed", tag, fixName);
+        return nullptr;
+    }
+    x64::Emitter em(region, kRegion);
+    em.jmpAbs(hook);
+    if (!em.ok() || !rollback::SealExecMemoryOrFree(region, kRegion, tag, {}, nullptr, region, 14)) {
+        Log("[%s] could not make call stub executable: %s not installed", tag, fixName);
+        return nullptr;
+    }
+    return region;
+}
+
+rollback::RollbackOutcome PatchCallToStub(const char* tag, uint8_t* call, uint8_t* target, uint8_t* stub, bool beforeGameCode)
+{
+    uint8_t origExpected[5] = {0xE8}, insn[5] = {0xE8};
+    util::WriteUnaligned<int32_t>(origExpected + 1, static_cast<int32_t>(target - (call + 5)));
+    util::WriteUnaligned<int32_t>(insn + 1, static_cast<int32_t>(stub - (call + 5)));
+    return rollback::CommitSingleSiteAtomic(call, origExpected, insn, sizeof insn, beforeGameCode, stub, {}, tag);
 }
 
 }  // namespace
@@ -278,39 +311,13 @@ bool ApplyHdrMenuBackground(bool beforeGameCode)
             lookups);
         return false;
     }
-    constexpr size_t kRegion = 0x1000;
-    uint8_t* const region = AllocNearGame(kRegion);
-    if (!region) {
-        Log("[hdrbg] no free memory near the game's code for the call stub: HdrMenuBackground not installed");
-        return false;
-    }
-    uint8_t* const stub = region;
-    const int64_t rel = stub - (call + 5);
-    if (rel != static_cast<int32_t>(rel)) {
-        FreeOwnCode(region);
-        Log("[hdrbg] call stub out of reach: HdrMenuBackground not installed");
-        return false;
-    }
-    const uint8_t jmp[6] = {0xFF, 0x25, 0, 0, 0, 0};
-    void* const hook = reinterpret_cast<void*>(&ResizeWrapper);
-    memcpy(stub, jmp, sizeof jmp);
-    memcpy(stub + sizeof jmp, &hook, sizeof hook);
-    if (!rollback::SealExecMemoryOrFree(region, kRegion, "hdrbg", {}, nullptr, stub, 14)) {
-        Log("[hdrbg] could not make call stub executable: HdrMenuBackground not installed");
-        return false;
-    }
-    uint8_t origExpected[5] = {0xE8};
-    const int32_t origRel32 = static_cast<int32_t>(target - (call + 5));
-    memcpy(origExpected + 1, &origRel32, sizeof origRel32);
-    uint8_t insn[5] = {0xE8};
-    const int32_t rel32 = static_cast<int32_t>(rel);
-    memcpy(insn + 1, &rel32, sizeof rel32);
+    uint8_t* const region = AllocNearJumpStub("hdrbg", "HdrMenuBackground", call, reinterpret_cast<void*>(&ResizeWrapper));
+    if (!region) return false;
     const ResizeFn prevOrig = g_original;
     void** const prevMgr = g_manager;
     g_original = reinterpret_cast<ResizeFn>(target);
     g_manager = manager;
-    const rollback::RollbackOutcome outcome = rollback::CommitSingleSiteAtomic(
-        call, origExpected, insn, sizeof insn, beforeGameCode, region, {}, "hdrbg");
+    const rollback::RollbackOutcome outcome = PatchCallToStub("hdrbg", call, target, region, beforeGameCode);
     if (!outcome.applied) {
         if (outcome.canClearOriginals) {
             g_original = prevOrig;
@@ -322,7 +329,9 @@ bool ApplyHdrMenuBackground(bool beforeGameCode)
         return false;
     }
     g_call = call;
-    g_stub = stub;
+#ifdef OPF_SELFTEST
+    g_stub = region;
+#endif
     Log("[hdrbg] the menu screenshot's ImageResize (exe+0x%llX) called at exe+0x%llX through HdrMenuBackground; console manager "
         "at exe+0x%llX",
         static_cast<unsigned long long>(target - game.base), static_cast<unsigned long long>(call - game.base),
@@ -346,6 +355,7 @@ void LogHdrMenuBackgroundStats()
         static_cast<unsigned long long>(c), c ? g_ms.load() / static_cast<double>(c) : 0.0, static_cast<unsigned long long>(l));
 }
 
+#ifdef OPF_SELFTEST
 bool HdrMenuBackgroundInfo(uint8_t** call, uint8_t** original, uint8_t** stub, void** hook, void*** manager)
 {
     if (!g_call) return false;
@@ -364,6 +374,7 @@ void HdrMenuBackgroundTestSetup(void* original, const int32_t* hdr, const int32_
     g_testDevice = device;
     g_testUi = uiNits;
 }
+#endif
 
 // ---------------------------------------------------------------- HdrSaveThumbnail
 //
@@ -406,14 +417,11 @@ void* CopyWrapper(void* dst, const void* src)
         g_thumbLeft.fetch_add(1, std::memory_order_relaxed);
         return result;
     }
-    LARGE_INTEGER t0, t1, f;
-    QueryPerformanceCounter(&t0);
+    const uint64_t t0 = util::NowTicks();
     uint8_t table[256];
     HdrMenuBackgroundTable(ui, table);
     ConvertPixels(reinterpret_cast<uint8_t*>(arr->data), arr->num, table);
-    QueryPerformanceCounter(&t1);
-    QueryPerformanceFrequency(&f);
-    const double ms = 1000.0 * static_cast<double>(t1.QuadPart - t0.QuadPart) / static_cast<double>(f.QuadPart);
+    const double ms = util::TicksToMs(util::NowTicks() - t0);
     g_thumbMs.store(g_thumbMs.load(std::memory_order_relaxed) + ms, std::memory_order_relaxed);
     g_thumbConverted.fetch_add(1, std::memory_order_relaxed);
     if (!g_thumbFirstLogged.exchange(true))
@@ -447,38 +455,13 @@ bool ApplyHdrSaveThumbnail(bool beforeGameCode)
             lookups);
         return false;
     }
-    constexpr size_t kRegion = 0x1000;
-    uint8_t* const region = AllocNearGame(kRegion);
-    if (!region) {
-        Log("[hdrthumb] no free memory near the game's code for the call stub: HdrSaveThumbnail not installed");
-        return false;
-    }
-    const int64_t rel = region - (call + 5);
-    if (rel != static_cast<int32_t>(rel)) {
-        FreeOwnCode(region);
-        Log("[hdrthumb] call stub out of reach: HdrSaveThumbnail not installed");
-        return false;
-    }
-    const uint8_t jmp[6] = {0xFF, 0x25, 0, 0, 0, 0};
-    void* const hook = reinterpret_cast<void*>(&CopyWrapper);
-    memcpy(region, jmp, sizeof jmp);
-    memcpy(region + sizeof jmp, &hook, sizeof hook);
-    if (!rollback::SealExecMemoryOrFree(region, kRegion, "hdrthumb", {}, nullptr, region, 14)) {
-        Log("[hdrthumb] could not make call stub executable: HdrSaveThumbnail not installed");
-        return false;
-    }
-    uint8_t origThumbCall[5] = {0xE8};
-    const int32_t origRel32 = static_cast<int32_t>(target - (call + 5));
-    memcpy(origThumbCall + 1, &origRel32, sizeof origRel32);
-    uint8_t insn[5] = {0xE8};
-    const int32_t rel32 = static_cast<int32_t>(rel);
-    memcpy(insn + 1, &rel32, sizeof rel32);
+    uint8_t* const region = AllocNearJumpStub("hdrthumb", "HdrSaveThumbnail", call, reinterpret_cast<void*>(&CopyWrapper));
+    if (!region) return false;
     const CopyFn prevCopy = g_copy;
     void** const prevMgr = g_manager;
     g_copy = reinterpret_cast<CopyFn>(target);
     if (!g_manager) g_manager = manager;
-    const rollback::RollbackOutcome outcome = rollback::CommitSingleSiteAtomic(
-        call, origThumbCall, insn, sizeof insn, beforeGameCode, region, {}, "hdrthumb");
+    const rollback::RollbackOutcome outcome = PatchCallToStub("hdrthumb", call, target, region, beforeGameCode);
     if (!outcome.applied) {
         if (outcome.canClearOriginals) {
             g_copy = prevCopy;
@@ -519,6 +502,7 @@ uint8_t* HdrSaveThumbnailResolve(uint8_t* p)
     return (g_thumbStub && p == g_thumbStub) ? reinterpret_cast<uint8_t*>(g_copy) : p;
 }
 
+#ifdef OPF_SELFTEST
 bool HdrSaveThumbnailInfo(uint8_t** call, uint8_t** original, uint8_t** stub, void** hook)
 {
     if (!g_thumbCall) return false;
@@ -533,5 +517,6 @@ void HdrSaveThumbnailTestSetup(void* original)
 {
     g_copy = reinterpret_cast<CopyFn>(original);
 }
+#endif
 
 }  // namespace opf

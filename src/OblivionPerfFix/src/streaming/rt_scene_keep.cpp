@@ -46,7 +46,9 @@
 // Both are installed only at start-up (key != 0); after that 1 = keep, 2 = installed but off (the game's way, still timed),
 // live; 0 after the install also means the game's way.
 #include "common.h"
+#include "pattern.h"
 #include "rollback_safe.h"
+#include "util.h"
 
 #include <atomic>
 #include <cstring>
@@ -101,23 +103,10 @@ std::atomic<uint64_t> s_grownReplaced{0};  // a grown buffer re-created smaller 
 std::atomic<uint32_t> s_lastGrown{0};   // size of the last grown creation (0: the last creation was not grown)
 std::atomic<uint64_t> s_uploadStepped{0};  // InstanceUploadBuffer creations stepped to a coarse bucket-aware rung
 uint64_t s_keptLogged = 0, s_shrinkLogged = 0, s_grownLogged = ~0ull, s_replacedLogged = ~0ull;
+#ifdef OPF_SELFTEST
 constexpr int kNoTest = -100;
 std::atomic<int> g_testLoading{kNoTest};  // self-test only: the loading state the hook sees
-
-uint64_t NowUs()
-{
-    static const uint64_t freq = [] { LARGE_INTEGER f; QueryPerformanceFrequency(&f); return static_cast<uint64_t>(f.QuadPart); }();
-    LARGE_INTEGER c;
-    QueryPerformanceCounter(&c);
-    return QpcToMicroseconds(static_cast<uint64_t>(c.QuadPart), freq);
-}
-
-void Max(std::atomic<uint64_t>& m, uint64_t v)
-{
-    uint64_t cur = m.load(std::memory_order_relaxed);
-    while (v > cur && !m.compare_exchange_weak(cur, v)) {
-    }
-}
+#endif
 
 template <int N>
 void** CreateHook(void* rhi, void** out, uint8_t* cmdList, const BufferDesc* desc, uint32_t access, uint8_t* createInfo)
@@ -129,8 +118,12 @@ void** CreateHook(void* rhi, void** out, uint8_t* cmdList, const BufferDesc* des
     const uint32_t need = desc ? desc->size : 0;
     if constexpr (N == kScene) {
         if (desc && g_mode.load(std::memory_order_relaxed) == 1 && g_growPeak.load(std::memory_order_relaxed)) {
+#ifdef OPF_SELFTEST
             const int forced = g_testLoading.load(std::memory_order_relaxed);
             const int loading = forced != kNoTest ? forced : LoadingScreenNow();
+#else
+            const int loading = LoadingScreenNow();
+#endif
             const uint32_t to = RtSceneGrowSize(need, s_lastSize[N].load(std::memory_order_relaxed),
                                                 static_cast<uint32_t>(s_peakNeed.load(std::memory_order_relaxed)), loading);
             if (to != need) {
@@ -140,7 +133,7 @@ void** CreateHook(void* rhi, void** out, uint8_t* cmdList, const BufferDesc* des
                 s_grown.fetch_add(1, std::memory_order_relaxed);
             }
         }
-        Max(s_peakNeed, need);  // review S3-2 (a second Create caller cannot lose a peak)
+        util::AtomicMax(s_peakNeed, static_cast<uint64_t>(need));  // review S3-2 (a second Create caller cannot lose a peak)
     } else if constexpr (N == kInstanceUpload) {
         // Bucket-aware stepped growth for FRayTracingScene::InstanceUploadBuffer: reduces 224 KiB churn to coarse rungs
         // aligned to UE's 8192 * 28 B quantum (exact multiple of stride 28, 512, and 4096) without crossing a BigBlockAllocator
@@ -155,9 +148,9 @@ void** CreateHook(void* rhi, void** out, uint8_t* cmdList, const BufferDesc* des
             }
         }
     }
-    const uint64_t t0 = NowUs();
+    const uint64_t t0 = util::NowUs();
     void** const r = create(rhi, out, cmdList, use, access, createInfo);
-    const uint64_t us = NowUs() - t0;
+    const uint64_t us = util::NowUs() - t0;
     const uint32_t size = use ? use->size : 0;
     if constexpr (N == kScene) {
         if (use != desc) Log("[rtscene] SceneBuffer grown to this session's peak: %.1f MiB (needed %.1f MiB)", size / 1048576.0, need / 1048576.0);
@@ -171,7 +164,7 @@ void** CreateHook(void* rhi, void** out, uint8_t* cmdList, const BufferDesc* des
     }
     s_creates[N].fetch_add(1, std::memory_order_relaxed);
     s_us[N].fetch_add(us, std::memory_order_relaxed);
-    Max(s_maxUs[N], us);
+    util::AtomicMax(s_maxUs[N], us);
     if (us >= 5000) s_slow[N].fetch_add(1, std::memory_order_relaxed);
     // Logged: TLAS buffer creations that change its size or take >= 1 ms, and any creation >= 5 ms. At the menu and on
     // loading screens the TLAS buffer is re-made every frame at the same size (up to ~126 lines/s if each were logged);
@@ -188,8 +181,6 @@ bool Fail(const char* why)
     Log("[rtscene] %s: RtSceneBufferKeep unavailable", why);
     return false;
 }
-
-uint32_t Disp32(const uint8_t* p) { uint32_t v; memcpy(&v, p, 4); return v; }
 
 // The stub (see the header): entered with the flags of the game's "cmp rcx,rax" (need vs size).
 constexpr size_t kStubSize = 42;
@@ -213,10 +204,8 @@ bool BuildStub(uint8_t* code, const uint8_t* data, const uint8_t* shrBytes, cons
     memcpy(s + 5, cmpBytes, 3);
     bool ok = true;
     auto put = [&](size_t at, size_t end, const uint8_t* target) {
-        const int64_t d64 = target - (code + end);
-        if (d64 != static_cast<int32_t>(d64)) ok = false;
-        const int32_t d = static_cast<int32_t>(d64);
-        memcpy(s + at, &d, 4);
+        if (!util::FitsRel32(code + end, target)) { ok = false; return; }
+        util::WriteUnaligned<int32_t>(s + at, static_cast<int32_t>(target - (code + end)));
     };
     put(12, 17, data);
     put(23, 27, data + 8);
@@ -307,7 +296,7 @@ bool FindRtSceneKeep()
     void** rhi = nullptr;
     for (uint8_t* p = s.check; p < end; ++p) {
         if (!MatchesAt(p, call)) continue;
-        const uint32_t slot = Disp32(p + 5);
+        const uint32_t slot = util::ReadUnaligned<uint32_t>(p + 5);
         // mov rcx,[rip+GDynamicRHI] shortly before
         void** r = nullptr;
         for (uint8_t* q = p - 7; q > p - kRhiSearch; --q)
@@ -382,23 +371,19 @@ bool InstallRtSceneKeep(bool beforeGameCode)
     if (!VirtualProtect(slots, 64, PAGE_READONLY, &old)) { freeAll(); return Fail("could not make the timer slots read-only"); }
     // the check: ja/shr/cmp (8 bytes) -> call stub; nop dword (3 bytes)
     uint8_t* const at = g.check + kCheckJa;
-    const int64_t rel = stub - (at + 5);
-    if (rel != static_cast<int32_t>(rel)) { freeAll(); return Fail("the stub is out of reach"); }
+    if (!util::FitsRel32(at + 5, stub)) { freeAll(); return Fail("the stub is out of reach"); }
     uint8_t patch[8] = {0xE8, 0, 0, 0, 0, 0x0F, 0x1F, 0x00};
-    const int32_t rel32 = static_cast<int32_t>(rel);
-    memcpy(patch + 1, &rel32, 4);
+    util::WriteUnaligned<int32_t>(patch + 1, static_cast<int32_t>(stub - (at + 5)));
     // the timers (each six bytes: call [rax+slot] -> call [rip+slot pointer]), all prepared and in reach before anything
     // is written
     uint8_t timer[kSites][6] = {};
     for (int k = 0; k < kSites; ++k) {
         uint8_t* const c = g.call[k];
         if (!c) continue;
-        const int64_t r = (slots + 8 * k) - (c + 6);
-        if (r != static_cast<int32_t>(r)) { freeAll(); return Fail("a timer slot is out of reach"); }
-        const int32_t r32 = static_cast<int32_t>(r);
+        if (!util::FitsRel32(c + 6, slots + 8 * k)) { freeAll(); return Fail("a timer slot is out of reach"); }
         timer[k][0] = 0xFF;
         timer[k][1] = 0x15;
-        memcpy(timer[k] + 2, &r32, 4);
+        util::WriteUnaligned<int32_t>(timer[k] + 2, static_cast<int32_t>((slots + 8 * k) - (c + 6)));
     }
     const rollback::RollbackOutcome outcome = PatchRtSceneSites(
         at, patch, g.call, timer, stub, data, slots, /*liveExposed=*/!beforeGameCode, rollback::RollbackOps{});
@@ -466,6 +451,7 @@ void LogRtSceneKeepStats()
     s_shrinkLogged = shrinks;
 }
 
+#ifdef OPF_SELFTEST
 // Self-test: the stub against the game's check, executed through a small thunk that does the game's "mov rax,size;
 // cmp rcx,rax" before calling it and turns the following jae into 1 (keep) / 0 (re-create).
 int RtSceneKeepTestDecide(uint64_t need, uint64_t size)
@@ -560,5 +546,6 @@ rollback::RollbackOutcome RtSceneKeepTestRollback(uint8_t* checkAt, const uint8_
 {
     return PatchRtSceneSites(checkAt, checkPatch, callSites, timerPatch, stub, data, slots, liveExposed, ops);
 }
+#endif
 
 }  // namespace opf

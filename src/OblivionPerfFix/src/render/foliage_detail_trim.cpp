@@ -185,6 +185,7 @@ void FoliageDetailTrimOnGameThread()
     }
 }
 
+#ifdef OPF_SELFTEST
 void FoliageDetailTrimTestSetup(void* minCvar)
 {
     g_min = Var{kMinName};
@@ -208,5 +209,6 @@ bool FoliageDetailTrimNamesInGame()
         if (memcmp(p, kMinName, n) == 0) return true;
     return false;
 }
+#endif
 
 }  // namespace opf

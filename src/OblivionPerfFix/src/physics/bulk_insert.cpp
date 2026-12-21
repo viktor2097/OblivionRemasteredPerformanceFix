@@ -1,63 +1,9 @@
-// BulkIndexInsert ("equivalent" class): when one flush of the physics step files many new or moved collision
-// elements into a dirty-element tree, they are filed as one subtree that gets its final shape at the end of the flush.
-// PhysicsInternalFlushParallel (identical): a swap step's FlushInternal runs beside its FlushAsync.
-//
-// Where the time goes (Kvatch spot C, 2026-10-14, PhysicsFlushParallel, ParallelStaticBodies, PipelinedSceneAdd and DirtyTreeQuickInsert and the helper caches on): when a forest streams
-// in, every physics step files the bodies registered since the last step into the collision index
-// (FPBDRigidsEvolutionBase::FlushInternalAccelerationQueue, exe+0x1932160: 4,500-5,300 per step), and a step whose
-// background rebuild finished catches the rebuilt structures up with everything queued meanwhile (FlushAsync, 8-11k
-// changes, then FlushInternal). Each change is TAABBTree::UpdateElement (AABBTree.h), which files a new or moved element
-// into the bucket's dirty-element tree (a dynamic AABB tree, DirtyElementTree->InsertLeaf): a sibling search, a new leaf
-// and parent, and a walk to the root that refits bounds and tries a rotation at every level. The game thread waits for
-// that step in its tick groups: 51-58 ms over C's arrival, the worst frames 52-54 ms.
-//
-// BulkIndexInsert: while a flush pass runs (FlushInternal; FlushAsync's two passes, PhysicsFlushParallel), the dirty-tree inserts of that pass
-// skip the search and the walk: each new leaf is paired with the pass's subtree so far (the game's own InsertLeaf with its
-// sibling search answering "that node", so leaf, element, node and free-list bookkeeping are the game's), and the subtree
-// hangs under one node next to the tree's earlier root. At the end of the pass the subtree's internal nodes are re-linked
-// into a balanced tree over the same leaves (median split on the longest axis of the leaf centres), and its bounds are
-// set from the leaves. So:
-//  - The same elements with the same bounds, each in the same leaf node the game returned for it (the payload's
-//    DirtyPayloadIdx, which later updates and removals use, stays right); the same number of nodes and leaves as the
-//    game's inserts would allocate without leaf sharing; the free lists are the game's.
-//  - The tree is a valid tree with every element reachable at every moment, also inside the pass (the subtree is a chain
-//    until the end); nobody else reads these trees during the pass (the physics-thread structure is read by the step
-//    after the flush; the game-thread copy is handed over only after the swap).
-//  - Only the shape differs, which stock already varies from run to run (the background rebuild is polled with
-//    IsComplete, so which elements sit in the built tree or the dirty tree, and both shapes, depend on worker timing),
-//    and the next rebuild replaces the tree (built from the element cache, not from the dirty tree). Queries visit every
-//    element whose bounds intersect; the shape only changes their visiting order (ties between equal-distance hits, the
-//    order of unsorted overlap results and of broadphase pairs). Accepted as "equivalent" (same results, other internal order) on 2026-10-14.
-// Only passes with at least BulkIndexInsertMin changes (256) are batched; anything unexpected in a tree's subtree (a check
-// before every insert and before the re-link) leaves that tree to the game's path for the rest of the pass, still valid.
-//
-// PhysicsInternalFlushParallel: in a swap step, ComputeIntermediateSpatialAcceleration calls FlushAsync and then (cvar exe+0x8DC0490 == 1)
-// FlushInternal. FlushAsync writes the rebuilt structures (+0x2E0, +0x2E8), the element cache and its own queue;
-// FlushInternal writes the current structure (+0x2D8) and its own queue; both only read the particles. So FlushInternal
-// runs on a helper while FlushAsync runs, and the step's own call afterwards finds an empty queue (an empty flush writes
-// the same timestamp and resets nothing else). Identical results.
-//
-// PhysicsQueueShrinkOnce (identical contents): the game thread's catch-up of a new game-thread structure
-// (UpdateExternalAccelerationStructure_External, which tail-jumps into FlushExternalAccelerationQueue, exe+0x1931D50)
-// walks its pending-change queue backwards and removes every change the step has already consumed:
-// ExternalQueue.Remove(UniqueIdx) -> TArray::RemoveAtSwap with shrinking allowed (PBDRigidsEvolution.cpp 680). With
-// 0x48-byte entries, UE's shrink rule (DefaultCalculateSlackShrink: 16 KB or a third of the allocation unused, and more
-// than 64 free) reallocates and copies the whole queue every ~228 removals. At a wood arrival (Kvatch C, 2026-10-15) the
-// queue holds 9-11k changes and most are removed: ~45 reallocations of up to ~0.8 MB each, every one a fresh block
-// from Windows (page faults) and a full copy, 6 of the 9 game-thread samples of C's catch-ups. PhysicsQueueShrinkOnce lets the removals
-// keep the allocation during the catch-up and calls the game's own shrink (exe+0x15F2100) once at its end. The queue
-// holds the same changes in the same order with the same count at every moment (only its spare capacity differs while
-// the catch-up runs); afterwards the game's rule has been applied to the final count, as after its last removal in the
-// stock game. Nothing keeps a pointer into the queue across a removal (the loop re-reads the data pointer).
-// Found by shape: the removal's call (dec [r12+8]; mov rcx,r12; call shrink; mov rcx,[r12+10h]; ...), the shrink's
-// first instructions (0x48-byte entries, the 16 KB rule), and the call's function = the one the catch-up tail-jumps to
-// (unwind data). Rides on BulkIndexInsert's catch-up detour; installed at start-up, then live.
-//
-// Install (start-up only): DirtyTreeQuickInsert's three call sites (also when DirtyTreeQuickInsert is off; its greedy search keeps its own switch) and
-// an entry detour of FlushInternal (found through the step's swap: call FlushAsync; cmp [cvar],1; jne; call
-// FlushInternal); PhysicsFlushParallel's FlushAsync hook calls in here. Then both keys switch live.
+// BulkIndexInsert, PhysicsInternalFlushParallel & PhysicsQueueShrinkOnce:
+// Batches dirty AABB tree inserts into Morton-sorted balanced subtrees, runs FlushInternal beside FlushAsync, and defers ExternalQueue shrinking.
 #include "common.h"
+#include "detour.h"
 #include "rollback_safe.h"
+#include "util.h"
 
 #include <algorithm>
 #include <atomic>
@@ -161,24 +107,9 @@ bool g_installed = false;
 std::atomic<uint64_t> s_passes{0}, s_inserts{0}, s_rebuilt{0}, s_broken{0}, s_fallback{0}, s_maxLeaves{0}, s_buildUs{0}, s_maxBuildUs{0};
 std::atomic<uint64_t> s_par{0}, s_parOps{0}, s_parUs{0}, s_parWaitUs{0};
 
-LARGE_INTEGER Freq()
-{
-    static LARGE_INTEGER f = [] { LARGE_INTEGER x; QueryPerformanceFrequency(&x); return x; }();
-    return f;
-}
-uint64_t Ticks()
-{
-    LARGE_INTEGER c;
-    QueryPerformanceCounter(&c);
-    return static_cast<uint64_t>(c.QuadPart);
-}
-uint64_t TicksToUs(uint64_t t) { return QpcToMicroseconds(t, static_cast<uint64_t>(Freq().QuadPart)); }
-void AtomicMax(std::atomic<uint64_t>& a, uint64_t v)
-{
-    uint64_t cur = a.load(std::memory_order_relaxed);
-    while (v > cur && !a.compare_exchange_weak(cur, v, std::memory_order_relaxed)) {
-    }
-}
+inline uint64_t Ticks() { return util::NowTicks(); }
+inline uint64_t TicksToUs(uint64_t t) { return static_cast<uint64_t>(util::TicksToUs(t)); }
+inline void AtomicMax(std::atomic<uint64_t>& a, uint64_t v) { util::AtomicMax(a, v); }
 
 Batch* ThisBatch()
 {
@@ -418,9 +349,7 @@ HANDLE g_parGo = nullptr, g_parDone = nullptr, g_parThread = nullptr;
 uint8_t* g_parEvolution = nullptr;
 uint64_t g_parUs = 0;
 thread_local bool t_parRunning = false;
-thread_local uint64_t t_parStart = 0;
-thread_local uint64_t t_faStart = 0;
-constexpr int kParMinOps = 1024;  // 31b only where the overlap pays for the hand-off (streaming arrivals)
+constexpr int kParMinOps = 1024;
 
 void FiHook(uint8_t* evolution)
 {
@@ -543,24 +472,20 @@ DWORD WINAPI ParHelper(void*)
 bool PrepareDetour(uint8_t* fn, const uint8_t* prologue, size_t n, void* hook, uint8_t* slot)
 {
     if (memcmp(fn, prologue, n) != 0) return false;
-    const uint8_t jmpAbs[6] = {0xFF, 0x25, 0, 0, 0, 0};
-    uint8_t* const resume = fn + n;
-    memcpy(slot, prologue, n);
-    memcpy(slot + n, jmpAbs, sizeof jmpAbs);
-    memcpy(slot + n + sizeof jmpAbs, &resume, sizeof resume);
-    memcpy(slot + 32, jmpAbs, sizeof jmpAbs);
-    memcpy(slot + 32 + sizeof jmpAbs, &hook, sizeof hook);
+    x64::Emitter e(slot, 64);
+    e.raw(prologue, n);
+    e.jmpAbs(fn + n);
+    e.alignCC(32);
+    e.jmpAbs(hook);
     return true;
 }
-
 
 bool MakeDetourSite(uint8_t* fn, size_t n, uint8_t* slot, rollback::PatchSite* out)
 {
     const int64_t rel = (slot + 32) - (fn + 5);
-    if (rel != static_cast<int32_t>(rel) || n < 5 || n > 8) return false;
+    if (!util::FitsRel32(rel) || n < 5 || n > 8) return false;
     uint8_t jmp[8] = {0xE9, 0, 0, 0, 0, 0x90, 0x90, 0x90};
-    const int32_t rel32 = static_cast<int32_t>(rel);
-    memcpy(jmp + 1, &rel32, sizeof rel32);
+    util::WriteUnaligned<int32_t>(jmp + 1, static_cast<int32_t>(rel));
     *out = rollback::PatchSite::MakeCode(fn, jmp, n);
     return out->snapshotOk;
 }
@@ -571,7 +496,7 @@ bool Fail(const char* what)
     return false;
 }
 
-uint32_t Disp32(const uint8_t* p) { uint32_t v; memcpy(&v, p, 4); return v; }
+uint32_t Disp32(const uint8_t* p) { return util::ReadUnaligned<uint32_t>(p); }
 }  // namespace
 
 void BulkBatchBegin(int ops)
@@ -602,7 +527,6 @@ void BulkFlushAsyncBegin(uint8_t* evolution)
         s_parOps.fetch_add(static_cast<uint64_t>(*reinterpret_cast<const int32_t*>(evolution + g_fiNum)), std::memory_order_relaxed);
         g_parEvolution = evolution;
         t_parRunning = true;
-        t_parStart = Ticks();
         SetEvent(g_parGo);
     }
 }
@@ -657,12 +581,7 @@ bool InstallBulkIndexInsert(bool beforeGameCode)
     uint8_t* shrinkFn = nullptr;
     const char* shrinkWhy = "the game thread's catch-up not found";
     if (ext) shrinkCall = FindShrinkSite(game, ext, &shrinkFn, &shrinkWhy);
-    if (shrinkCall) {
-        const uint8_t jmpAbs[6] = {0xFF, 0x25, 0, 0, 0, 0};
-        void* const hook = reinterpret_cast<void*>(&ShrinkHook);
-        memcpy(g_region + 0x200, jmpAbs, sizeof jmpAbs);
-        memcpy(g_region + 0x200 + sizeof jmpAbs, &hook, sizeof hook);
-    }
+    if (shrinkCall) x64::Emitter(g_region + 0x200, 16).jmpAbs(reinterpret_cast<const void*>(&ShrinkHook));
     rollback::PatchSite fiSite{};
     if (!MakeDetourSite(fi, sizeof kFiPrologue, g_region, &fiSite)) {
         FreeOwnCode(g_region);
@@ -762,6 +681,7 @@ void LogBulkIndexInsertStats()
             parUs / 1000.0, parWait / 1000.0);
 }
 
+#ifdef OPF_SELFTEST
 BulkTestStats BulkIndexInsertTestStats()
 {
     return BulkTestStats{s_passes.load(), s_inserts.load(), s_rebuilt.load(), s_broken.load(), s_fallback.load()};
@@ -805,5 +725,6 @@ void BulkShrinkTestSetup(void* fakeExtOriginal, void* fakeShrink, bool on)
     g_shrinkOn = on;
 }
 void BulkTestCatchUp(uint8_t* evolution, void** structure, uint8_t* queue) { ExtHook(evolution, structure, queue); }
+#endif
 
 }  // namespace opf

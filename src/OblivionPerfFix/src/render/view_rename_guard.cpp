@@ -70,6 +70,7 @@
 //    counter = view+0x88 (CounterResource), call [device vtable+0x98] (CreateUnorderedAccessView). A view whose slot 2
 //    is this function and whose +0x88 is set is a counter UAV.
 #include "common.h"
+#include "render_common.h"
 #include "rollback_safe.h"
 
 #include <atomic>
@@ -258,50 +259,42 @@ bool Fail(const char* why)
     return false;
 }
 
-uint8_t* RipTarget(uint8_t* insn, size_t dispOffset, size_t length)
-{
-    int32_t disp;
-    memcpy(&disp, insn + dispOffset, sizeof disp);
-    return insn + length + disp;
-}
-
 }  // namespace
 
 bool FindViewRenameGuard()
 {
     if (g.found) return true;
     const GameModule& game = Game();
-    const auto create = FindAll(game.text, ParsePattern(kCreateViewPattern));
-    if (create.size() != 1) return Fail("FD3D12View::CreateView not found exactly once");
-    uint8_t* const cv = create[0];
+    uint8_t* const cv = pat::FindUnique(game.text, kCreateViewPattern);
+    if (!cv) return Fail("FD3D12View::CreateView not found exactly once");
     if (!MatchesAt(cv + kCreateViewInfoCopy, ParsePattern(kCreateViewInfoCopyPattern)) ||
         !MatchesAt(cv + kCreateViewUpdateDescriptor, ParsePattern(kUpdateDescriptorPattern)))
         return Fail("FD3D12View::CreateView's body differs");
-    const auto loop = FindAll(game.text, ParsePattern(kMovedLoopPattern));
-    if (loop.size() != 1) return Fail("OnAllocationMoved's rename loop not found exactly once");
+    uint8_t* const loopHit = pat::FindUnique(game.text, kMovedLoopPattern);
+    if (!loopHit) return Fail("OnAllocationMoved's rename loop not found exactly once");
     uint8_t* moved = nullptr;
     const Pattern start = ParsePattern(kMovedStartPattern);
-    for (uint8_t* p = loop[0] - 1; p > loop[0] - 0x400 && p >= game.text.begin; --p) {
+    for (uint8_t* p = loopHit - 1; p > loopHit - 0x400 && p >= game.text.begin; --p) {
         if (!MatchesAt(p, start)) continue;
         if (moved) return Fail("OnAllocationMoved's start ambiguous");
         moved = p;
     }
     if (!moved) return Fail("OnAllocationMoved's start not found");
-    const auto store = FindAll(Section{moved, loop[0]}, ParsePattern(kMovedStoreResourcePattern));
-    if (store.size() != 1) return Fail("OnAllocationMoved's store of the new resource not found");
+    if (!pat::FindUnique(Section{moved, loopHit}, kMovedStoreResourcePattern))
+        return Fail("OnAllocationMoved's store of the new resource not found");
     // Both lock calls must go through the game's EnterCriticalSection import.
     void** enter = FindImportSlot(game.base, "KERNEL32.dll", "EnterCriticalSection");
     if (!enter || RipTarget(cv + kCreateViewEnterCall, 2, 6) != reinterpret_cast<uint8_t*>(enter) ||
-        RipTarget(loop[0] + kMovedLoopEnterCall, 2, 6) != reinterpret_cast<uint8_t*>(enter))
+        RipTarget(loopHit + kMovedLoopEnterCall, 2, 6) != reinterpret_cast<uint8_t*>(enter))
         return Fail("the listener lock is not an EnterCriticalSection call");
-    const auto uavUpdate = FindAll(game.text, ParsePattern(kUavUpdateDescriptorPattern));
-    if (uavUpdate.size() != 1) return Fail("FD3D12UnorderedAccessView::UpdateDescriptor not found exactly once");
+    uint8_t* const uavUpdate = pat::FindUnique(game.text, kUavUpdateDescriptorPattern);
+    if (!uavUpdate) return Fail("FD3D12UnorderedAccessView::UpdateDescriptor not found exactly once");
     if (memcmp(cv, kCreateViewPrologue, sizeof kCreateViewPrologue) != 0 ||
         memcmp(moved, kMovedPrologue, sizeof kMovedPrologue) != 0)
         return Fail("prologue differs");
     g.createView = cv;
     g.moved = moved;
-    g.uavUpdateDescriptor = uavUpdate[0];
+    g.uavUpdateDescriptor = uavUpdate;
     g.found = true;
     return true;
 }
@@ -317,32 +310,20 @@ bool InstallViewRenameGuard(int mode)
     const GameModule& game = Game();
     uint8_t* const region = AllocNearGame(0x1000);
     if (!region) return Fail("no free memory near the game's code");
-    auto jumpTo = [](uint8_t* from, uint8_t* to, uint8_t (&out)[5]) {
-        const int64_t rel = to - (from + 5);
-        if (rel != static_cast<int32_t>(rel)) return false;
-        const int32_t rel32 = static_cast<int32_t>(rel);
-        out[0] = 0xE9;
-        memcpy(out + 1, &rel32, sizeof rel32);
-        return true;
-    };
-    uint8_t jmpCreate[5], jmpMoved[5];
-    if (!jumpTo(g.createView, region + 0x20, jmpCreate) || !jumpTo(g.moved, region + 0x60, jmpMoved)) {
+    uint8_t jmpCreate[5]{}, jmpMoved[5]{};
+    if (!render::BuildRelJmpBytes(g.createView, 5, region + 0x20, jmpCreate) ||
+        !render::BuildRelJmpBytes(g.moved, 5, region + 0x60, jmpMoved)) {
         FreeOwnCode(region);
         return Fail("the hook is out of reach");
     }
     // region: [0x00] CreateView trampoline, [0x20] stub -> CreateViewHook, [0x40] OnAllocationMoved trampoline,
     // [0x60] stub -> MovedHook
-    const uint8_t jmpAbs[6] = {0xFF, 0x25, 0, 0, 0, 0};
-    auto emitJump = [&](uint8_t* at, const void* to) {
-        memcpy(at, jmpAbs, sizeof jmpAbs);
-        memcpy(at + sizeof jmpAbs, &to, sizeof to);
-    };
     memcpy(region, kCreateViewPrologue, sizeof kCreateViewPrologue);
-    emitJump(region + sizeof kCreateViewPrologue, g.createView + sizeof kCreateViewPrologue);
-    emitJump(region + 0x20, reinterpret_cast<const void*>(&CreateViewHook));
+    render::WriteJmpAbs(region + sizeof kCreateViewPrologue, g.createView + sizeof kCreateViewPrologue);
+    render::WriteJmpAbs(region + 0x20, reinterpret_cast<const void*>(&CreateViewHook));
     memcpy(region + 0x40, kMovedPrologue, sizeof kMovedPrologue);
-    emitJump(region + 0x40 + sizeof kMovedPrologue, g.moved + sizeof kMovedPrologue);
-    emitJump(region + 0x60, reinterpret_cast<const void*>(&MovedHook));
+    render::WriteJmpAbs(region + 0x40 + sizeof kMovedPrologue, g.moved + sizeof kMovedPrologue);
+    render::WriteJmpAbs(region + 0x60, reinterpret_cast<const void*>(&MovedHook));
     if (!rollback::SealExecMemoryOrFree(region, 0x1000, "view", {}, nullptr, region, 0x80))
         return Fail("cannot make the stubs executable");
     const CreateViewFn prevCreateView = g_origCreateView;
@@ -392,6 +373,7 @@ void LogViewRenameGuardStats()
         static_cast<unsigned long long>(g_overflow.load()));
 }
 
+#ifdef OPF_SELFTEST
 bool ViewRenameGuardInfo(ViewRenameGuardInfoData* out)
 {
     if (!g.found || !out) return false;
@@ -412,5 +394,6 @@ void ViewRenameGuardTestSetOriginals(void* createView, void* onAllocationMoved)
     g_origCreateView = reinterpret_cast<CreateViewFn>(createView);
     g_origMoved = reinterpret_cast<MovedFn>(onAllocationMoved);
 }
+#endif
 
 }  // namespace opf

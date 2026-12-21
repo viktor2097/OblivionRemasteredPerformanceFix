@@ -50,7 +50,9 @@
 // the overlap list offset read from BeginComponentOverlap); the entry's first 6 bytes go to a trampoline, the entry jumps
 // to the hook, the call goes to the deferral. Any mismatch: not installed, one log line.
 #include "common.h"
+#include "detour.h"
 #include "rollback_safe.h"
+#include "util.h"
 
 #include <atomic>
 #include <cstring>
@@ -86,7 +88,9 @@ using AdoptFn = uint64_t (*)(uint64_t, uint64_t, uint64_t, uint64_t, uint64_t, u
                              uint64_t, uint64_t, uint64_t, uint64_t, uint64_t, uint64_t);
 
 AdoptFn g_adopt = nullptr;            // trampoline: the adoption's first instructions, then a jump back
+#ifdef OPF_SELFTEST
 const uint8_t* g_tramp = nullptr;     // the trampoline (kept for the self-test when g_adopt is replaced by a fake)
+#endif
 FlowOverlapsUpdateFn g_update = nullptr;  // UpdateOverlaps
 uint32_t g_overlapList = 0;           // UPrimitiveComponent::OverlappingComponents (TArray: data, Num at +8)
 std::atomic<int> g_mode{0};           // the ini's value (0 the game's way, 1 once at the end)
@@ -215,8 +219,7 @@ bool Discover(const GameModule& game, FlowOverlapsDiscovery* d, const char** why
     d->changes = static_cast<int>(changed.size());
     d->begins = static_cast<int>(begin.size());
     if (adopt.size() != 1 || changed.size() != 1 || begin.size() != 1) { *why = "code not recognised (pattern count)"; return false; }
-    uint32_t off = 0;
-    memcpy(&off, begin[0] + kOverlapListDisp, 4);
+    const uint32_t off = util::ReadUnaligned<uint32_t>(begin[0] + kOverlapListDisp);
     if (off < 0x100 || off > 0x1000) { *why = "overlap list offset unexpected"; return false; }
     uint8_t* const site = changed[0] + kUpdateCall;
     uint8_t* const update = RipTarget(site, 1, 5);
@@ -241,45 +244,32 @@ bool CommitFlowOverlaps(const FlowOverlapsDiscovery& d, const char** why,
         return false;
     }
     const auto freeFn = ops.freeCode ? ops.freeCode : &FreeOwnCode;
-    const auto rel = [](const uint8_t* from, const uint8_t* to, int32_t* out) {
-        const int64_t v = to - (from + 5);
-        if (v != static_cast<int32_t>(v)) return false;
-        *out = static_cast<int32_t>(v);
-        return true;
-    };
-    int32_t r1 = 0, r2 = 0;
-    if (!rel(d.site, mem + 64, &r1) || !rel(d.adopt, mem + 32, &r2)) {
+    if (!util::FitsRel32(d.site + 5, mem + 64) || !util::FitsRel32(d.adopt + 5, mem + 32)) {
         (void)freeFn(mem);
         if (why) *why = "out of reach";
         return false;
     }
     // mem+0: trampoline (the adoption's first 6 bytes, jmp [rip] back); +32: jump to AdoptHook; +64: jump to
     // SettingsChangedUpdate (the patched call's target)
-    const uint8_t jmpAbs[6] = {0xFF, 0x25, 0, 0, 0, 0};
-    uint8_t* const resume = d.adopt + kAdoptEntry;
-    memcpy(mem, d.adopt, kAdoptEntry);
-    memcpy(mem + kAdoptEntry, jmpAbs, 6);
-    memcpy(mem + kAdoptEntry + 6, &resume, 8);
-    const void* const h1 = reinterpret_cast<void*>(&AdoptHook);
-    const void* const h2 = reinterpret_cast<void*>(&SettingsChangedUpdate);
-    memcpy(mem + 32, jmpAbs, 6);
-    memcpy(mem + 32 + 6, &h1, 8);
-    memcpy(mem + 64, jmpAbs, 6);
-    memcpy(mem + 64 + 6, &h2, 8);
+    x64::Emitter(mem, 32).bytes(d.adopt, kAdoptEntry).jmpAbs(d.adopt + kAdoptEntry);
+    x64::Emitter(mem + 32, 32).jmpAbs(reinterpret_cast<void*>(&AdoptHook));
+    x64::Emitter(mem + 64, 32).jmpAbs(reinterpret_cast<void*>(&SettingsChangedUpdate));
     if (!rollback::SealExecMemoryOrFree(mem, 128, "flowoverlaps", ops)) {
         if (why) *why = "could not make the stubs executable";
         return false;
     }
     // Publish trampolines and original targets before exposing either site.
     g_adopt = reinterpret_cast<AdoptFn>(mem);
+#ifdef OPF_SELFTEST
     g_tramp = mem;
+#endif
     g_update = reinterpret_cast<FlowOverlapsUpdateFn>(d.update);
     g_overlapList = d.overlapList;
     // Site 0: the call site (does nothing different while no adoption batches); Site 1: the adoption's 6-byte entry jump.
     uint8_t call[5] = {0xE8};
-    memcpy(call + 1, &r1, 4);
+    util::WriteUnaligned<int32_t>(call + 1, static_cast<int32_t>((mem + 64) - (d.site + 5)));
     uint8_t jmp[6] = {0xE9, 0, 0, 0, 0, 0x90};
-    memcpy(jmp + 1, &r2, 4);
+    util::WriteUnaligned<int32_t>(jmp + 1, static_cast<int32_t>((mem + 32) - (d.adopt + 5)));
     const rollback::PatchSite sites[2] = {
         rollback::PatchSite::MakeCode(d.site, call, sizeof call),
         rollback::PatchSite::MakeCode(d.adopt, jmp, kAdoptEntry),
@@ -290,7 +280,9 @@ bool CommitFlowOverlaps(const FlowOverlapsDiscovery& d, const char** why,
     if (!ro.applied) {
         if (ro.canClearOriginals) {
             g_adopt = nullptr;
+#ifdef OPF_SELFTEST
             g_tramp = nullptr;
+#endif
             g_update = nullptr;
             g_overlapList = 0;
         }
@@ -312,6 +304,7 @@ bool Install(const GameModule& game, const char** why)
 
 }  // namespace
 
+#ifdef OPF_SELFTEST
 bool FlowOverlapsDiscover(const GameModule& game, FlowOverlapsDiscovery* out)
 {
     const char* why = "";
@@ -573,6 +566,7 @@ const char* FlowOverlapsOnceTestRollback()
     restoreGlobals();
     return fail;
 }
+#endif
 
 void SetFlowOverlapsOnce(int mode) { g_mode.store(mode == 1 ? 1 : 0, std::memory_order_relaxed); }
 

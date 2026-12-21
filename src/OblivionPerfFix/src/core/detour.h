@@ -105,6 +105,9 @@ public:
         return *this;
     }
 
+    Emitter& raw(const void* src, size_t n) noexcept { return bytes(src, n); }
+    Emitter& raw(std::initializer_list<uint8_t> list) noexcept { return bytes(list); }
+
     Emitter& nopPad(size_t n) noexcept
     {
         if (reserve(n)) {
@@ -150,6 +153,8 @@ public:
         pos_ += 14;
         return *this;
     }
+
+    Emitter& JmpAbs(const void* target) noexcept { return jmpAbs(target); }
 
     // FF 15 02 00 00 00 EB 08 <imm64> (16 bytes, zero register clobber)
     Emitter& callAbs(const void* target) noexcept

@@ -45,6 +45,7 @@
 //
 // Ini [Fixes] MapCaptureAnimWakeFix: 0 = off (nothing installed), 1 = on; installed at start-up if on, then live.
 #include "common.h"
+#include "menu_ue_common.h"
 #include "rollback_safe.h"
 
 #include <intrin.h>
@@ -110,10 +111,8 @@ using LrtFn = void (*)(void* sceneInfo, float time, bool onScreen);
 using CaptureFn = void (*)(uint8_t* component);
 using DeferredFn = void (*)(void* cmd, void* renderer, void* target, void* targetTexture, const void* eventName,
                             const void* copyInfo, bool mips, const void* mipsParams, bool clear, bool ortho);
-struct NameId {
-    uint32_t index = 0, number = 0;
-};
-using FNameFn = NameId* (*)(NameId* out, const wchar_t* name, int findType);
+using NameId = ue::NameId;
+using FNameFn = menu_ue::FNameCtorFn;
 
 struct State {
     MapCaptureAnimSites s;
@@ -133,21 +132,32 @@ std::atomic<uint64_t> g_ring[kTimes];  // (ms << 32) | float bits; 0 = empty
 std::atomic<uint32_t> g_ringNext{0};
 std::atomic<uint64_t> g_noted{0}, g_renders{0}, g_bracketed{0}, g_other{0};
 uint64_t g_logged = 0;
+#ifdef OPF_SELFTEST
 bool g_testing = false;
 uint64_t g_testMs = 0;
 int g_testFreeze = 1;  // self-test: 0/1 = no menu freeze / a menu freeze
+#endif
 bool g_freezeFound = false;
 std::atomic<uint64_t> g_outside{0};  // named-component captures with no menu freeze (stamped as stock)
 
 // A menu holds the game frozen (the freeze subsystem's named freezes; the map, inventory, dialogue...). Game thread.
 bool MenuFrozen()
 {
+#ifdef OPF_SELFTEST
     if (g_testing) return g_testFreeze != 0;
+#endif
     int32_t named = 0, mode = 0;
     return g_freezeFound && ReadMenuFreeze(&named, &mode) && named != 0;
 }
 
-uint64_t NowMs() { return g_testing ? g_testMs : GetTickCount64(); }
+uint64_t NowMs()
+{
+#ifdef OPF_SELFTEST
+    return g_testing ? g_testMs : GetTickCount64();
+#else
+    return GetTickCount64();
+#endif
+}
 
 // ---- the game thread: CaptureScene ----
 // Looks the names up (FNAME_Find: none until a name exists), again at most once a second while one is missing
@@ -186,8 +196,7 @@ void Note(uint8_t* comp, const void* ret)
 {
     if (!comp) return;
     if (!LocalMapComponent(comp, ret)) {
-        if (g_other.fetch_add(1, std::memory_order_relaxed) < 4 && !g_testing) {
-        }
+        g_other.fetch_add(1, std::memory_order_relaxed);
         return;
     }
     uint8_t* const world = *reinterpret_cast<uint8_t* const*>(comp + g.s.worldOff);
@@ -274,12 +283,7 @@ size_t BuildLrtStub(uint8_t* p, const uint8_t* fn, StubData* data)
     return static_cast<size_t>(p - s);
 }
 
-void AbsJmp(uint8_t* p, const void* target)
-{
-    const uint8_t jmp[6] = {0xFF, 0x25, 0, 0, 0, 0};  // jmp [rip+0]; the 8-byte target follows
-    memcpy(p, jmp, 6);
-    memcpy(p + 6, &target, 8);
-}
+void AbsJmp(uint8_t* p, const void* target) { x64::Emitter(p, 14).jmpAbs(target); }
 
 bool Fail(const char* why)
 {
@@ -478,6 +482,7 @@ void LogMapCaptureAnimStats()
         static_cast<unsigned long long>(skipped));
 }
 
+#ifdef OPF_SELFTEST
 // ---- self-tests (nothing installed) ----
 namespace {
 uint8_t g_fakeComp[0x400];
@@ -905,5 +910,6 @@ const char* MapCaptureAnimTestRollback()
     g = savedState;
     return fail;
 }
+#endif
 
 }  // namespace opf

@@ -20,13 +20,11 @@
 // runs as before. Entries of live actors are never touched, so traps hit, hurt and push exactly as in the game.
 // What it cannot see: the freed block already reused by another actor before the next physics step; the stock game
 // would call the trap on that actor too.
-#include "common.h"
-#include "rollback_safe.h"
+#include "guard_common.h"
 
 #include <algorithm>
 #include <atomic>
 #include <cstdio>
-#include <string>
 
 namespace opf {
 namespace {
@@ -92,31 +90,14 @@ std::atomic<uintptr_t> g_actorVtables[kCache];
 std::atomic<uintptr_t> g_otherVtables[kCache];
 
 uint32_t Disp8(const uint8_t* at) { return *at; }
-uint32_t Disp32(const uint8_t* at) { return *reinterpret_cast<const uint32_t*>(at); }
-
-// ---- RTTI (MSVC x64: every pointer is an image-relative 32-bit offset) ----
-struct Col {        // _RTTICompleteObjectLocator, at vtable[-1]
-    uint32_t signature, offset, cdOffset, typeDescriptor, hierarchy, self;
-};
-struct Hierarchy {  // _RTTIClassHierarchyDescriptor
-    uint32_t signature, attributes, numBases, baseArray;
-};
-
-const Col* ColOf(const GameModule& game, const void* const* vtable)
-{
-    if (!game.rdata.Contains(vtable - 1) || !game.rdata.Contains(vtable)) return nullptr;
-    const auto* col = static_cast<const Col*>(vtable[-1]);
-    if (!game.rdata.Contains(col) || !game.rdata.Contains(reinterpret_cast<const uint8_t*>(col) + sizeof(Col) - 1)) return nullptr;
-    if (col->signature != 1 || game.base + col->self != reinterpret_cast<const uint8_t*>(col)) return nullptr;
-    return col;
-}
+uint32_t Disp32(const uint8_t* at) { return util::ReadUnaligned<uint32_t>(at); }
 
 // The class of this vtable (a complete object's vtable: COL offset 0) has `type` among its bases (or is it).
 bool DerivesFrom(const GameModule& game, const void* const* vtable, const uint8_t* type)
 {
-    const Col* col = ColOf(game, vtable);
+    const guard::RttiCol* col = guard::RttiColOf(game, vtable);
     if (!col || col->offset != 0) return false;
-    const auto* h = reinterpret_cast<const Hierarchy*>(game.base + col->hierarchy);
+    const auto* h = reinterpret_cast<const guard::RttiHierarchy*>(game.base + col->hierarchy);
     if (!game.rdata.Contains(h) || h->numBases == 0 || h->numBases > 256) return false;
     const auto* bases = reinterpret_cast<const uint32_t*>(game.base + h->baseArray);
     if (!game.rdata.Contains(bases) || !game.rdata.Contains(bases + h->numBases - 1)) return false;
@@ -128,19 +109,9 @@ bool DerivesFrom(const GameModule& game, const void* const* vtable, const uint8_
     return false;
 }
 
-// The type descriptor whose name is `mangled` (".?AVActor@@"): name at +0x10, in .data.
 const uint8_t* FindTypeDescriptor(const GameModule& game, const char* mangled)
 {
-    std::string pattern;
-    for (const char* c = mangled;; ++c) {
-        char hex[4];
-        sprintf_s(hex, "%02X ", static_cast<unsigned char>(*c));
-        pattern += hex;
-        if (!*c) break;
-    }
-    const auto hits = FindAll(game.data, ParsePattern(pattern));
-    if (hits.size() != 1 || hits[0] - 0x10 < game.data.begin) return nullptr;
-    return hits[0] - 0x10;
+    return guard::FindRttiTypeDescriptor(game, mangled);
 }
 
 bool IsActorVtable(uintptr_t vt)
@@ -273,7 +244,7 @@ bool ApplyTrapTargetGuard()
         // Walk back to the vtable's start (the slot before it holds the complete object locator).
         for (int i = 1; i <= 64 && !named; ++i) {
             void* const* vt = slot - i + 1;
-            const Col* col = ColOf(game, vt);
+            const guard::RttiCol* col = guard::RttiColOf(game, vt);
             if (col) named = col->offset == 0 && game.base + col->typeDescriptor == listenerType;
             if (col || !game.text.Contains(slot[-i])) break;  // a COL ends the walk; so does anything that is not code
         }
@@ -319,6 +290,7 @@ void LogTrapTargetGuardStats()
     g_removedLogged = n;
 }
 
+#ifdef OPF_SELFTEST
 bool TrapTargetGuardInfo(TrapGuardInfo* out)
 {
     if (!g_slot) return false;
@@ -349,5 +321,6 @@ bool TrapTargetGuardTestIsActor(const void* object)
     uintptr_t vt = 0;
     return object && ReadFirst(object, &vt) && IsActorVtable(vt);
 }
+#endif  // OPF_SELFTEST
 
 }  // namespace opf

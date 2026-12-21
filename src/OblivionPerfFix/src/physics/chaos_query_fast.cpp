@@ -1,21 +1,9 @@
-// ChaosQueryFast:
-// Lock-free, thread-safe SIMD (runtime AVX2 + SSE2 fallback) fast-path for Chaos::TAABBTree::OverlapFast
-// (exe+0x191A560 + inline TAABBTreeLeafArray::OverlapFast exe+0x1914000), Chaos::TAABBTree::Sweep
-// (exe+0x1916370), and Chaos::TAABBTree::Raycast (exe+0x191B710).
-//
-// v3 upgrades:
-//  1. Hoisted inline PreFilter (exe+0x16C1690 body verified at install time): resolves visitor, vtable,
-//     trivial ShouldIgnore (xor al,al; ret), and GetQueryFilterData/GetSimFilterData ONCE per query instead
-//     of 3 virtual calls + a 56-byte stack copy on every single leaf element! Also removes vzeroupper/YMM
-//     spills around leaf checks and runs Sweep slab-first when ShouldIgnore is trivial (zero side effects).
-//  2. Zero __chkstk stack probes: uses a compact 128-entry local stack (< 2.5 KiB, fits in L1D without touching
-//     Windows' 4 KiB guard page) with seamless thread-local spill up to 1024 entries on pathological trees.
-//  3. Leaf element lookahead prefetch (_mm_prefetch e + 2*kElemSize) to hide L3/DRAM misses on leaf bounds.
-//
-// Exact equivalence:
-//  - Works on every x86-64 CPU (runtime CPUID AVX2/OSXSAVE check with SSE2 fallback) and every GPU vendor.
-//  - Bit-exact match to stock Overlap, Sweep, Raycast, and PreFilter (verified offline + live).
+// ChaosQueryFast: lock-free, thread-safe SIMD (runtime AVX2 + SSE2 fallback) fast-path for
+// Chaos::TAABBTree::{OverlapFast,Sweep,Raycast} with hoisted inline PreFilter, compact local stack
+// (128 entries, zero __chkstk; TLS spill to 1024), and leaf lookahead prefetch. Bit-exact to stock.
 #include "common.h"
+#include "util.h"
+#include "detour.h"
 #include "../core/rollback_safe.h"
 
 #include <atomic>
@@ -152,10 +140,10 @@ bool VerifyPreFilterBody(const uint8_t* pf, const uint8_t* textEnd)
            memcmp(pf + 0xB2, kSTest2, sizeof(kSTest2)) == 0;
 }
 
-inline uint32_t U32(const uint8_t* p) { uint32_t v; memcpy(&v, p, 4); return v; }
-inline int32_t I32(const uint8_t* p) { int32_t v; memcpy(&v, p, 4); return v; }
-inline const uint8_t* Ptr(const uint8_t* p) { const uint8_t* v; memcpy(&v, p, 8); return v; }
-inline double F64(const uint8_t* p) { double v; memcpy(&v, p, 8); return v; }
+inline uint32_t U32(const uint8_t* p) { return util::ReadUnaligned<uint32_t>(p); }
+inline int32_t I32(const uint8_t* p) { return util::ReadUnaligned<int32_t>(p); }
+inline const uint8_t* Ptr(const uint8_t* p) { return util::ReadUnaligned<const uint8_t*>(p); }
+inline double F64(const uint8_t* p) { return util::ReadUnaligned<double>(p); }
 inline __m256d LoadVec3Avx2(const double* p)
 {
     const __m128d xy = _mm_loadu_pd(p);
@@ -1151,19 +1139,17 @@ bool FastRaycast(void* selfRaw, const double* start, void* queryData, void* a3, 
 
 uint8_t* Stub(uint8_t* at, void* target)
 {
-    const uint8_t jmpAbs[6] = {0xFF, 0x25, 0, 0, 0, 0};
-    memcpy(at, jmpAbs, sizeof jmpAbs);
-    memcpy(at + sizeof jmpAbs, &target, sizeof target);
+    x64::Emitter e(at, 16);
+    e.JmpAbs(target);
     return at;
 }
 
 bool RelCall(const uint8_t* site, const uint8_t* to, uint8_t out[5])
 {
     const int64_t r = to - (site + 5);
-    if (r != static_cast<int32_t>(r)) return false;
-    const int32_t r32 = static_cast<int32_t>(r);
+    if (!util::FitsRel32(r)) return false;
     out[0] = 0xE8;
-    memcpy(out + 1, &r32, 4);
+    util::WriteUnaligned<int32_t>(out + 1, static_cast<int32_t>(r));
     return true;
 }
 

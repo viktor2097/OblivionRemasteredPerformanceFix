@@ -25,8 +25,7 @@
 // Lab build: each time the guard finds a kept slot (modes 1 and 2) it also writes a small minidump
 // (%TEMP%\OblivionPerfFix-crash\OblivionPerfFix-guard-<time>.dmp; stacks, the memory they point to, the object, its slot,
 // class and outer), at most 3 per game; the public build only logs.
-#include "common.h"
-#include "rollback_safe.h"
+#include "guard_common.h"
 
 #include <intrin.h>
 
@@ -250,10 +249,7 @@ bool ApplyObjectReplaceGuard()
     }
     // jump: jmp [rip+0]; dq ReplaceDestroy (no stack change: ReplaceDestroy returns straight to the game)
     memset(stub, 0xCC, 64);
-    const uint8_t jmp[6] = {0xFF, 0x25, 0, 0, 0, 0};
-    memcpy(stub, jmp, sizeof jmp);
-    void* const fn = reinterpret_cast<void*>(&ReplaceDestroy);
-    memcpy(stub + 6, &fn, 8);
+    x64::Emitter(stub, 64).jmpAbs(reinterpret_cast<void*>(&ReplaceDestroy));
     if (!rollback::SealExecMemoryOrFree(stub, 64, "replace")) return Fail("could not make the jump executable");
     uint8_t patch[8] = {0x48, 0x8B, 0xCF, 0xE8, 0, 0, 0, 0};
     const int32_t rel32 = static_cast<int32_t>(rel);
@@ -305,6 +301,7 @@ uint8_t* FindObjectArrayFromDtor()
     return dtors.size() == 1 ? RipTarget(dtors[0] + kDtorArray, 3, 7) : nullptr;
 }
 
+#ifdef OPF_SELFTEST
 bool ObjectReplaceGuardInfo(ObjectReplaceGuardInfoOut* out)
 {
     if (!g_site) return false;
@@ -334,6 +331,7 @@ void ObjectReplaceGuardTestArray(uint8_t* fakeArray)
     g_array = fakeArray;
     g_detailLines = 0;
 }
+#endif  // OPF_SELFTEST
 
 
 

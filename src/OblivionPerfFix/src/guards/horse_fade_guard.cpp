@@ -22,13 +22,11 @@
 // Review changes (ours, 2026-11-29): the guard assumes references are destroyed on the camera's thread (the
 // OblivionThread; every path found does so). A clear made on any other thread is counted and logged, so a report would
 // show it; the check runs only when the destroyed reference is the remembered horse.
-#include "common.h"
-#include "rollback_safe.h"
+#include "guard_common.h"
 
 #include <atomic>
 #include <cstdio>
 #include <cstring>
-#include <string>
 
 namespace opf {
 namespace {
@@ -73,53 +71,21 @@ uint8_t* g_mem = nullptr;
 std::atomic<bool> g_enabled{true};
 std::atomic<uint64_t> g_cleared{0}, g_offOt{0};
 uint64_t g_clearedLogged = 0, g_offOtLogged = 0;
+#ifdef OPF_SELFTEST
 std::atomic<int> g_testOt{0};    // self-test: 1 = the calling thread counts as the OblivionThread, 2 = it does not
-thread_local int t_ot = -1;      // -1 not checked yet, 1 = the thread the game names "OblivionThread", 0 = any other
+#endif
 
 // The thread the game names "OblivionThread" (SetThreadDescription), as RiderBindGuard tells it apart.
 bool OnOblivionThread()
 {
+#ifdef OPF_SELFTEST
     if (const int t = g_testOt.load(std::memory_order_relaxed)) return t == 1;
-    if (t_ot >= 0) return t_ot == 1;
-    using DescFn = HRESULT(WINAPI*)(HANDLE, PWSTR*);
-    static const auto desc = reinterpret_cast<DescFn>(GetProcAddress(GetModuleHandleW(L"kernel32.dll"), "GetThreadDescription"));
-    PWSTR name = nullptr;
-    int ot = 0;
-    if (desc && SUCCEEDED(desc(GetCurrentThread(), &name)) && name) {
-        ot = wcscmp(name, L"OblivionThread") == 0 ? 1 : 0;
-        LocalFree(name);
-    }
-    t_ot = ot;
-    return ot == 1;
+#endif
+    return guard::IsOblivionThread();
 }
 
-// ---- RTTI (MSVC x64: image-relative 32-bit offsets) ----
-struct Col {  // _RTTICompleteObjectLocator, at vtable[-1]
-    uint32_t signature, offset, cdOffset, typeDescriptor, hierarchy, self;
-};
-
-const uint8_t* TypeOf(const GameModule& game, const void* const* vtable)
-{
-    if (!game.rdata.Contains(vtable - 1) || !game.rdata.Contains(vtable)) return nullptr;
-    const auto* col = static_cast<const Col*>(vtable[-1]);
-    if (!game.rdata.Contains(col) || !game.rdata.Contains(reinterpret_cast<const uint8_t*>(col) + sizeof(Col) - 1)) return nullptr;
-    if (col->signature != 1 || col->offset != 0 || game.base + col->self != reinterpret_cast<const uint8_t*>(col)) return nullptr;
-    return game.base + col->typeDescriptor;
-}
-
-// The type descriptor whose name is `mangled` (".?AVTESObjectREFR@@"): name at +0x10, in .data.
-const uint8_t* FindTypeDescriptor(const GameModule& game, const char* mangled)
-{
-    std::string pattern;
-    for (const char* c = mangled;; ++c) {
-        char hex[4];
-        sprintf_s(hex, "%02X ", static_cast<unsigned char>(*c));
-        pattern += hex;
-        if (!*c) break;
-    }
-    const auto hits = FindAll(game.data, ParsePattern(pattern));
-    return hits.size() == 1 ? hits[0] - 0x10 : nullptr;
-}
+const uint8_t* TypeOf(const GameModule& game, const void* const* vtable) { return guard::RttiTypeOf(game, vtable); }
+const uint8_t* FindTypeDescriptor(const GameModule& game, const char* mangled) { return guard::FindRttiTypeDescriptor(game, mangled); }
 
 void* DtorHook(void* ref, void* a2, void* a3, void* a4)
 {
@@ -176,16 +142,10 @@ bool CommitHorseFadeGuard(const HorseFadeGuardInfo& d, bool liveExposed, const c
         *why = "stub out of reach";
         return false;
     }
-    // mem+0: trampoline (the destructor's first 5 bytes, jmp [rip] back); +32: jmp [rip] to DtorHook
-    const uint8_t jmpAbs[6] = {0xFF, 0x25, 0, 0, 0, 0};
-    uint8_t* const resume = d.dtor + kDtorEntry;
-    const void* const hook = reinterpret_cast<void*>(&DtorHook);
-    memcpy(mem, d.dtor, kDtorEntry);
-    memcpy(mem + kDtorEntry, jmpAbs, 6);
-    memcpy(mem + kDtorEntry + 6, &resume, 8);
-    memcpy(mem + 32, jmpAbs, 6);
-    memcpy(mem + 32 + 6, &hook, 8);
-    if (!rollback::SealExecMemoryOrFree(mem, 64, "horsefade", ops)) {
+    x64::Emitter tramp(mem, 32), relay(mem + 32, 32);
+    tramp.bytes(d.dtor, kDtorEntry).jmpAbs(d.dtor + kDtorEntry);
+    relay.jmpAbs(reinterpret_cast<const void*>(&DtorHook));
+    if (!tramp.ok() || !relay.ok() || !rollback::SealExecMemoryOrFree(mem, 64, "horsefade", ops)) {
         *why = "could not make the stub executable";
         return false;
     }
@@ -216,11 +176,13 @@ bool CommitHorseFadeGuard(const HorseFadeGuardInfo& d, bool liveExposed, const c
 
 }  // namespace
 
+#ifdef OPF_SELFTEST
 bool HorseFadeGuardDiscover(const GameModule& game, HorseFadeGuardInfo* out)
 {
     const char* why = "";
     return Discover(game, out, &why);
 }
+#endif
 
 bool ApplyHorseFadeGuard()
 {
@@ -258,6 +220,7 @@ void LogHorseFadeGuardStats()
     g_offOtLogged = off;
 }
 
+#ifdef OPF_SELFTEST
 bool HorseFadeGuardState(HorseFadeGuardInfo* out, uint64_t* cleared, uint64_t* offOt)
 {
     if (!g_dtor) return false;
@@ -488,5 +451,6 @@ const char* HorseFadeGuardTestRollback()
     g_testOt.store(savedTestOt);
     return fail;
 }
+#endif  // OPF_SELFTEST
 
 }  // namespace opf

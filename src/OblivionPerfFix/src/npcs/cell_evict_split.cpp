@@ -1,85 +1,28 @@
-// CellEvictSplit (flightrest / evfix 2026-11-13, reviews rev96f; public since 1.5.0, default 0 until the release flips it;
-// [Fixes] CellEvictSplit = actors per step, 2 when on; live once found): a paced cell eviction's actors have their 3D
-// cleared over the OblivionThread frames before the cell's own teardown, a few per frame, instead of all inside the one
-// OT frame that tears the cell down. Needs CellBufferPacedEvict (it runs inside its paced unload).
-//
-// Why (findings 2026-11-13 flightrest): CellBufferPacedEvict (npcs/cell_buffer.cpp) unloads one buffered cell per OT
-// frame. A cell with many actors makes that one OT frame long and the game thread waits for it in the pairing session:
-// on the Imperial City flight cell 0x5F4C (187 refs, 10-11 actors) takes 18.5-27.3 ms in every flight (8 of 8) and the
-// GT frame reaches 29-33 ms in half of them. Its teardown: 19.9 ms = per-reference 3D clears 19.5 ms, of which the 10
-// actors 17.2 ms (animation clean-up 13.5 ms) and 119 statics 1.6 ms. With 2 per step the unload at flight second 43.4
-// went from one OT step of 20.7 ms to 5-6 steps of 3.1-5.0 ms.
-//
-// What it does: npcs/cell_buffer.cpp's paced Trim calls CellEvictSplitStep(cell) just before it would unload the last
-// tail cell. If that cell still holds two or more eligible actors (base form NPC_ / CREA, 3D loaded at ref+0x78), up to
-// CellEvictSplit of them (at most until 3 ms were spent) get exactly the call the game's 3D removal 0x6658290 makes for
-// every reference of the cell: ref->vtable[0x2D0](ref, nullptr), under the same lock (0x694FA70 / 0x694FC80 on the same
-// lock object, cell as the second argument), on the same thread (the OT), at the same point of the OT frame (after the
-// per-frame grid-change call). The cell stays in its tail slot this frame; the next paced frame comes back to it. Once
-// fewer than two eligible actors are left, the cell is unloaded by the game's own teardown 0x662E360 as before (its 3D
-// removal then finds the cleared actors without 3D: the game's own path for a reference without 3D, as for disabled or
-// never-loaded references).
-//
-// Equivalence: the cell is detached (not in the loaded grid: Trim stops at an attached cell); all its references' 3D is
-// cleared by the same calls, only spread over 2-5 more OT frames (~35-85 ms); the unload itself is the game's.
-// Differences: (1) the characters' 3D goes a few OT frames earlier than the rest of the cell, in the game's list order
-// among themselves but ahead of the cell's other references (a hit-effect target goes with the stock unload; rev102b N2);
-// (2) the cell stays in the tail those frames, so later tail cells are unloaded a few frames later (they are paced one per
-// frame anyway); (3) if the game re-attaches that cell in those frames (the player turning back into the oldest buffered
-// cell within ~0.1 s), the attach re-queues its references (0x66564D0: QueueReference has no 3D test), so the cleared
-// actors load again, never lost: later than with CellBufferPacedEvict alone, never later than the stock game, which had
-// unloaded the whole cell in the crossing frame (counted as "left the tail early").
-// fix102 (rev102b S1): the cell's reference list is walked under the same lock as the game's own walk (taken before the
-// walk, held through the step; the lock is re-entrant: Set3D re-enters it).
-// Review rev96f's gates: the stock teardown sets the cell's state byte (cell+0x7B) to 1 before its 3D removal, and
-// TESObjectREFR::Set3D(null) 0x658ABF0 makes two extra calls when the ref's cell is NOT in state 1 (0x658B9AF):
-// ProcessLists 0x6741C50(ref) (every MagicHitEffect in ProcessLists+0x90 whose target [+0x30] == ref is notified) and,
-// while the live ArrowProjectile count [0x94807F4] > 0, 0x66679F0(ref, 1) (arrows stuck in the ref are removed). A tail
-// cell is in state 3/4, so a split step runs only where both calls are no-ops:
-//   B1.1 no step while the arrow count is > 0 (read before the step and again before every actor; the counter's address
-//        comes from Set3D's own `cmp dword [rip+X],0`): the cell then gets the stock paced unload this frame;
-//   B1.2 an actor that is the target of a MagicHitEffect in ProcessLists+0x90 is left out (the list walked as 0x6741C50
-//        walks it: item vt+8 = RTTI, its parent chain at +8 contains MagicHitEffect's RTTI, [item+0x30] == actor;
-//        read-only, no reference count touched), tested again right before the actor's call;
-//   B1.3 only eligible actors (3D, not a hit target) are counted: fewer than 2 -> the stock unload;
-//   F1   at most ceil(first eligible count / N) + 1 steps per cell, then the stock unload; a step that would clear
-//        nothing returns "no split" (stock unload).
-// The cell's state byte is not touched. Open (rev96f F2, minor): the cell's temporary effects (decals, 0x6747120) are
-// removed by the teardown, so they outlive the cleared actors by 1-5 OT frames in that far cell behind the player: the
-// state a stock Disable of an actor with decals leaves, gone at the teardown.
-//
-// Found by shape (build 19115871: 0x6658290 whole body; lock, unlock, lock object and player pointer read from it;
-// Set3D's state-1 block 0x658B9AF (ProcessLists getter, hit-effect notify, arrow counter); 0x6741C50 whole walk up to the
-// notify (list offset 0x90, target +0x30, MagicHitEffect RTTI)); any of them not found once: the key stays off (a log
-// line). Log: [evictsplit] the find line, the key's state, a stats line when steps ran.
+// CellEvictSplit ([Fixes] CellEvictSplit = actors per step, 2 when on; live once found):
+// Spreads a paced cell eviction's actor 3D teardown across multiple OblivionThread frames (a few actors per step,
+// up to 3 ms) before CellBufferPacedEvict unloads the cell. Respects live ArrowProjectile and MagicHitEffect gates.
 #include "common.h"
+#include "npc_common.h"
+#include "pattern.h"
+#include "util.h"
 
 #include <windows.h>
 
 #include <atomic>
-#include <cstdio>
 
 namespace opf {
 namespace {
 
-// 0x6658290 (3D removal of a cell's references): mov [rsp+8],rbx; push rdi; sub rsp,20h; mov rdi,rcx; mov rdx,rcx;
-// lea rcx,[lock]; call lock; lea rbx,[rdi+0B8h]; ...; loop: mov rcx,[rbx]; mov rbx,[rbx+8]; test rcx,rcx; je;
-// cmp rcx,[player]; je; mov rax,[rcx]; xor edx,edx; call [rax+2D0h]; ...; lea rcx,[lock]; ...; jmp unlock
 constexpr char kRemove3D[] =
     "48 89 5C 24 08 57 48 83 EC 20 48 8B F9 48 8B D1 48 8D 0D ?? ?? ?? ?? E8 ?? ?? ?? ?? 48 8D 9F B8 00 00 00 "
     "48 85 DB 74 2D 0F 1F 84 00 00 00 00 00 48 8B 0B 48 8B 5B 08 48 85 C9 74 14 48 3B 0D ?? ?? ?? ?? 74 0B "
     "48 8B 01 33 D2 FF 90 D0 02 00 00 48 85 DB 75 DB 48 8B D7 48 8D 0D ?? ?? ?? ?? 48 8B 5C 24 30 48 83 C4 20 5F "
     "E9 ?? ?? ?? ??";
 
-// Set3D(null)'s block at 0x658B9AF: mov rax,[rdi+80h]; test rax,rax; je; cmp byte [rax+7Bh],1; je; call ProcessLists
-// getter; mov rcx,rax; mov rdx,rdi; call 0x6741C50; cmp dword [arrow count],0; jle; mov dl,1; mov rcx,rdi; call 0x66679F0
 constexpr char kSet3DState1[] =
     "48 8B 87 80 00 00 00 48 85 C0 74 ?? 80 78 7B 01 74 ?? E8 ?? ?? ?? ?? 48 8B C8 48 8B D7 E8 ?? ?? ?? ?? "
     "83 3D ?? ?? ?? ?? 00 7E ?? B2 01 48 8B CF E8 ?? ?? ?? ??";
-// ProcessLists getter 0x674B050 (the call at +0x12 of the block above): mov rax,[rip+X]; ret = 48 8B 05 ?? ?? ?? ?? C3,
-// checked in place
-// 0x6741C50 (MagicHitEffects targeting ref are notified): lea rdi,[rcx+90h] ... lea rbp,[MagicHitEffect RTTI]; loop:
-// item=[rdi]; ref count +1/-1; rtti=item->vt[1](); walk rtti+8 to rbp; [item+30h]==ref -> (item-18h)->vt[8](); [item+3Ch]=1
+
 constexpr char kHitNotify[] =
     "48 89 5C 24 18 48 89 74 24 20 57 48 83 EC 20 33 C0 48 8D B9 90 00 00 00 48 8B F2 89 44 24 30 48 39 47 08 75 0F "
     "8B C8 8D 41 01 48 39 0F 75 0A 0F B6 D8 EB 07 48 8B 4C 24 30 32 DB A8 01 74 1E 48 85 C9 74 19 B8 FF FF FF FF "
@@ -98,26 +41,26 @@ struct State {
     void* lockObj = nullptr;
     LockFn lock = nullptr, unlock = nullptr;
     void** player = nullptr;
-    const volatile int32_t* arrows = nullptr;  // live ArrowProjectile count (Set3D's `cmp dword [rip+X],0`)
-    uint8_t* const* processLists = nullptr;    // ProcessLists singleton pointer (the getter's global)
-    const uint8_t* hitRtti = nullptr;          // MagicHitEffect NiRTTI
+    const volatile int32_t* arrows = nullptr;
+    uint8_t* const* processLists = nullptr;
+    const uint8_t* hitRtti = nullptr;
     std::atomic<int> perStep{0};
     std::atomic<uint64_t> steps{0}, cleared{0}, cells{0}, maxStepUs{0}, returned{0}, faults{0};
     std::atomic<uint64_t> arrowSkips{0}, hitExcluded{0}, limitEnded{0}, fallbacks{0}, emptySteps{0};
-    uint8_t* lastCell = nullptr;  // OT only
-    uint32_t stepsLeft = 0;       // OT only: F1 step budget of lastCell
-    bool stepped = false;         // OT only: a step ran in this OT frame (CellEvictSplitTookFrame)
-    bool testClock = false;       // self-test: Us() counts calls (a step never reaches the 3 ms cap)
+    uint8_t* lastCell = nullptr;
+    uint32_t stepsLeft = 0;
+    bool stepped = false;
+#ifdef OPF_SELFTEST
+    bool testClock = false;
+#endif
 } s;
 
 uint64_t Us()
 {
+#ifdef OPF_SELFTEST
     if (s.testClock) return 0;
-    static LARGE_INTEGER f{};
-    if (!f.QuadPart) QueryPerformanceFrequency(&f);
-    LARGE_INTEGER c;
-    QueryPerformanceCounter(&c);
-    return static_cast<uint64_t>(c.QuadPart * 1000000 / f.QuadPart);
+#endif
+    return util::NowUs();
 }
 
 bool IsActor(const void* ref)
@@ -127,13 +70,8 @@ bool IsActor(const void* ref)
     return b && (b[8] == 0x23 || b[8] == 0x24);
 }
 
-int32_t ArrowCount()
-{
-    return *s.arrows;
-}
+int32_t ArrowCount() { return *s.arrows; }
 
-// Whether `actor` is the target of a MagicHitEffect in ProcessLists+0x90, tested as 0x6741C50 tests it (read-only:
-// no reference count is touched). SEH by the caller.
 bool IsHitTarget(const void* actor)
 {
     const uint8_t* const pl = *s.processLists;
@@ -146,18 +84,13 @@ bool IsHitTarget(const void* actor)
         const RttiFn rttiOf = reinterpret_cast<RttiFn>((*reinterpret_cast<void* const* const*>(item))[1]);
         bool hit = false;
         for (const uint8_t* r = rttiOf(item); r; r = *reinterpret_cast<const uint8_t* const*>(r + 8)) {
-            if (r == s.hitRtti) {
-                hit = true;
-                break;
-            }
+            if (r == s.hitRtti) { hit = true; break; }
         }
         if (hit && *reinterpret_cast<const void* const*>(item + 0x30) == actor) return true;
     }
     return false;
 }
 
-// The cell's actors with 3D: `*with3d` = all of them, return value = the eligible ones (not a MagicHitEffect target;
-// at most `max` collected into out[]); `*excluded` = hit targets left out. SEH by the caller.
 uint32_t EligibleActors(uint8_t* cell, void** out, uint32_t max, uint32_t* with3d, uint32_t* excluded)
 {
     uint32_t n = 0, all = 0, ex = 0;
@@ -167,13 +100,10 @@ uint32_t EligibleActors(uint8_t* cell, void** out, uint32_t max, uint32_t* with3
         void* const item = *reinterpret_cast<void* const*>(node);
         node = *reinterpret_cast<const uint8_t* const*>(node + 8);
         if (!item || item == player) continue;
-        if (!*reinterpret_cast<void* const*>(static_cast<uint8_t*>(item) + 0x78)) continue;  // no 3D
+        if (!*reinterpret_cast<void* const*>(static_cast<uint8_t*>(item) + 0x78)) continue;
         if (!IsActor(item)) continue;
         ++all;
-        if (IsHitTarget(item)) {
-            ++ex;
-            continue;
-        }
+        if (IsHitTarget(item)) { ++ex; continue; }
         if (n < max) out[n] = item;
         ++n;
     }
@@ -182,8 +112,7 @@ uint32_t EligibleActors(uint8_t* cell, void** out, uint32_t max, uint32_t* with3
     return n;
 }
 
-// A cell with >= 2 actors with 3D gets the stock unload this frame (cell_buffer.cpp unloads it after a false).
-bool fallback()
+bool Fallback()
 {
     s.fallbacks.fetch_add(1, std::memory_order_relaxed);
     s.lastCell = nullptr;
@@ -202,40 +131,34 @@ bool SafeIsHitTarget(const void* actor, bool* fault)
 
 }  // namespace
 
-// Self-test / install: the gates of review rev96f B1 (RVAs: arrow count, ProcessLists pointer, MagicHitEffect RTTI).
 bool CellEvictSplitFindGates(const GameModule& game, uint32_t out[3])
 {
-    const auto blk = FindAll(game.text, ParsePattern(kSet3DState1));
-    const auto notify = FindAll(game.text, ParsePattern(kHitNotify));
-    if (blk.size() != 1 || notify.size() != 1) return false;
-    uint8_t* const b = blk[0];
-    uint8_t* const getter = RipTarget(b + 0x12, 1, 5);
-    if (RipTarget(b + 0x1D, 1, 5) != notify[0]) return false;  // Set3D's notify call is the walk we copy
-    // the getter's shape, checked in place
+    uint8_t* const b = pat::FindUnique(game.text, kSet3DState1);
+    uint8_t* const notify = pat::FindUnique(game.text, kHitNotify);
+    if (!b || !notify) return false;
+    uint8_t* const getter = pat::FollowCall(b + 0x12);
+    if (!getter || pat::FollowCall(b + 0x1D) != notify) return false;
     if (getter < game.text.begin || getter + 8 > game.text.end || getter[0] != 0x48 || getter[1] != 0x8B ||
         getter[2] != 0x05 || getter[7] != 0xC3)
         return false;
     if (out) {
-        out[0] = static_cast<uint32_t>(RipTarget(b + 0x22, 2, 7) - game.base);
-        out[1] = static_cast<uint32_t>(RipTarget(getter, 3, 7) - game.base);
-        out[2] = static_cast<uint32_t>(RipTarget(notify[0] + 0x6B, 3, 7) - game.base);
+        out[0] = static_cast<uint32_t>(npc::RvaOf(game, RipTarget(b + 0x22, 2, 7)));
+        out[1] = static_cast<uint32_t>(npc::RvaOf(game, RipTarget(getter, 3, 7)));
+        out[2] = static_cast<uint32_t>(npc::RvaOf(game, RipTarget(notify + 0x6B, 3, 7)));
     }
     return true;
 }
 
 bool CellEvictSplitFind(const GameModule& game, uint32_t out[4])
 {
-    const auto hits = FindAll(game.text, ParsePattern(kRemove3D));
-    if (hits.size() != 1) return false;
-    uint8_t* const f = hits[0];
-    uint8_t* const lock1 = RipTarget(f + 0x10, 3, 7);
-    uint8_t* const lock2 = RipTarget(f + 0x58, 3, 7);
-    if (lock1 != lock2) return false;
+    uint8_t* const f = pat::FindUnique(game.text, kRemove3D);
+    if (!f) return false;
+    if (RipTarget(f + 0x10, 3, 7) != RipTarget(f + 0x58, 3, 7)) return false;
     if (out) {
-        out[0] = static_cast<uint32_t>(f - game.base);
-        out[1] = static_cast<uint32_t>(RipTarget(f + 0x17, 1, 5) - game.base);
-        out[2] = static_cast<uint32_t>(RipTarget(f + 0x69, 1, 5) - game.base);
-        out[3] = static_cast<uint32_t>(RipTarget(f + 0x3C, 3, 7) - game.base);
+        out[0] = static_cast<uint32_t>(npc::RvaOf(game, f));
+        out[1] = static_cast<uint32_t>(npc::RvaOf(game, pat::FollowCall(f + 0x17)));
+        out[2] = static_cast<uint32_t>(npc::RvaOf(game, pat::FollowRelJmp(f + 0x69)));
+        out[3] = static_cast<uint32_t>(npc::RvaOf(game, RipTarget(f + 0x3C, 3, 7)));
     }
     return true;
 }
@@ -279,16 +202,12 @@ void SetCellEvictSplit(int perStep)
             perStep ? "a paced eviction's actors lose their 3D a few per OT frame before the cell's unload" : "off");
 }
 
-// OT, from cell_buffer.cpp's paced Trim, before it unloads `cell` (the last tail cell, not attached). true = a step ran,
-// the cell stays this frame.
 bool CellEvictSplitStep(uint8_t* cell)
 {
     const int per = s.perStep.load(std::memory_order_relaxed);
     if (!per || !cell) return false;
     void* acts[8] = {};
     uint32_t total = 0, excluded = 0, eligible = 0;
-    // fix102 (rev102b S1): the game's lock first, as 0x6658290 takes it before its own walk of the list; every return
-    // below unlocks
     s.lock(s.lockObj, cell);
     __try {
         eligible = EligibleActors(cell, acts, static_cast<uint32_t>(per), &total, &excluded);
@@ -298,34 +217,30 @@ bool CellEvictSplitStep(uint8_t* cell)
         s.lastCell = nullptr;
         return false;
     }
-    if (total <= 1) {  // nothing (left) to split: the stock unload
+    if (total <= 1) {
         s.unlock(s.lockObj, cell);
         s.lastCell = nullptr;
         return false;
     }
-    // From here the cell has >= 2 actors with 3D: every "no split" below is a fallback to the stock unload this frame
-    // (cell_buffer.cpp then unloads it), so lastCell is reset with it.
-    if (ArrowCount() > 0) {  // B1.1: Set3D(null) would remove stuck arrows (0x66679F0); stock teardown does not
+    if (ArrowCount() > 0) {
         s.unlock(s.lockObj, cell);
         s.arrowSkips.fetch_add(1, std::memory_order_relaxed);
-        return fallback();
+        return Fallback();
     }
-    if (excluded) s.hitExcluded.fetch_add(excluded, std::memory_order_relaxed);  // B1.2
-    if (eligible < 2) {                                                          // B1.3
+    if (excluded) s.hitExcluded.fetch_add(excluded, std::memory_order_relaxed);
+    if (eligible < 2) {
         s.unlock(s.lockObj, cell);
-        return fallback();
+        return Fallback();
     }
     if (cell != s.lastCell) {
-        // the previous split cell left the tail before its unload by the paced path (found again by the game's insert,
-        // or unloaded at once by a jump): counted as "left early" (reviewer item: should be 0 or the jump case only)
         if (s.lastCell) s.returned.fetch_add(1, std::memory_order_relaxed);
         s.cells.fetch_add(1, std::memory_order_relaxed);
-        s.stepsLeft = (eligible + static_cast<uint32_t>(per) - 1) / static_cast<uint32_t>(per) + 1;  // F1
+        s.stepsLeft = (eligible + static_cast<uint32_t>(per) - 1) / static_cast<uint32_t>(per) + 1;
     }
-    if (s.stepsLeft == 0) {  // F1: the cell's step budget is used up
+    if (s.stepsLeft == 0) {
         s.unlock(s.lockObj, cell);
         s.limitEnded.fetch_add(1, std::memory_order_relaxed);
-        return fallback();
+        return Fallback();
     }
     --s.stepsLeft;
     s.lastCell = cell;
@@ -335,7 +250,6 @@ bool CellEvictSplitStep(uint8_t* cell)
     bool fault = false;
     for (uint32_t k = 0; k < take; ++k) {
         void* const ref = acts[k];
-        // B1.1 / B1.2 again right before the call (the previous actor's Set3D ran in between)
         if (ArrowCount() > 0) {
             s.arrowSkips.fetch_add(1, std::memory_order_relaxed);
             break;
@@ -351,28 +265,49 @@ bool CellEvictSplitStep(uint8_t* cell)
     }
     s.unlock(s.lockObj, cell);
     if (fault) s.faults.fetch_add(1, std::memory_order_relaxed);
-    if (!done) {  // F1: a step that clears nothing is no split: the stock unload this frame
+    if (!done) {
         s.emptySteps.fetch_add(1, std::memory_order_relaxed);
-        return fallback();
+        return Fallback();
     }
     const uint64_t us = Us() - t0;
     s.steps.fetch_add(1, std::memory_order_relaxed);
     s.cleared.fetch_add(done, std::memory_order_relaxed);
-    for (uint64_t m = s.maxStepUs.load(); us > m && !s.maxStepUs.compare_exchange_weak(m, us);) {
-    }
+    util::AtomicMax(s.maxStepUs, us);
     s.stepped = true;
     return true;
 }
 
-// OT, cell_buffer.cpp (fix102, rev102b N1): a non-paced Trim ran (a jump, a load: the tail is torn down at once), so a
-// split cell's step budget is not carried to a later cell at the same address
 void CellEvictSplitForget()
 {
     if (s.lastCell) s.returned.fetch_add(1, std::memory_order_relaxed);
     s.lastCell = nullptr;
 }
 
-// self-test (fix102, rev102b M1): fake game functions and globals for the decision logic; nullptr restores
+bool CellEvictSplitTookFrame()
+{
+    const bool v = s.stepped;
+    s.stepped = false;
+    return v;
+}
+
+void LogCellEvictSplitStats()
+{
+    static uint64_t last = 0;
+    const uint64_t st = s.steps.load() + s.fallbacks.load();
+    if (st == last) return;
+    last = st;
+    Log("[evictsplit] cells split %llu, steps %llu, actors cleared ahead %llu, longest step %.2f ms, left the tail early %llu, "
+        "faults %llu; arrow skips %llu, hit-target actors left out %llu, cells ended by the step limit %llu, empty steps %llu, "
+        "stock-unload fallbacks %llu",
+        static_cast<unsigned long long>(s.cells.load()), static_cast<unsigned long long>(s.steps.load()),
+        static_cast<unsigned long long>(s.cleared.load()), s.maxStepUs.load() / 1000.0,
+        static_cast<unsigned long long>(s.returned.load()), static_cast<unsigned long long>(s.faults.load()),
+        static_cast<unsigned long long>(s.arrowSkips.load()), static_cast<unsigned long long>(s.hitExcluded.load()),
+        static_cast<unsigned long long>(s.limitEnded.load()), static_cast<unsigned long long>(s.emptySteps.load()),
+        static_cast<unsigned long long>(s.fallbacks.load()));
+}
+
+#ifdef OPF_SELFTEST
 void CellEvictSplitTestFakes(const CellEvictSplitFakes* f)
 {
     struct Saved {
@@ -411,30 +346,6 @@ void CellEvictSplitTestCounts(uint64_t out[8])
     out[6] = s.fallbacks.exchange(0), out[7] = s.faults.exchange(0);
     s.cells = 0, s.returned = 0, s.maxStepUs = 0;
 }
-
-// OT, cell_buffer.cpp: whether a split step ran in this OT frame (RowPreload then leaves the frame alone), and clear it.
-bool CellEvictSplitTookFrame()
-{
-    const bool v = s.stepped;
-    s.stepped = false;
-    return v;
-}
-
-void LogCellEvictSplitStats()
-{
-    static uint64_t last = 0;
-    const uint64_t st = s.steps.load() + s.fallbacks.load();
-    if (st == last) return;
-    last = st;
-    Log("[evictsplit] cells split %llu, steps %llu, actors cleared ahead %llu, longest step %.2f ms, left the tail early %llu, "
-        "faults %llu; arrow skips %llu, hit-target actors left out %llu, cells ended by the step limit %llu, empty steps %llu, "
-        "stock-unload fallbacks %llu",
-        static_cast<unsigned long long>(s.cells.load()), static_cast<unsigned long long>(s.steps.load()),
-        static_cast<unsigned long long>(s.cleared.load()), s.maxStepUs.load() / 1000.0,
-        static_cast<unsigned long long>(s.returned.load()), static_cast<unsigned long long>(s.faults.load()),
-        static_cast<unsigned long long>(s.arrowSkips.load()), static_cast<unsigned long long>(s.hitExcluded.load()),
-        static_cast<unsigned long long>(s.limitEnded.load()), static_cast<unsigned long long>(s.emptySteps.load()),
-        static_cast<unsigned long long>(s.fallbacks.load()));
-}
+#endif
 
 }  // namespace opf

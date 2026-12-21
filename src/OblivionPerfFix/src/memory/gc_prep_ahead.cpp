@@ -37,6 +37,8 @@
 // first-seen stamps keyed by the weak pointer's value (index + serial number, never dereferenced) and, for the
 // "wanted again" counter, the package name read from a level just before it is prepared.
 #include "common.h"
+#include "pattern.h"
+#include "util.h"
 
 #include <algorithm>
 #include <atomic>
@@ -175,8 +177,6 @@ Env g_env;
 
 // Refusals, counted once per frame inside a window (the first gate that fails)
 enum Why { kDue, kPurge, kMenu, kLowMem, kAsync, kInTickW, kFrameUnknown, kLong, kBusy, kYoung, kGcLockHeld, kWhyN };
-const char* const kWhyName[kWhyN] = {"pass due", "purge", "menu/loading", "low memory", "async loading", "world in tick",
-                                     "frame unknown", "frame >= 12 ms", "busy", "none old enough", "GC lock held"};
 // A pass that came more than this long after its first early preparation is "late" (the prepared levels waited)
 constexpr uint64_t kLateUs = 2000000;
 // The frame-time rule: the frame's own time at the call plus the preparation must stay well inside a capped 60 fps
@@ -225,37 +225,9 @@ struct Stats {
     std::atomic<uint64_t> why[kWhyN]{};
 } s;
 
-uint64_t QpcUs()
+uint64_t QpcTicksToUs(uint64_t deltaTicks)
 {
-    static const double perUs = [] { LARGE_INTEGER f; QueryPerformanceFrequency(&f); return static_cast<double>(f.QuadPart) / 1e6; }();
-    LARGE_INTEGER t;
-    QueryPerformanceCounter(&t);
-    return static_cast<uint64_t>(static_cast<double>(t.QuadPart) / perUs);
-}
-
-int64_t QpcTicksNow()
-{
-    LARGE_INTEGER t;
-    QueryPerformanceCounter(&t);
-    return t.QuadPart;
-}
-
-uint64_t QpcTicksToUs(int64_t deltaTicks)
-{
-    if (deltaTicks <= 0) return 0ull;
-    static const uint64_t freq = [] {
-        LARGE_INTEGER f;
-        QueryPerformanceFrequency(&f);
-        return f.QuadPart > 0 ? static_cast<uint64_t>(f.QuadPart) : 10000000ull;
-    }();
-    const uint64_t dt = static_cast<uint64_t>(deltaTicks);
-    return (dt / freq) * 1000000ull + ((dt % freq) * 1000000ull) / freq;
-}
-
-void AtomicMax(std::atomic<uint64_t>& a, uint64_t v)
-{
-    uint64_t c = a.load(std::memory_order_relaxed);
-    while (v > c && !a.compare_exchange_weak(c, v, std::memory_order_relaxed)) {}
+    return QpcToMicroseconds(deltaTicks, util::QpcFreq());
 }
 
 Params Load()
@@ -413,7 +385,7 @@ void GcPrepAheadFrame(const GcTimerFrame& f)
     }
     // Capture wall-clock entry timestamp BEFORE list maintenance (Sync), lookup, and lock acquisition,
     // and query g_env.frame EXACTLY ONCE per invocation so every gate and pre-admission check uses one consistent clock.
-    const int64_t qpcEntry = QpcTicksNow();
+    const uint64_t qpcEntry = util::NowTicks();
     uint64_t elapsed = 0, unitUs = 0;
     const bool frameOk = g_env.frame && g_env.frame(&elapsed, &unitUs);
     const uint64_t nowUs = g_env.now();
@@ -499,7 +471,7 @@ void GcPrepAheadFrame(const GcTimerFrame& f)
     const uint64_t baseBudgetUs = p.budgetUs > 0 ? static_cast<uint64_t>(p.budgetUs) : 0ull;
     const uint64_t effectiveBudgetUs = delayedHold ? std::min<uint64_t>(baseBudgetUs, 1000ull) : baseBudgetUs;
     const int busyMask = (delayedHold || softRamp) ? 4 : 7;  // delayedHold/softRamp: refuse on >= 1 ms character setup units (bit 2)
-    const uint64_t entryWallUs = QpcTicksToUs(QpcTicksNow() - qpcEntry);
+    const uint64_t entryWallUs = QpcTicksToUs(util::NowTicks() - qpcEntry);
     Why why = kWhyN;
     int32_t named = 0, mode = 0;
     if (due) why = kDue;
@@ -524,7 +496,7 @@ void GcPrepAheadFrame(const GcTimerFrame& f)
     //     effectiveBudgetUs [configured budgetUs capped at <= 1,000 us during delayedHold])
     // measured from qpcEntry including all list maintenance (Sync), weak-pointer lookup (Get), and GC lock (TryGCLock) overhead.
     const auto budgetExhausted = [&]() -> bool {
-        const uint64_t wallUs = QpcTicksToUs(QpcTicksNow() - qpcEntry);
+        const uint64_t wallUs = QpcTicksToUs(util::NowTicks() - qpcEntry);
         return wallUs >= effectiveBudgetUs || elapsed + wallUs >= frameLimitUs;
     };
     int done = 0;
@@ -556,9 +528,9 @@ void GcPrepAheadFrame(const GcTimerFrame& f)
             s.budget.fetch_add(1, std::memory_order_relaxed);
             break;
         }
-        const int64_t t0 = QpcTicksNow();
+        const uint64_t t0 = util::NowTicks();
         g_env.prep(level);
-        const int64_t t1 = QpcTicksNow();
+        const uint64_t t1 = util::NowTicks();
         g_env.unlock();
         const uint64_t us = QpcTicksToUs(t1 - t0);
         // the call may have changed the list (the unloaded event's listeners): re-read it, remove by value
@@ -579,7 +551,7 @@ void GcPrepAheadFrame(const GcTimerFrame& f)
         s.levels.fetch_add(1, std::memory_order_relaxed);
         if (passDeferredDrain) s.deferredDrainLevels.fetch_add(1, std::memory_order_relaxed);
         s.us.fetch_add(us, std::memory_order_relaxed);
-        AtomicMax(s.maxUs, us);
+        util::AtomicMax(s.maxUs, us);
     }
     if (done) {
         ++g_cycFrames;
@@ -611,15 +583,13 @@ namespace {
 
 bool Discover(const GameModule& game, Found* f, const char** why)
 {
-    const auto pg = FindAll(game.text, ParsePattern(kOnPreGc));
-    const auto po = FindAll(game.text, ParsePattern(kPrepOne));
-    const auto it = FindAll(game.text, ParsePattern(kInTick));
-    const auto sf = FindAll(game.text, ParsePattern(kSoft));
-    if (pg.size() != 1 || po.size() != 1) { *why = "the GC pass's level preparation (OnPreGarbageCollect / PrepareStreamedOutLevelForGC) not found once"; return false; }
-    if (it.size() != 1) { *why = "RequestUnload's world-tick test not found once"; return false; }
-    if (sf.size() != 1) { *why = "UpdateLevelStreaming's pending-level trigger not found once"; return false; }
-    uint8_t* const g = pg[0];
-    uint8_t* const p = po[0];
+    uint8_t* const g = pat::FindUnique(game.text, kOnPreGc);
+    uint8_t* const p = pat::FindUnique(game.text, kPrepOne);
+    uint8_t* const t = pat::FindUnique(game.text, kInTick);
+    uint8_t* const sp = pat::FindUnique(game.text, kSoft);
+    if (!g || !p) { *why = "the GC pass's level preparation (OnPreGarbageCollect / PrepareStreamedOutLevelForGC) not found once"; return false; }
+    if (!t) { *why = "RequestUnload's world-tick test not found once"; return false; }
+    if (!sp) { *why = "UpdateLevelStreaming's pending-level trigger not found once"; return false; }
     auto at = [](uint8_t* base, const size_t (&r)[3]) { return RipTarget(base + r[0], r[1] - r[0], r[2]); };
     if (RipTarget(g + kPgPrepCall, 1, 5) != p) { *why = "OnPreGarbageCollect's loop does not call PrepareStreamedOutLevelForGC"; return false; }
     uint8_t* const get = RipTarget(g + kPgGetCall, 1, 5);
@@ -633,22 +603,19 @@ bool Discover(const GameModule& game, Found* f, const char** why)
     }
     if (!game.data.Contains(num) || !game.data.Contains(prepared)) { *why = "the pending-level list or count is not in .data"; return false; }
     // RequestUnload's reuse-0 branch: its tail jump goes to the same PrepareStreamedOutLevelForGC
-    uint8_t* const t = it[0];
     const size_t itLen = ParsePattern(kInTick).size();
     if (RipTarget(t + itLen - 1, 1, 5) != p) { *why = "RequestUnload's world-tick test does not lead to PrepareStreamedOutLevelForGC"; return false; }
     uint8_t* const engine = at(t, kItEngine);
-    uint32_t wl, wn, cw, ti;
-    memcpy(&wl, t + kItWorldList, 4);
-    memcpy(&wn, t + kItWorldNum, 4);
-    memcpy(&cw, t + kItCtxWorld, 4);
-    memcpy(&ti, t + kItInTick, 4);
+    const uint32_t wl = util::ReadUnaligned<uint32_t>(t + kItWorldList);
+    const uint32_t wn = util::ReadUnaligned<uint32_t>(t + kItWorldNum);
+    const uint32_t cw = util::ReadUnaligned<uint32_t>(t + kItCtxWorld);
+    const uint32_t ti = util::ReadUnaligned<uint32_t>(t + kItInTick);
     const uint8_t mask = t[kItMask];
     if (!game.data.Contains(engine) || wn != wl + 8 || wl > 0x4000 || cw > 0x1000 || ti > 0x1000 || !mask || (mask & (mask - 1))) {
         *why = "the engine's world list or a world's bInTick is not laid out as expected";
         return false;
     }
     // The pending-level trigger: GEngine as above; GetNumLevelsPendingPurge (Num + Prepared) called just before, then GIsLowMemory
-    uint8_t* const sp = sf[0];
     if (at(sp, kSfEngine) != engine) { *why = "the pending-level trigger reads another GEngine"; return false; }
     uint8_t* lowMem = nullptr;
     for (size_t d = 5; d <= 0x40 && !lowMem; ++d) {
@@ -764,7 +731,7 @@ bool InstallGcPrepAhead(bool beforeGameCode, int key)
     g_env.ctxWorld = f.ctxWorld;
     g_env.inTickOff = f.inTickOff;
     g_env.inTickMask = f.inTickMask;
-    g_env.now = &QpcUs;
+    g_env.now = &util::NowUs;
     g_env.frame = &NpcPacingFrameState;
     g_env.menu = &ReadMenuFreeze;
     g_stamps.reserve(256);
@@ -825,6 +792,7 @@ void LogGcPrepAheadStats()
         u(w[kYoung]), u(w[kGcLockHeld]), u(lockStops), u(budget), u(nulls), u(gone), u(cOld), u(cYoung));
 }
 
+#ifdef OPF_SELFTEST
 // ---- self-test ----
 // rva: OnPreGarbageCollect, PrepareStreamedOutLevelForGC, Get, RequestUnload's test, the trigger, Num, Prepared, the soft
 // count, the low-memory count, GIsLowMemory, GEngine, TryGCLock's site, ReleaseGCLock, GGCSingleton, the two import slots
@@ -927,5 +895,6 @@ void GcPrepAheadTestCounts(uint64_t out[32])
 uint64_t GcPrepAheadTestDeferredDrainLevels() { return s.deferredDrainLevels.load(std::memory_order_relaxed); }
 
 bool GcPrepAheadTestRemove(uint64_t key) { return RemoveByValue(key); }
+#endif
 
 }  // namespace opf

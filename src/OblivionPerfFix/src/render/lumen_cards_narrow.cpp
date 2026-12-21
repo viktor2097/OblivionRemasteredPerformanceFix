@@ -53,7 +53,7 @@
 // Single render-thread use: Decide, VerifyUpload and ResetHook run on the render thread only, after UpdateLumenScene waited for the setup task.
 // Checked at run time: a call from another thread goes to stock and forgets everything.
 #include "common.h"
-#include "rollback_safe.h"
+#include "render_common.h"
 
 #include <windows.h>
 
@@ -68,6 +68,8 @@
 
 namespace opf {
 namespace {
+using render::Rd;
+using util::ReadUnaligned;
 
 // By offset from UpdateLumenMeshCards' start (found by FindMeshCards below, which checks the loops):
 constexpr size_t kEveryAt = 0x39;   // cmp [rip+GLumenSceneUploadEveryFrame],esi
@@ -142,10 +144,6 @@ struct Offsets {
 };
 Offsets g_n{};
 
-
-template <class T>
-T Rd(const void* p, uint32_t off) { return *reinterpret_cast<const T*>(static_cast<const uint8_t*>(p) + off); }
-
 // ---- what the fix knows ----
 enum : uint8_t { kStateNone, kStateNarrow, kStateFull };
 struct Slot { const void* p; int32_t offset, count; uint32_t id; uint32_t tag; uint32_t state; };
@@ -171,7 +169,6 @@ DWORD g_thread = 0;                // the render thread, from the first call
 bool g_ran = false;                // Decide ran since the last reset, for this LumenSceneData
 const void* g_ranLsd = nullptr;
 int32_t g_processed = 0;           // how much of the changed list Decide went through
-double g_qpcToMs = 0;
 
 // The context of this call for VerifyUpload.
 struct Ctx { bool valid; bool narrowed; const void* scene; const void* lsd; uint32_t numIndices; };
@@ -229,14 +226,6 @@ inline bool OwnAll(int32_t off, int32_t n, uint32_t id)
     uint32_t bad = 0;
     for (int32_t i = 0; i < n; ++i) bad |= o[i] ^ id;
     return bad == 0;
-}
-
-bool GroupAllocated(const uint8_t* lsd, int32_t i)
-{
-    if (i < 0 || i >= Rd<int32_t>(lsd, g_n.bitsNum)) return false;
-    const uint32_t* words = Rd<const uint32_t*>(lsd, g_n.bits + 0x10);
-    if (!words) words = reinterpret_cast<const uint32_t*>(lsd + g_n.bits);
-    return (words[static_cast<uint32_t>(i) >> 5] >> (static_cast<uint32_t>(i) & 31)) & 1;
 }
 
 inline const int32_t* GroupIndices(const void* p)
@@ -453,11 +442,9 @@ bool Decide(const void* lsd, const void* scene, void* ub, uint32_t numIndices)
         g_lastMode = mode;
     }
     if (!mode || g_failed.load(std::memory_order_relaxed)) return false;
-    LARGE_INTEGER t0, t1;
-    QueryPerformanceCounter(&t0);
+    const uint64_t t0 = util::NowTicks();
     const bool r = DecideInner(scene, lsd, ub, numIndices, mode);
-    QueryPerformanceCounter(&t1);
-    const double ms = static_cast<double>(t1.QuadPart - t0.QuadPart) * g_qpcToMs;
+    const double ms = util::TicksToMs(util::NowTicks() - t0);
     Add(g_sum.ns, static_cast<uint64_t>(ms * 1e6));
     Max(g_sum.maxUs, static_cast<uint64_t>(ms * 1000.0));
     return r;
@@ -486,8 +473,7 @@ void ResetHook(const void* lsdv)
         g_lastMode = mode;
     }
     if (!mode || g_failed.load(std::memory_order_relaxed)) { g_ran = false; return; }
-    LARGE_INTEGER t0, t1;
-    QueryPerformanceCounter(&t0);
+    const uint64_t t0 = util::NowTicks();
     Add(g_sum.resets, 1);
     const bool ran = g_ran && g_ranLsd == lsdv;
     g_ran = false;
@@ -533,8 +519,7 @@ void ResetHook(const void* lsdv)
             }
         }
     }
-    QueryPerformanceCounter(&t1);
-    Add(g_sum.ns, static_cast<uint64_t>(static_cast<double>(t1.QuadPart - t0.QuadPart) * g_qpcToMs * 1e6));
+    Add(g_sum.ns, static_cast<uint64_t>(util::TicksToMs(util::NowTicks() - t0) * 1e6));
 }
 
 
@@ -567,10 +552,11 @@ struct Sites {
 // The lists' reset: found by its pattern, with the list offsets the loop's code gave. Exactly one.
 bool DiscoverReset(const GameModule& game, uint32_t list, uint32_t groupList, uint8_t** site, const char** why)
 {
-    const auto U32 = [](const uint8_t* p) { uint32_t v; memcpy(&v, p, 4); return v; };
     uint8_t* found = nullptr;
     for (uint8_t* h : FindAll(game.text, ParsePattern(kReset))) {
-        if (U32(h + kResetQMax) != list + 0xC || U32(h + kResetQNum) != list + 8 || U32(h + kResetQLea) != list || U32(h + kResetGMax) != groupList + 0xC || U32(h + kResetGNum) != groupList + 8) continue;
+        if (ReadUnaligned<uint32_t>(h + kResetQMax) != list + 0xC || ReadUnaligned<uint32_t>(h + kResetQNum) != list + 8 ||
+            ReadUnaligned<uint32_t>(h + kResetQLea) != list || ReadUnaligned<uint32_t>(h + kResetGMax) != groupList + 0xC ||
+            ReadUnaligned<uint32_t>(h + kResetGNum) != groupList + 8) continue;
         if (found) { if (why) *why = "the lists' reset found twice"; return false; }
         found = h;
     }
@@ -601,26 +587,26 @@ bool FindMeshCards(const GameModule& game, uint8_t** callOut, uint8_t** fnOut, L
         *why = "the loops inside UpdateLumenMeshCards do not match";
         return false;
     }
-    const auto U32 = [](const uint8_t* p) { uint32_t v; memcpy(&v, p, 4); return v; };
     const uint8_t* c = fn + kCountAt;
-    o->list = U32(c + 3);
-    const uint32_t sceneNum = U32(c + 30);
+    o->list = ReadUnaligned<uint32_t>(c + 3);
+    const uint32_t sceneNum = ReadUnaligned<uint32_t>(c + 30);
     const uint8_t* p = fn + kPrimAt;
-    o->sceneData = U32(p + 3);
-    o->primNumInst = U32(p + 16);
-    o->primOffset = U32(p + 23);
+    o->sceneData = ReadUnaligned<uint32_t>(p + 3);
+    o->primNumInst = ReadUnaligned<uint32_t>(p + 16);
+    o->primOffset = ReadUnaligned<uint32_t>(p + 23);
     const uint8_t* l = fn + kLoopAt;
-    o->primGroupsNum = U32(l + 3);
-    o->primIndices = U32(l + 16);
-    o->groupsData = U32(l + 49);
+    o->primGroupsNum = ReadUnaligned<uint32_t>(l + 3);
+    o->primIndices = ReadUnaligned<uint32_t>(l + 16);
+    o->groupsData = ReadUnaligned<uint32_t>(l + 49);
     const uint8_t* g = fn + kGroupListAt;
-    o->groupList = U32(g + 3);
+    o->groupList = ReadUnaligned<uint32_t>(g + 3);
     const uint8_t* a = fn + kAllocAt;
-    const uint32_t groupsNum = U32(a + 6);
-    o->bitsNum = U32(a + 19);
-    o->bits = U32(a + 28);
+    const uint32_t groupsNum = ReadUnaligned<uint32_t>(a + 6);
+    o->bitsNum = ReadUnaligned<uint32_t>(a + 19);
+    o->bits = ReadUnaligned<uint32_t>(a + 28);
     // Internal consistency: {data, num} pairs, as the stock code reads them.
-    if (U32(c + 10) != o->list + 8 || sceneNum != o->sceneData + 8 || U32(g + 10) != o->groupList + 8 || groupsNum != o->groupsData + 8 ||
+    if (ReadUnaligned<uint32_t>(c + 10) != o->list + 8 || sceneNum != o->sceneData + 8 ||
+        ReadUnaligned<uint32_t>(g + 10) != o->groupList + 8 || groupsNum != o->groupsData + 8 ||
         o->bitsNum != o->bits + 0x18) {
         *why = "the offsets read from the code are not consistent";
         return false;
@@ -651,14 +637,13 @@ bool Discover(const GameModule& game, Sites* f, const char** why, bool privateCo
         *why = "the code around the instance loop does not match";
         return false;
     }
-    const auto U32 = [](const uint8_t* p) { uint32_t v; memcpy(&v, p, 4); return v; };
     uint8_t* const region = fn + kRegionAt;
     uint8_t* const site = region + kRegionSite;
     uint8_t* const exitTo = RipTarget(region + kRegionExitJe, 2, 6);
     if (!game.text.Contains(exitTo) || !MatchesAt(exitTo, ParsePattern(kExit))) { *why = "the loop's exit does not match"; return false; }
     uint8_t* const uploadCall = exitTo + kExitCall;
-    if (U32(site + 3) != c.list) { *why = "the loop's list offset is not the one read before"; return false; }
-    if (U32(fn + kExtAt + 3) + 8 != U32(region + kRegionUpload)) { *why = "the buffer and its upload buffer are not neighbours"; return false; }
+    if (ReadUnaligned<uint32_t>(site + 3) != c.list) { *why = "the loop's list offset is not the one read before"; return false; }
+    if (ReadUnaligned<uint32_t>(fn + kExtAt + 3) + 8 != ReadUnaligned<uint32_t>(region + kRegionUpload)) { *why = "the buffer and its upload buffer are not neighbours"; return false; }
     uint8_t* const init = RipTarget(region + kRegionInitCall, 1, 5);
     if (!privateCopy && (!game.text.Contains(init) || !game.text.Contains(init + 0x40) || !MatchesAt(init + kInitAt, ParsePattern(kInit)))) { *why = "the upload buffer's Init does not match"; return false; }
     Offsets o{};
@@ -672,8 +657,8 @@ bool Discover(const GameModule& game, Sites* f, const char** why, bool privateCo
     o.primOffset = c.primOffset;
     o.primGroupsNum = c.primGroupsNum;
     o.primIndices = c.primIndices;
-    o.extBuffer = U32(fn + kExtAt + 3);
-    o.upload = U32(region + kRegionUpload);
+    o.extBuffer = ReadUnaligned<uint32_t>(fn + kExtAt + 3);
+    o.upload = ReadUnaligned<uint32_t>(region + kRegionUpload);
     o.uploadEvery = reinterpret_cast<const int32_t*>(RipTarget(fn + kEveryAt, 2, 6));
     f->fn = fn;
     f->site = site;
@@ -687,133 +672,29 @@ bool Discover(const GameModule& game, Sites* f, const char** why, bool privateCo
 constexpr size_t kStubBytes = 80;
 size_t BuildStub(uint8_t* m, const void* decide, const uint8_t* displaced, const uint8_t* stockBack, const uint8_t* handled)
 {
-    const auto Put = [&m](std::initializer_list<uint8_t> b) { for (uint8_t x : b) *m++ = x; };
-    const auto Ptr = [&m](const void* p) { memcpy(m, &p, 8); m += 8; };
-    uint8_t* const start = m;
-    Put({0x48, 0x8B, 0xCF});                    // mov rcx,rdi   LumenSceneData
-    Put({0x48, 0x8B, 0xD3});                    // mov rdx,rbx   Scene
-    Put({0x4C, 0x8B, 0xC6});                    // mov r8,rsi    the upload buffer
-    Put({0x44, 0x8B, 0x4C, 0x24, 0x60});        // mov r9d,[rsp+60h]  NumIndices
-    Put({0x48, 0x83, 0xEC, 0x20});              // sub rsp,20h
-    Put({0x48, 0xB8}); Ptr(decide);             // mov rax,Decide
-    Put({0xFF, 0xD0});                          // call rax
-    Put({0x48, 0x83, 0xC4, 0x20});              // add rsp,20h
-    Put({0x84, 0xC0});                          // test al,al
-    Put({0x75, static_cast<uint8_t>(kSiteLen + 14)});  // jne handled
-    for (size_t i = 0; i < kSiteLen; ++i) *m++ = displaced[i];  // mov r13,[rdi+list]
-    Put({0xFF, 0x25, 0, 0, 0, 0}); Ptr(stockBack);     // jmp to the stock loop
-    Put({0xFF, 0x25, 0, 0, 0, 0}); Ptr(handled);       // handled: jmp to the stock's exit
-    return static_cast<size_t>(m - start);
+    x64::Emitter em(m, kStubBytes);
+    em.bytes({0x48, 0x8B, 0xCF, 0x48, 0x8B, 0xD3, 0x4C, 0x8B, 0xC6})  // mov rcx,rdi; mov rdx,rbx; mov r8,rsi
+      .bytes({0x44, 0x8B, 0x4C, 0x24, 0x60})                          // mov r9d,[rsp+60h]  NumIndices
+      .bytes({0x48, 0x83, 0xEC, 0x20})                                // sub rsp,20h
+      .movRax(reinterpret_cast<uintptr_t>(decide))
+      .bytes({0xFF, 0xD0, 0x48, 0x83, 0xC4, 0x20, 0x84, 0xC0})        // call rax; add rsp,20h; test al,al
+      .bytes({0x75, static_cast<uint8_t>(kSiteLen + 14)})             // jne handled
+      .bytes(displaced, kSiteLen)
+      .jmpAbs(stockBack)
+      .jmpAbs(handled);
+    return em.ok() ? em.size() : kStubBytes + 1;
 }
 
-constexpr size_t kStubCallReturn = 3 + 3 + 3 + 5 + 4 + 10 + 2;  // the return address of the stub's call
-constexpr size_t kResetCallReturn = 3 + 4 + 10 + 2;              // the same in the reset stub
-
-// At the lists' reset: flags come from the displaced compare, run after the call. Volatile registers are dead there (the code after it sets what it uses).
+// At the lists' reset: flags come from the displaced compare, run after the call.
 size_t BuildResetStub(uint8_t* m, const void* target, const uint8_t* displaced, const uint8_t* back)
 {
-    const auto Put = [&m](std::initializer_list<uint8_t> b) { for (uint8_t x : b) *m++ = x; };
-    const auto Ptr = [&m](const void* p) { memcpy(m, &p, 8); m += 8; };
-    uint8_t* const start = m;
-    Put({0x48, 0x8B, 0xCB});              // mov rcx,rbx   LumenSceneData
-    Put({0x48, 0x83, 0xEC, 0x20});        // sub rsp,20h
-    Put({0x48, 0xB8}); Ptr(target);       // mov rax,ResetHook
-    Put({0xFF, 0xD0});                    // call rax
-    Put({0x48, 0x83, 0xC4, 0x20});        // add rsp,20h
-    for (size_t i = 0; i < kResetLen; ++i) *m++ = displaced[i];  // cmp dword ptr [rbx+queue max],400h
-    Put({0xFF, 0x25, 0, 0, 0, 0}); Ptr(back);                    // jmp back (leaves the flags)
-    return static_cast<size_t>(m - start);
-}
-
-bool BuildJmpBytes(const uint8_t* site, size_t len, const uint8_t* stub, uint8_t (&out)[16])
-{
-    if (!site || !stub || len < 5 || len > 16) return false;
-    const int64_t d = stub - (site + 5);
-    const int32_t rel = static_cast<int32_t>(d);
-    if (d != rel) return false;
-    memset(out, 0x90, sizeof out);
-    out[0] = 0xE9;
-    memcpy(out + 1, &rel, 4);
-    return true;
-}
-
-bool PatchJmp(uint8_t* site, size_t len, uint8_t* stub)
-{
-    uint8_t jmp[16];
-    if (!BuildJmpBytes(site, len, stub, jmp)) return false;
-    const rollback::PatchSite patchSite = rollback::PatchSite::MakeCode(site, jmp, len);
-    return rollback::ApplyPatchTransaction(
-        std::span<const rollback::PatchSite>(&patchSite, 1), nullptr, {}, /*liveExposed=*/false, "lumennarrow").applied;
-}
-
-bool PatchCall(uint8_t* call, uint8_t* target)
-{
-    const int64_t d = target - (call + 5);
-    const int32_t rel = static_cast<int32_t>(d);
-    if (d != rel) return false;
-    const rollback::PatchSite patchSite = rollback::PatchSite::MakeCode(call + 1, &rel, 4);
-    return rollback::ApplyPatchTransaction(
-        std::span<const rollback::PatchSite>(&patchSite, 1), nullptr, {}, /*liveExposed=*/false, "lumennarrow").applied;
-}
-
-// The game's unwind record of the function holding pc, from the image's exception directory. nullptr if none, or a chained one.
-const uint8_t* FindUnwindInfo(const GameModule& game, const uint8_t* pc)
-{
-    const uint8_t* const b = game.base;
-    const uint32_t pe = *reinterpret_cast<const uint32_t*>(b + 0x3C);
-    const uint32_t dirRva = *reinterpret_cast<const uint32_t*>(b + pe + 24 + 112 + 3 * 8);
-    const uint32_t dirSize = *reinterpret_cast<const uint32_t*>(b + pe + 24 + 112 + 3 * 8 + 4);
-    const auto* const rf = reinterpret_cast<const RUNTIME_FUNCTION*>(b + dirRva);
-    const uint32_t rva = static_cast<uint32_t>(pc - b);
-    size_t lo = 0, hi = dirSize / sizeof(RUNTIME_FUNCTION);
-    while (lo < hi) {
-        const size_t mid = (lo + hi) / 2;
-        if (rva < rf[mid].BeginAddress) hi = mid;
-        else if (rva >= rf[mid].EndAddress) lo = mid + 1;
-        else {
-            const uint8_t* const info = b + rf[mid].UnwindData;
-            return (info[0] >> 3) & 4 ? nullptr : info;  // UNW_FLAG_CHAININFO
-        }
-    }
-    return nullptr;
-}
-
-// Unwind data for a stub entered by a jump from the middle of a game function: the stub's own 20h, then that function's frame, so a stack walk through the stub arrives at the function's
-// caller (the function itself is not shown). No handler. Prolog size 0 and every code's prolog offset 0: the unwinder applies a code only if pc's offset in the stub is at
-// least the code's offset, and the copied offsets are the game function's, so they are cleared. Unknown codes refuse.
-constexpr size_t kUnwindMax = 4 + 2 * 34;
-size_t BuildUnwind(uint8_t* out, const uint8_t* info)
-{
-    const uint8_t count = info[2];
-    if ((info[0] & 7) != 1 || count > 32) return 0;
-    out[0] = 0x01;
-    out[1] = 0;
-    out[2] = static_cast<uint8_t>(count + 1);
-    out[3] = info[3];
-    out[4] = 0;
-    out[5] = static_cast<uint8_t>(2 | ((0x20 / 8 - 1) << 4));  // UWOP_ALLOC_SMALL 20h
-    memcpy(out + 6, info + 4, count * 2u);
-    for (size_t i = 0; i < count;) {
-        const uint8_t op = out[6 + i * 2 + 1] & 15, opInfo = out[6 + i * 2 + 1] >> 4;
-        size_t slots = 0;
-        switch (op) {
-        case 0: case 2: case 3: case 10: slots = 1; break;  // push, small alloc, frame register, machine frame
-        case 1: slots = opInfo ? 3 : 2; break;              // large alloc
-        case 4: case 8: slots = 2; break;                   // save register, save xmm
-        case 5: case 9: slots = 3; break;                   // the far forms
-        default: return 0;
-        }
-        out[6 + i * 2] = 0;
-        i += slots;
-    }
-    return 6 + count * 2u;
-}
-
-void WriteJmpAbs(uint8_t* m, const void* target)
-{
-    const uint8_t jmpAbs[6] = {0xFF, 0x25, 0, 0, 0, 0};
-    memcpy(m, jmpAbs, 6);
-    memcpy(m + 6, &target, 8);
+    x64::Emitter em(m, 64);
+    em.bytes({0x48, 0x8B, 0xCB, 0x48, 0x83, 0xEC, 0x20})              // mov rcx,rbx; sub rsp,20h
+      .movRax(reinterpret_cast<uintptr_t>(target))
+      .bytes({0xFF, 0xD0, 0x48, 0x83, 0xC4, 0x20})                    // call rax; add rsp,20h
+      .bytes(displaced, kResetLen)
+      .jmpAbs(back);
+    return em.ok() ? em.size() : 65;
 }
 
 bool AllocTables(bool proof)
@@ -893,13 +774,10 @@ bool InstallLumenCardsNarrow(bool beforeGameCode, int key)
     if (!Discover(game, &f, &why)) { Log("[lumennarrow] LumenCardsNarrow: %s: not installed", why); return false; }
     if (!DiscoverReset(game, f.o.list, f.o.groupList, &f.resetSite, &why)) { Log("[lumennarrow] LumenCardsNarrow: %s: not installed", why); return false; }
     if (!game.data.Contains(f.o.uploadEvery)) { Log("[lumennarrow] LumenCardsNarrow: r.LumenScene.UploadEveryFrame not in .data: not installed"); return false; }
-    LARGE_INTEGER fq;
-    QueryPerformanceFrequency(&fq);
-    g_qpcToMs = 1000.0 / static_cast<double>(fq.QuadPart);
     const int startMode = KeyValue(key);
     if (!AllocTables(startMode == 2)) { Log("[lumennarrow] LumenCardsNarrow: no memory: not installed"); return false; }
     // The block: loop stub, reset stub, (lab) upload jump, their unwind data, the function table.
-    constexpr size_t kOffReset = kStubBytes, kOffUpload = kOffReset + 64, kOffU1 = kOffUpload + 16, kOffU2 = kOffU1 + kUnwindMax, kOffTable = kOffU2 + kUnwindMax, kBlock = kOffTable + 2 * sizeof(RUNTIME_FUNCTION);
+    constexpr size_t kOffReset = kStubBytes, kOffUpload = kOffReset + 64, kOffU1 = kOffUpload + 16, kOffU2 = kOffU1 + render::kUnwindCopyMax, kOffTable = kOffU2 + render::kUnwindCopyMax, kBlock = kOffTable + 2 * sizeof(RUNTIME_FUNCTION);
     uint8_t* const mem = AllocNearGame(kBlock);
     if (!mem) { Log("[lumennarrow] LumenCardsNarrow: no memory near the game's code: not installed"); return false; }
     const size_t len = BuildStub(mem, reinterpret_cast<const void*>(&Decide), f.site, f.site + kSiteLen, f.exitTo);
@@ -910,14 +788,15 @@ bool InstallLumenCardsNarrow(bool beforeGameCode, int key)
         return false;
     }
     uint8_t resetJmp[16]{}, loopJmp[16]{};
-    if (!BuildJmpBytes(f.resetSite, kResetLen, mem + kOffReset, resetJmp) || !BuildJmpBytes(f.site, kSiteLen, mem, loopJmp)) {
+    if (!render::BuildRelJmpBytes(f.resetSite, kResetLen, mem + kOffReset, resetJmp) ||
+        !render::BuildRelJmpBytes(f.site, kSiteLen, mem, loopJmp)) {
         FreeOwnCode(mem);
         Log("[lumennarrow] LumenCardsNarrow: stubs out of reach: not installed");
         return false;
     }
-    const uint8_t* const infoLoop = FindUnwindInfo(game, f.site);
-    const uint8_t* const infoReset = FindUnwindInfo(game, f.resetSite);
-    const bool unwind = infoLoop && infoReset && BuildUnwind(mem + kOffU1, infoLoop) && BuildUnwind(mem + kOffU2, infoReset);
+    const uint8_t* const infoLoop = render::FindUnwindInfo(game, f.site);
+    const uint8_t* const infoReset = render::FindUnwindInfo(game, f.resetSite);
+    const bool unwind = infoLoop && infoReset && render::BuildMidFuncUnwind(mem + kOffU1, infoLoop) && render::BuildMidFuncUnwind(mem + kOffU2, infoReset);
     if (!unwind) {
         FreeOwnCode(mem);
         Log("[lumennarrow] LumenCardsNarrow: missing unwind data for non-leaf stubs: aborted before any EXE write");
@@ -966,19 +845,19 @@ bool LumenListsResetObserve(void (*observer)(const void*), const char** why)
         Sites f{};
         if (!Discover(game, &f, why)) return false;
         if (!DiscoverReset(game, f.o.list, f.o.groupList, &f.resetSite, why)) return false;
-        constexpr size_t kOffU = 64, kOffTable = kOffU + kUnwindMax, kBlock = kOffTable + sizeof(RUNTIME_FUNCTION);
+        constexpr size_t kOffU = 64, kOffTable = kOffU + render::kUnwindCopyMax, kBlock = kOffTable + sizeof(RUNTIME_FUNCTION);
         uint8_t* const mem = AllocNearGame(kBlock);
         if (!mem) { *why = "no memory near the game's code"; return false; }
         const size_t len = BuildResetStub(mem, reinterpret_cast<const void*>(&ResetOnlyHook), f.resetSite, f.resetSite + kResetLen);
         if (len > kOffU) { FreeOwnCode(mem); *why = "stub too long"; return false; }
         uint8_t resetJmp[16]{};
-        if (!BuildJmpBytes(f.resetSite, kResetLen, mem, resetJmp)) { FreeOwnCode(mem); *why = "reset stub out of reach"; return false; }
-        const uint8_t* const info = FindUnwindInfo(game, f.resetSite);
+        if (!render::BuildRelJmpBytes(f.resetSite, kResetLen, mem, resetJmp)) { FreeOwnCode(mem); *why = "reset stub out of reach"; return false; }
+        const uint8_t* const info = render::FindUnwindInfo(game, f.resetSite);
         auto* const table = reinterpret_cast<RUNTIME_FUNCTION*>(mem + kOffTable);
         table[0].BeginAddress = 0;
         table[0].EndAddress = static_cast<DWORD>(len);
         table[0].UnwindData = static_cast<DWORD>(kOffU);
-        const bool unwind = info && BuildUnwind(mem + kOffU, info);
+        const bool unwind = info && render::BuildMidFuncUnwind(mem + kOffU, info);
         if (!unwind) { FreeOwnCode(mem); *why = "missing unwind data for reset-only stub"; return false; }
         if (!rollback::SealExecMemoryOrFree(mem, kBlock, "lumennarrow")) { *why = "could not make reset-only stub executable"; return false; }
         if (!rollback::RegisterUnwindOrFree(mem, table, 1, "lumennarrow")) { *why = "could not register unwind data for reset-only stub"; return false; }
@@ -1001,6 +880,28 @@ bool LumenListsResetObserve(void (*observer)(const void*), const char** why)
 }
 
 // ---- self-test ----
+#ifdef OPF_SELFTEST
+namespace {
+constexpr size_t kStubCallReturn = 3 + 3 + 3 + 5 + 4 + 10 + 2;
+constexpr size_t kResetCallReturn = 3 + 4 + 10 + 2;
+
+bool PatchJmp(uint8_t* site, size_t len, uint8_t* stub)
+{
+    uint8_t jmp[16]{};
+    if (!render::BuildRelJmpBytes(site, len, stub, jmp)) return false;
+    const rollback::PatchSite patchSite = rollback::PatchSite::MakeCode(site, jmp, len);
+    return rollback::ApplyPatchTransaction(
+        std::span<const rollback::PatchSite>(&patchSite, 1), nullptr, {}, /*liveExposed=*/false, "lumennarrow").applied;
+}
+
+bool PatchCall(uint8_t* call, uint8_t* target)
+{
+    const rollback::PatchSite patchSite = render::MakeRel32DispSite(call, target);
+    return patchSite.snapshotOk && rollback::ApplyPatchTransaction(
+        std::span<const rollback::PatchSite>(&patchSite, 1), nullptr, {}, /*liveExposed=*/false, "lumennarrow").applied;
+}
+}  // namespace
+
 int LumenNarrowTestDiscover(const GameModule& game, uint32_t* rvas, uint32_t* offs)
 {
     Sites f{};
@@ -1135,8 +1036,8 @@ Exec BuildExec(const void* decide, const void* resetFn)
     static const uint8_t kDisplacedReset[kResetLen] = {0x81, 0xBB, 0x7C, 0x06, 0x00, 0x00, 0x00, 0x04, 0x00, 0x00};  // cmp dword ptr [rbx+67Ch],400h
     BuildStub(stubLoop, decide, kDisplacedLoop, landStock, landHandled);
     BuildResetStub(stubReset, resetFn, kDisplacedReset, landReset);
-    WriteJmpAbs(jmpLoop, stubLoop);
-    WriteJmpAbs(jmpReset, stubReset);
+    render::WriteJmpAbs(jmpLoop, stubLoop);
+    render::WriteJmpAbs(jmpReset, stubReset);
     FlushInstructionCache(GetCurrentProcess(), mem, 4096);
     x.mem = mem;
     x.loop = reinterpret_cast<LoopThunk>(loop);
@@ -1187,10 +1088,10 @@ int LumenNarrowTestUnwind(const GameModule& game)
     Sites f{};
     const char* why = "";
     if (!Discover(game, &f, &why) || !DiscoverReset(game, f.o.list, f.o.groupList, &f.resetSite, &why)) { FreeOwnCode(mem); return 1; }
-    const uint8_t* const infoLoop = FindUnwindInfo(game, f.site);
-    const uint8_t* const infoReset = FindUnwindInfo(game, f.resetSite);
+    const uint8_t* const infoLoop = render::FindUnwindInfo(game, f.site);
+    const uint8_t* const infoReset = render::FindUnwindInfo(game, f.resetSite);
     if (!infoLoop || !infoReset) { FreeOwnCode(mem); return 1; }
-    if (!BuildUnwind(mem + 1024, infoLoop) || !BuildUnwind(mem + 1152, infoReset)) fail |= 2;
+    if (!render::BuildMidFuncUnwind(mem + 1024, infoLoop) || !render::BuildMidFuncUnwind(mem + 1152, infoReset)) fail |= 2;
     auto* const table = reinterpret_cast<RUNTIME_FUNCTION*>(mem + 2048);
     table[0].BeginAddress = 0;
     table[0].EndAddress = static_cast<DWORD>(lenLoop);
@@ -1472,9 +1373,6 @@ int LumenNarrowTestLogic()
     if (!g_slots || !g_own || !g_queueFull || !g_pairs) return -1;
     const Exec x = BuildExec(reinterpret_cast<const void*>(&Decide), reinterpret_cast<const void*>(&ResetHook));
     if (!x.mem) return -1;
-    LARGE_INTEGER fq;
-    QueryPerformanceFrequency(&fq);
-    g_qpcToMs = 1000.0 / static_cast<double>(fq.QuadPart);
     g_ready = true;
     g_failed = false;
     g_mode = 1;
@@ -1884,9 +1782,6 @@ bool LumenCardsNarrowTestLargeListUnit()
     if (!g_slots || !g_own || !g_queueFull || !g_pairs) return false;
     const Exec x = BuildExec(reinterpret_cast<const void*>(&Decide), reinterpret_cast<const void*>(&ResetHook));
     if (!x.mem) return false;
-    LARGE_INTEGER fq;
-    QueryPerformanceFrequency(&fq);
-    g_qpcToMs = 1000.0 / static_cast<double>(fq.QuadPart);
     g_ready = true;
     g_failed = false;
     g_mode = 1;
@@ -1952,76 +1847,6 @@ bool LumenCardsNarrowTestLargeListUnit()
     return ok;
 }
 
-namespace {
-struct NarrowRbState {
-    bool failProtect = false;
-    bool failFlush = false;
-    bool failAddFn = false;
-    int failWriteAt = 0;
-    bool failRestore = false;
-    int writeCalls = 0;
-    int addFnCalls = 0;
-    int delFnCalls = 0;
-    int freeCalls = 0;
-    int tornCalls = 0;
-};
-NarrowRbState* g_narrowRb = nullptr;
-void NarrowRbOnTorn(const char*, const void*, size_t, void*)
-{
-    if (g_narrowRb) ++g_narrowRb->tornCalls;
-}
-BOOL NarrowRbProtect(void* a, size_t n, DWORD p, DWORD* o)
-{
-    if (g_narrowRb && g_narrowRb->failProtect) return FALSE;
-    return VirtualProtect(a, n, p, o);
-}
-BOOL NarrowRbFlush(HANDLE h, const void* a, size_t n)
-{
-    if (g_narrowRb && g_narrowRb->failFlush) return FALSE;
-    return FlushInstructionCache(h, a, n);
-}
-BOOLEAN NarrowRbAddFn(PRUNTIME_FUNCTION rf, DWORD cnt, DWORD64 base)
-{
-    if (g_narrowRb) {
-        ++g_narrowRb->addFnCalls;
-        if (g_narrowRb->failAddFn) return FALSE;
-    }
-    return RtlAddFunctionTable(rf, cnt, base);
-}
-BOOLEAN NarrowRbDelFn(PRUNTIME_FUNCTION rf)
-{
-    if (g_narrowRb) ++g_narrowRb->delFnCalls;
-    return RtlDeleteFunctionTable(rf);
-}
-BOOL NarrowRbFree(void* base)
-{
-    if (g_narrowRb) ++g_narrowRb->freeCalls;
-    return FreeOwnCode(base);
-}
-bool NarrowRbWrite(void* at, std::span<const uint8_t> bytes)
-{
-    if (!g_narrowRb) return WriteCode(at, bytes);
-    const int call = ++g_narrowRb->writeCalls;
-    if (g_narrowRb->failWriteAt > 0 && call == g_narrowRb->failWriteAt) {
-        // Leave partial 4-of-7-byte tear on the failing site before returning false
-        const size_t tear = bytes.size() > 4 ? 4 : bytes.size();
-        DWORD old = 0;
-        if (VirtualProtect(at, bytes.size(), PAGE_EXECUTE_READWRITE, &old) != FALSE) {
-            memcpy(at, bytes.data(), tear);
-            VirtualProtect(at, bytes.size(), old, &old);
-        }
-        return false;
-    }
-    if (g_narrowRb->failWriteAt > 0 && call > g_narrowRb->failWriteAt && g_narrowRb->failRestore) return false;
-    DWORD old = 0;
-    if (VirtualProtect(at, bytes.size(), PAGE_EXECUTE_READWRITE, &old) == FALSE) return false;
-    memcpy(at, bytes.data(), bytes.size());
-    VirtualProtect(at, bytes.size(), old, &old);
-    FlushInstructionCache(GetCurrentProcess(), at, bytes.size());
-    return true;
-}
-}  // namespace
-
 // Self-test (rollback): exercises LumenCardsNarrow's RX seal, fail-closed unwind registration, and 2-site transaction
 // rollback/retention using real unwind info from `game` on private code copies. Returns nullptr on pass.
 const char* LumenNarrowTestRollback(const GameModule& game)
@@ -2030,8 +1855,8 @@ const char* LumenNarrowTestRollback(const GameModule& game)
     const char* why = "";
     if (!Discover(game, &f, &why) || !DiscoverReset(game, f.o.list, f.o.groupList, &f.resetSite, &why))
         return "lumennarrow rollback: discover failed";
-    const uint8_t* const infoLoop = FindUnwindInfo(game, f.site);
-    const uint8_t* const infoReset = FindUnwindInfo(game, f.resetSite);
+    const uint8_t* const infoLoop = render::FindUnwindInfo(game, f.site);
+    const uint8_t* const infoReset = render::FindUnwindInfo(game, f.resetSite);
     if (!infoLoop || !infoReset) return "lumennarrow rollback: missing real unwind info";
 
     uint8_t* const fakeExe = AllocNearGame(4096);
@@ -2049,8 +1874,9 @@ const char* LumenNarrowTestRollback(const GameModule& game)
         return memcmp(sReset, origReset, kResetLen) == 0 && memcmp(sLoop, origLoop, kSiteLen) == 0;
     };
 
-    constexpr size_t kOffReset = kStubBytes, kOffUpload = kOffReset + 64, kOffU1 = kOffUpload + 16, kOffU2 = kOffU1 + kUnwindMax,
-                     kOffTable = kOffU2 + kUnwindMax, kBlock = kOffTable + 2 * sizeof(RUNTIME_FUNCTION);
+    constexpr size_t kOffReset = kStubBytes, kOffUpload = kOffReset + 64, kOffU1 = kOffUpload + 16,
+                     kOffU2 = kOffU1 + render::kUnwindCopyMax, kOffTable = kOffU2 + render::kUnwindCopyMax,
+                     kBlock = kOffTable + 2 * sizeof(RUNTIME_FUNCTION);
     auto runTx = [&](const rollback::RollbackOps& ops, bool dropUnwind, rollback::RollbackOutcome* outRo) -> bool {
         uint8_t* const mem = AllocNearGame(kBlock);
         if (!mem) return false;
@@ -2058,22 +1884,20 @@ const char* LumenNarrowTestRollback(const GameModule& game)
         const size_t lenReset = BuildResetStub(mem + kOffReset, reinterpret_cast<const void*>(&ResetHook), sReset, sReset + kResetLen);
         uint8_t resetJmp[16]{}, loopJmp[16]{};
         if (len > kStubBytes || lenReset > kOffUpload - kOffReset ||
-            !BuildJmpBytes(sReset, kResetLen, mem + kOffReset, resetJmp) || !BuildJmpBytes(sLoop, kSiteLen, mem, loopJmp)) {
+            !render::BuildRelJmpBytes(sReset, kResetLen, mem + kOffReset, resetJmp) ||
+            !render::BuildRelJmpBytes(sLoop, kSiteLen, mem, loopJmp)) {
             (ops.freeCode ? ops.freeCode : &FreeOwnCode)(mem);
             return false;
         }
-        const bool unwind = !dropUnwind && BuildUnwind(mem + kOffU1, infoLoop) && BuildUnwind(mem + kOffU2, infoReset);
+        const bool unwind = !dropUnwind && render::BuildMidFuncUnwind(mem + kOffU1, infoLoop) &&
+                            render::BuildMidFuncUnwind(mem + kOffU2, infoReset);
         if (!unwind) {
             (ops.freeCode ? ops.freeCode : &FreeOwnCode)(mem);
             return false;
         }
         auto* const table = reinterpret_cast<RUNTIME_FUNCTION*>(mem + kOffTable);
-        table[0].BeginAddress = 0;
-        table[0].EndAddress = static_cast<DWORD>(len);
-        table[0].UnwindData = static_cast<DWORD>(kOffU1);
-        table[1].BeginAddress = static_cast<DWORD>(kOffReset);
-        table[1].EndAddress = static_cast<DWORD>(kOffReset + lenReset);
-        table[1].UnwindData = static_cast<DWORD>(kOffU2);
+        table[0] = RUNTIME_FUNCTION{0u, static_cast<DWORD>(len), static_cast<DWORD>(kOffU1)};
+        table[1] = RUNTIME_FUNCTION{static_cast<DWORD>(kOffReset), static_cast<DWORD>(kOffReset + lenReset), static_cast<DWORD>(kOffU2)};
         if (!rollback::SealExecMemoryOrFree(mem, kBlock, "lumennarrow-test", ops)) return false;
         if (!rollback::RegisterUnwindOrFree(mem, table, 2, "lumennarrow-test", ops)) return false;
         const rollback::PatchSite patchSites[2] = {
@@ -2087,63 +1911,39 @@ const char* LumenNarrowTestRollback(const GameModule& game)
     };
 
     const char* fail = nullptr;
-    // 1. Missing unwind / RX protect failure / flush failure / RtlAddFunctionTable failure all abort before EXE write
     for (int mode = 0; mode < 4 && !fail; ++mode) {
         resetSites();
-        NarrowRbState st{};
+        render::RollbackHarness st{};
         st.failProtect = (mode == 1);
         st.failFlush = (mode == 2);
         st.failAddFn = (mode == 3);
-        g_narrowRb = &st;
-        rollback::RollbackOps ops{};
-        ops.protectMem = &NarrowRbProtect;
-        ops.flushCache = &NarrowRbFlush;
-        ops.addFnTable = &NarrowRbAddFn;
-        ops.deleteFnTable = &NarrowRbDelFn;
-        ops.freeCode = &NarrowRbFree;
-        ops.writeCode = &NarrowRbWrite;
-        const bool ok = runTx(ops, mode == 0, nullptr);
-        g_narrowRb = nullptr;
+        render::RollbackHarnessScope scope(st);
+        const bool ok = runTx(st.MakeOps(), mode == 0, nullptr);
         if (ok || !sitesStock() || st.writeCalls != 0 || st.freeCalls != 1)
             fail = "lumennarrow rollback: prep failure must abort before EXE write and free mem";
         else if (mode < 3 && st.addFnCalls != 0)
             fail = "lumennarrow rollback: missing unwind or RX/flush failure must abort before RtlAddFunctionTable";
     }
-
-    // 2. Partial 2-site transaction (reset succeeds, loop tears 4-of-7 bytes and fails): restores BOTH sites, deletes unwind, frees mem
     if (!fail) {
         resetSites();
-        NarrowRbState st{};
+        render::RollbackHarness st{};
         st.failWriteAt = 2;
-        g_narrowRb = &st;
-        rollback::RollbackOps ops{};
-        ops.addFnTable = &NarrowRbAddFn;
-        ops.deleteFnTable = &NarrowRbDelFn;
-        ops.freeCode = &NarrowRbFree;
-        ops.writeCode = &NarrowRbWrite;
+        st.partialBytes = 4;
+        render::RollbackHarnessScope scope(st);
         rollback::RollbackOutcome ro{};
-        const bool ok = runTx(ops, false, &ro);
-        g_narrowRb = nullptr;
+        const bool ok = runTx(st.MakeOps(false, false, true, false), false, &ro);
         if (ok || !sitesStock() || !ro.allRestored || !ro.unwindDeleted || !ro.codeFreed || !ro.canClearOriginals)
             fail = "lumennarrow rollback: partial 2-site failure must roll back both sites, delete unwind, and free mem";
     }
-
-    // 3. Incomplete rollback with 4-of-7 torn bytes invokes onTornInstruction and retains mem + unwind permanently
     if (!fail) {
         resetSites();
-        NarrowRbState st{};
+        render::RollbackHarness st{};
         st.failWriteAt = 2;
+        st.partialBytes = 4;
         st.failRestore = true;
-        g_narrowRb = &st;
-        rollback::RollbackOps ops{};
-        ops.addFnTable = &NarrowRbAddFn;
-        ops.deleteFnTable = &NarrowRbDelFn;
-        ops.freeCode = &NarrowRbFree;
-        ops.writeCode = &NarrowRbWrite;
-        ops.onTornInstruction = &NarrowRbOnTorn;
+        render::RollbackHarnessScope scope(st);
         rollback::RollbackOutcome ro{};
-        const bool ok = runTx(ops, false, &ro);
-        g_narrowRb = nullptr;
+        const bool ok = runTx(st.MakeOps(false, false, true, true), false, &ro);
         if (ok || ro.allRestored || ro.unwindDeleted || ro.codeFreed || ro.canClearOriginals || st.freeCalls != 0 ||
             !ro.tornInstruction || st.tornCalls != 1)
             fail = "lumennarrow rollback: unrepairable torn write must invoke onTornInstruction and retain mem/unwind";
@@ -2152,5 +1952,6 @@ const char* LumenNarrowTestRollback(const GameModule& game)
     FreeOwnCode(fakeExe);
     return fail;
 }
+#endif  // OPF_SELFTEST
 
 }  // namespace opf

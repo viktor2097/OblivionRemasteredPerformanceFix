@@ -42,7 +42,10 @@
 // preparation's, insert = CellBufferPacedEvict's), exactly three request calls in the grid change, the grid change's no-shift
 // branch (load flags, bBackgroundCellLoads, its loading test).
 #include "common.h"
-#include "../core/rollback_safe.h"
+#include "detour.h"
+#include "pattern.h"
+#include "rollback_safe.h"
+#include "util.h"
 
 #include <atomic>
 #include <cstring>
@@ -128,20 +131,6 @@ std::atomic<uint64_t> c_requests{0}, c_dupes{0}, c_full{0}, c_loaded{0}, c_alrea
     c_us{0}, c_maxUs{0}, c_over1{0}, c_over2{0}, c_over4{0}, c_cleared{0};
 uint64_t g_logged = ~0ull;
 
-uint64_t Us()
-{
-    static LARGE_INTEGER f{};
-    if (!f.QuadPart) QueryPerformanceFrequency(&f);
-    LARGE_INTEGER t;
-    QueryPerformanceCounter(&t);
-    return QpcToMicroseconds(static_cast<uint64_t>(t.QuadPart), static_cast<uint64_t>(f.QuadPart));
-}
-
-void Max(std::atomic<uint64_t>& m, uint64_t v)
-{
-    if (v > m.load(std::memory_order_relaxed)) m.store(v, std::memory_order_relaxed);
-}
-
 uint8_t* CallTarget(const uint8_t* at) { return RipTarget(at, 1, 5); }
 
 void Note(uint64_t world, int32_t x, int32_t y)
@@ -219,7 +208,7 @@ void Step(uint8_t* tes)
                 continue;
             }
         }
-        const uint64_t t0 = Us();
+        const uint64_t t0 = util::NowUs();
         cell = g.s.load(world, r.x, r.y);
         if (cell) {
             const uint8_t st = cell[kCellState];
@@ -230,14 +219,14 @@ void Step(uint8_t* tes)
                 g.s.insert(reinterpret_cast<uint64_t>(tes), reinterpret_cast<uint64_t>(cell));
             }
         }
-        const uint64_t us = Us() - t0;
+        const uint64_t us = util::NowUs() - t0;
         if (!cell) {
             c_noCell.fetch_add(1, std::memory_order_relaxed);
             return;  // the load ran (or looked): one per frame either way
         }
         c_loaded.fetch_add(1, std::memory_order_relaxed);
         c_us.fetch_add(us, std::memory_order_relaxed);
-        Max(c_maxUs, us);
+        util::AtomicMax(c_maxUs, us);
         if (us > 1000) c_over1.fetch_add(1, std::memory_order_relaxed);
         if (us > 2000) c_over2.fetch_add(1, std::memory_order_relaxed);
         if (us > 4000) c_over4.fetch_add(1, std::memory_order_relaxed);
@@ -347,12 +336,9 @@ bool RowPreloadDiscover(const GameModule& game, RowPreloadSites* out, const char
 {
     *missing = nullptr;
     auto one = [&](const char* pat, const char* what) -> uint8_t* {
-        const auto hits = FindAll(game.text, ParsePattern(pat));
-        if (hits.size() != 1) {
-            *missing = what;
-            return nullptr;
-        }
-        return hits[0];
+        uint8_t* const hit = pat::FindUnique(game.text, pat);
+        if (!hit) *missing = what;
+        return hit;
     };
     uint8_t* const stub = one(kStub, "the cell request stub");
     if (!stub) return false;
@@ -438,21 +424,16 @@ bool InstallRowPreload(bool beforeGameCode)
     }
     rollback::PatchSite sites[3]{};
     for (int i = 0; i < 3; ++i) {
-        const int64_t rel = mem - (rs.calls[i] + 5);
-        if (rel != static_cast<int32_t>(rel)) {
+        if (!util::FitsRel32(rs.calls[i] + 5, mem)) {
             FreeOwnCode(mem);
             Log("[rowpreload] RowPreload: the stub is out of reach, not installed");
             return false;
         }
         uint8_t code[5] = {0xE8};
-        const int32_t r32 = static_cast<int32_t>(rel);
-        memcpy(code + 1, &r32, 4);
+        util::WriteUnaligned<int32_t>(code + 1, static_cast<int32_t>(mem - (rs.calls[i] + 5)));
         sites[i] = rollback::PatchSite::MakeCode(rs.calls[i], code, sizeof code);
     }
-    const uint8_t jmpAbs[6] = {0xFF, 0x25, 0, 0, 0, 0};
-    void* const hook = reinterpret_cast<void*>(&RequestHook);
-    memcpy(mem, jmpAbs, 6);
-    memcpy(mem + 6, &hook, 8);
+    x64::Emitter(mem, 64).jmpAbs(reinterpret_cast<void*>(&RequestHook));
     if (!rollback::SealExecMemoryOrFree(mem, 4096, "rowpreload")) {
         return false;
     }
@@ -523,6 +504,7 @@ void LogRowPreloadStats()
         static_cast<unsigned long long>(c_skipTail.load()), static_cast<unsigned long long>(c_skipUnsafe.load()));
 }
 
+#ifdef OPF_SELFTEST
 // ---- self-test ----
 void RowPreloadTestSetup(const RowPreloadFakes* f)
 {
@@ -563,5 +545,6 @@ RowPreloadTestCounts RowPreloadTestRead()
             c_hits.load(), c_unused.load(), c_skipBusy.load(), c_skipSettle.load(), c_skipFrozen.load(), c_skipTail.load(),
             c_skipUnsafe.load(), c_cleared.load(), g.nReq};
 }
+#endif
 
 }  // namespace opf

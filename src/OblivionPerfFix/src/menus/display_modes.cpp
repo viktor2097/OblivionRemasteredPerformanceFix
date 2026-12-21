@@ -23,7 +23,8 @@
 // EnumDisplaySettingsW (one pointer write, safe at any time); GetMonitorsInfo is found by its reference to the string
 // "EDID" and its calls through that slot.
 #include "common.h"
-#include "../core/rollback_safe.h"
+#include "rollback_safe.h"
+#include "util.h"
 
 #include <intrin.h>
 
@@ -70,7 +71,9 @@ void** g_slot = nullptr;
 uint8_t* g_edidRef = nullptr;
 uintptr_t g_returns[kMaxSites] = {};
 size_t g_numReturns = 0;
+#ifdef OPF_SELFTEST
 bool g_anyCaller = false;               // self-test only
+#endif
 std::atomic<bool> g_enabled{true};
 std::atomic<int> g_writeCheck{0};       // 0 = not yet, 1 = Windows writes as expected, -1 = it does not (fix off)
 SRWLOCK g_lock = SRWLOCK_INIT;
@@ -83,20 +86,15 @@ uint64_t g_readsLogged = 0;
 
 bool IsSite(uintptr_t ret)
 {
+#ifdef OPF_SELFTEST
     if (g_anyCaller) return true;
+#endif
     for (size_t i = 0; i < g_numReturns; ++i)
         if (g_returns[i] == ret) return true;
     return false;
 }
 
 bool SameDevice(const wchar_t* a, LPCWSTR b) { return b && _wcsicmp(a, b) == 0; }
-
-uint64_t Ticks()
-{
-    LARGE_INTEGER t;
-    QueryPerformanceCounter(&t);
-    return static_cast<uint64_t>(t.QuadPart);
-}
 
 // Windows' reply for one mode into our own buffer (as the game's loops call it: zeroed, dmDriverExtra 0).
 BOOL Read(EnumFn real, LPCWSTR device, DWORD mode, DEVMODEW& out)
@@ -202,11 +200,11 @@ BOOL Begin(EnumFn real, LPCWSTR device, DEVMODEW* dm)
         wcsnlen(device, CCHDEVICENAME + 1) > CCHDEVICENAME || !WriteCheck(real, device))
         return real(device, 0, dm);
     g_reads.fetch_add(1, std::memory_order_relaxed);
-    const uint64_t t0 = Ticks();
+    const uint64_t t0 = util::NowTicks();
     BOOL mode0 = FALSE;
     if (const auto list = Find(device)) {
         const int changed = CheckCopy(real, device, *list, dm, &mode0);
-        g_checkTicks.fetch_add(Ticks() - t0, std::memory_order_relaxed);
+        g_checkTicks.fetch_add(util::NowTicks() - t0, std::memory_order_relaxed);
         if (!changed) {
             s.list = list;
             s.next = 1;
@@ -242,7 +240,7 @@ void Record(Session& s, LPCWSTR device, BOOL r, const DEVMODEW* dm)
         memcpy(l.current, &cur, l.written);
         Publish(std::const_pointer_cast<const ModeList>(s.recording));
         g_recorded.fetch_add(1, std::memory_order_relaxed);
-        g_recordTicks.fetch_add(Ticks() - s.started, std::memory_order_relaxed);
+        g_recordTicks.fetch_add(util::NowTicks() - s.started, std::memory_order_relaxed);
     }
     s = {};
 }
@@ -372,8 +370,6 @@ void LogDisplayModeCacheStats()
     const uint64_t reads = g_reads.load();
     if (!g_slot || reads == g_readsLogged) return;
     g_readsLogged = reads;
-    LARGE_INTEGER f;
-    QueryPerformanceFrequency(&f);
     const uint64_t fromCopy = g_fromCopy.load(), checks = fromCopy + g_changedCurrent + g_changedMode0 + g_changedProbe + g_changedEnd;
     const uint64_t recorded = g_recorded.load();
     Log("[display] mode list reads: %llu (from the kept copy %llu, from Windows %llu; copy out of date: current mode %llu, "
@@ -383,10 +379,11 @@ void LogDisplayModeCacheStats()
         static_cast<unsigned long long>(g_fromWindows.load()), static_cast<unsigned long long>(g_changedCurrent.load()),
         static_cast<unsigned long long>(g_changedMode0.load()), static_cast<unsigned long long>(g_changedProbe.load()),
         static_cast<unsigned long long>(g_changedEnd.load()), static_cast<unsigned long long>(g_modesAnswered.load()),
-        checks ? 1000.0 * static_cast<double>(g_checkTicks.load()) / static_cast<double>(f.QuadPart) / static_cast<double>(checks) : 0.0,
-        recorded ? 1000.0 * static_cast<double>(g_recordTicks.load()) / static_cast<double>(f.QuadPart) / static_cast<double>(recorded) : 0.0);
+        checks ? util::TicksToMs(g_checkTicks.load()) / static_cast<double>(checks) : 0.0,
+        recorded ? util::TicksToMs(g_recordTicks.load()) / static_cast<double>(recorded) : 0.0);
 }
 
+#ifdef OPF_SELFTEST
 bool DisplayModeCacheInfo(DisplayModeCacheInfoOut* out)
 {
     if (!g_numReturns) return false;
@@ -412,5 +409,6 @@ void* DisplayModeCacheTestSetup(void* fakeReal, bool anyCaller)
     t_session = {};
     return reinterpret_cast<void*>(&EnumDisplaySettingsHook);
 }
+#endif
 
 }  // namespace opf

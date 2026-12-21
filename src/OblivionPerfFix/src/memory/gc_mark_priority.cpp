@@ -36,7 +36,9 @@
 // it are identical. Only which thread gets a core when changes; stock already lets any worker or the game thread run any
 // context. Key 0 (live): the wrapper calls the thunk and does nothing else.
 #include "common.h"
-#include "../core/rollback_safe.h"
+#include "detour.h"
+#include "rollback_safe.h"
+#include "util.h"
 
 #include <windows.h>
 
@@ -127,19 +129,12 @@ bool Patch(const GameModule& game, const char** why)
     if (!stubs) { *why = "no memory near the game's code"; return false; }
     rollback::PatchSite patchSites[2]{};
     for (int i = 0; i < 2; ++i) {
-        const int64_t d = (stubs + 16 * i) - (lea[i] + 7);
-        if (d != static_cast<int32_t>(d)) { FreeOwnCode(stubs); *why = "out of reach"; return false; }
-        const int32_t disp = static_cast<int32_t>(d);
-        uint8_t bytes[4];
-        memcpy(bytes, &disp, 4);
-        patchSites[i] = rollback::PatchSite::MakeCode(lea[i] + 3, bytes, sizeof bytes);
+        if (!util::FitsRel32(lea[i] + 7, stubs + 16 * i)) { FreeOwnCode(stubs); *why = "out of reach"; return false; }
+        const int32_t disp = static_cast<int32_t>((stubs + 16 * i) - (lea[i] + 7));
+        patchSites[i] = rollback::PatchSite::MakeCode(lea[i] + 3, &disp, sizeof disp);
     }
     void* const wraps[2] = {reinterpret_cast<void*>(&Wrap<0>), reinterpret_cast<void*>(&Wrap<1>)};
-    const uint8_t jmpAbs[6] = {0xFF, 0x25, 0, 0, 0, 0};  // jmp [rip+0]; dq target
-    for (int i = 0; i < 2; ++i) {
-        memcpy(stubs + 16 * i, jmpAbs, sizeof jmpAbs);
-        memcpy(stubs + 16 * i + sizeof jmpAbs, &wraps[i], sizeof(void*));
-    }
+    for (int i = 0; i < 2; ++i) x64::Emitter(stubs + 16 * i, 16).jmpAbs(wraps[i]);
     if (!rollback::SealExecMemoryOrFree(stubs, 32, "gcmark")) {
         *why = "stub protection";
         return false;
@@ -211,6 +206,7 @@ void LogGcMarkPriorityStats()
 }
 
 
+#ifdef OPF_SELFTEST
 // ---- self-test ----
 bool GcMarkPriorityTestFind(const GameModule& game, uint32_t rva[5])
 {
@@ -252,4 +248,5 @@ void GcMarkPriorityTestCounts(uint64_t out[3])
     out[1] = s_raised.load();
     out[2] = s_failed.load();
 }
+#endif
 }  // namespace opf

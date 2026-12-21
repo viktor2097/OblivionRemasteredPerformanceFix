@@ -48,6 +48,7 @@
 // written, one log line. Later ini changes take a restart (logged once). The search (two passes over .text) runs under the
 // loader lock in DllMain: its time is in the log line.
 #include "common.h"
+#include "render_common.h"
 
 #include <windows.h>
 
@@ -120,8 +121,7 @@ bool FindIndirectArgBufferPool()
 {
     if (g_findDone) return g_findOk;
     g_findDone = true;
-    LARGE_INTEGER t0, t1, freq;
-    QueryPerformanceCounter(&t0);
+    const uint64_t t0 = util::NowTicks();
     const GameModule& game = Game();
     const uint8_t* const name = FindWideOnce(game.rdata, kName, sizeof(kName));
     if (!name) {
@@ -181,13 +181,11 @@ bool FindIndirectArgBufferPool()
     g_vtableSlot = vtable;
     g_targetSlot = target;
     g_findOk = true;
-    QueryPerformanceCounter(&t1);
-    QueryPerformanceFrequency(&freq);
     Log("[indirectargs] d3d12.AllowPoolAllocateIndirectArgBuffers at exe+0x%X (now %d, flags 0x%llX; its test at exe+0x%X; "
         "auto-object exe+0x%X; search %.1f ms)",
         static_cast<unsigned>(v8 - game.base), *var, static_cast<unsigned long long>(flags),
         static_cast<unsigned>(test - game.base), static_cast<unsigned>(reinterpret_cast<uint8_t*>(vtable) - game.base),
-        1000.0 * static_cast<double>(t1.QuadPart - t0.QuadPart) / static_cast<double>(freq.QuadPart));
+        util::TicksToMs(util::NowTicks() - t0));
     return true;
 }
 
@@ -248,6 +246,7 @@ void IndirectArgBufferPoolTick(int key)
     }
 }
 
+#ifdef OPF_SELFTEST
 bool IndirectArgBufferPoolApplied() { return g_applied; }
 int32_t* IndirectArgBufferPoolVar() { return g_findOk ? g_var : nullptr; }
 uint64_t* IndirectArgBufferPoolVtableSlot() { return g_findOk ? g_vtableSlot : nullptr; }
@@ -261,5 +260,6 @@ void IndirectArgBufferPoolTestReset()  // self-test only: the start-up state aga
     g_otherLogged = false;
     g_ticks = 0;
 }
+#endif
 
 }  // namespace opf

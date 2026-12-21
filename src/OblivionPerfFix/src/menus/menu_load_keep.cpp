@@ -44,7 +44,8 @@
 // nothing kept), with a log line. Not together with MenuIconKeep (lab): both would own the same RootSet bits.
 // Epic: Unreal Engine 5.3 UObjectArray.h / GarbageCollection.cpp (RootSet, clusters); the idea only, no source text copied.
 #include "common.h"
-#include "../core/rollback_safe.h"
+#include "menu_ue_common.h"
+#include "rollback_safe.h"
 
 #include <intrin.h>
 
@@ -64,7 +65,7 @@ constexpr char kTryLoadPattern[] =
 constexpr char kTryLoadPrologue[] = "48 89 5C 24 10 57";  // mov [rsp+10h],rbx; push rdi (relocated as is)
 
 // GUObjectArray (FUObjectArray, UE 5.3) and FUObjectItem, as object_replace_guard.cpp / menu_icon_keep.cpp read them
-constexpr size_t kArrayChunks = 0x10, kArrayNum = 0x24;
+constexpr size_t kArrayChunks = menu_ue::kArrayObjects, kArrayNum = menu_ue::kArrayNum;
 struct Item {
     void* object;
     int32_t flags;
@@ -72,7 +73,7 @@ struct Item {
     int32_t serialNumber;
     int32_t pad;
 };
-static_assert(sizeof(Item) == 24);
+static_assert(sizeof(Item) == menu_ue::kItemSize);
 constexpr int32_t kGarbage = 1 << 21, kReachableInCluster = 1 << 23, kClusterRoot = 1 << 24, kAsync = 1 << 26,
                   kAsyncLoading = 1 << 27, kUnreachable = 1 << 28, kPendingKill = 1 << 29, kRootSet = 1 << 30;
 constexpr int32_t kBadFlags = kGarbage | kUnreachable | kPendingKill | kAsync | kAsyncLoading;
@@ -81,7 +82,7 @@ constexpr uint64_t kEstTexture = 256 * 1024, kEstClass = 64 * 1024, kEstData = 6
 constexpr int kMaxData = 256;  // input mapping contexts kept at most (the game has ~15-30)
 constexpr int kKindClass = 1, kKindTexture = 2, kKindData = 3;
 
-constexpr size_t kObjClassOff = 0x10, kObjNameOff = 0x18, kObjIndexOff = 0xC, kObjOuterOff = 0x20;  // UObjectBase: Class, NamePrivate (index, number), InternalIndex
+constexpr size_t kObjClassOff = ue::kObjClass, kObjNameOff = ue::kObjName, kObjIndexOff = ue::kObjInternalIndex;
 
 using TryLoadFn = void* (*)(void* path, void* context);
 TryLoadFn g_orig = nullptr;
@@ -286,18 +287,6 @@ bool IsGt()
     return gt;
 }
 
-uint64_t NowUs()
-{
-    static const LARGE_INTEGER f = [] {
-        LARGE_INTEGER x;
-        QueryPerformanceFrequency(&x);
-        return x;
-    }();
-    LARGE_INTEGER t;
-    QueryPerformanceCounter(&t);
-    return static_cast<uint64_t>(t.QuadPart) * 1000000ull / static_cast<uint64_t>(f.QuadPart);
-}
-
 Item* ItemAt(int32_t index)
 {
     if (!g_array || index < 0) return nullptr;
@@ -404,9 +393,9 @@ void* TryLoadHook(void* path, void* context)
     if (!IsGt() || g_depth > 0) return g_orig(path, context);
     void* const caller = _ReturnAddress();
     ++g_depth;
-    const uint64_t t0 = NowUs();
+    const uint64_t t0 = util::NowUs();
     void* const r = g_orig(path, context);
-    const uint64_t us = NowUs() - t0;
+    const uint64_t us = util::NowUs() - t0;
     --g_depth;
     if (r) OnLoaded(path, r, us, mode, caller);
     return r;
@@ -416,14 +405,9 @@ bool BuildSlot(uint8_t* fn, const Pattern& expect, void* hook, uint8_t* slot)
 {
     const size_t n = expect.bytes.size();
     if (n < 5 || n > 24 || !MatchesAt(fn, expect)) return false;
-    const uint8_t jmpAbs[6] = {0xFF, 0x25, 0, 0, 0, 0};
-    uint8_t* const resume = fn + n;
-    memcpy(slot, fn, n);
-    memcpy(slot + n, jmpAbs, 6);
-    memcpy(slot + n + 6, &resume, 8);
-    memcpy(slot + 64, jmpAbs, 6);
-    memcpy(slot + 64 + 6, &hook, 8);
-    return true;
+    x64::Emitter em(slot, 96);
+    em.bytes(fn, n).jmpAbs(fn + n).alignCC(64).jmpAbs(hook);
+    return em.ok();
 }
 
 }  // namespace
@@ -448,9 +432,7 @@ uint8_t* MenuLoadKeepFindLoopCall(const GameModule& game)
 
 void WriteLoopStub(uint8_t* stub, void* hook)
 {
-    const uint8_t head[9] = {0x48, 0x8B, 0xD7, 0xFF, 0x25, 0, 0, 0, 0};
-    memcpy(stub, head, 9);
-    memcpy(stub + 9, &hook, 8);
+    x64::Emitter(stub, 32).bytes({0x48, 0x8B, 0xD7}).jmpAbs(hook);
 }
 // Points the loop's call at a near stub (mov rdx,rdi: the list entry the loop copied, see kLoopBlock / kLoopStep; jmp [rip] ->
 // LoopLoadHook; LoadSynchronous takes one argument, rdx is free); false (nothing changed) on any failure.
@@ -589,8 +571,10 @@ constexpr PreClass kPreClasses[3] = {
     {L"/Game/UI/Modern/GameMenuLayer/GenericMenu/WBP_ModernMenu_QuestSkillPopup", L"WBP_ModernMenu_QuestSkillPopup_C"},
 };
 constexpr int kPreAfterFrames = 30;
+#ifdef OPF_SELFTEST
 int g_preTestFreeze = -2;               // self-test: the freeze mode to report (-2 = the game's; -1 = not readable)
 void (*g_preTestItem)(int) = nullptr;   // self-test: receives the items instead of loading them
+#endif
 // the loop function's prologue (mov [rsp+18h],rbx; mov [rsp+20h],rdi; push r14; sub rsp,50h; mov rbx,rcx; call) and its free
 constexpr char kImcFnStart[] = "48 89 5C 24 18 48 89 7C 24 20 41 56 48 83 EC 50 48 8B D9 E8";
 constexpr char kImcFree[] = "48 8B 4C 24 ?? 48 85 C9 74 05 E8";
@@ -637,7 +621,7 @@ bool PreloadFind()
 // one item; returns false when it could not be done now
 void PreloadItem(int step)
 {
-    const uint64_t t0 = NowUs();
+    const uint64_t t0 = util::NowUs();
     if (step == 0) {
         if (!g_imcFn) return;
         struct { void* data; int32_t num, max; } out{};
@@ -645,7 +629,7 @@ void PreloadItem(int step)
         const int n = out.num;
         if (out.data) g_free(out.data);
         Log("[menuloadkeep] MenuLoadPreload: the menus' input mapping contexts loaded behind the loading screen (%d, %.2f ms; %d kept)", n,
-            (NowUs() - t0) / 1000.0, g_numData);
+            (util::NowUs() - t0) / 1000.0, g_numData);
         return;
     }
     static_assert(kPreItems == 1 + static_cast<int>(sizeof kPreClasses / sizeof kPreClasses[0]), "items = input contexts + classes");
@@ -667,7 +651,7 @@ void PreloadItem(int step)
             default: res = "loaded, not kept"; break;
         }
     }
-    Log("[menuloadkeep] MenuLoadPreload: %ls behind the loading screen: %s (%.2f ms)", c.asset, res, (NowUs() - t0) / 1000.0);
+    Log("[menuloadkeep] MenuLoadPreload: %ls behind the loading screen: %s (%.2f ms)", c.asset, res, (util::NowUs() - t0) / 1000.0);
 }
 }  // namespace
 
@@ -675,19 +659,30 @@ void PreloadItem(int step)
 void MenuLoadKeepFrame()
 {
     if (g_preStep >= kPreItems || !g_preload.load(std::memory_order_relaxed) || g_mode.load(std::memory_order_relaxed) != 1 || !g_orig) return;
+#ifdef OPF_SELFTEST
     if (!g_preTestItem && !IsGt()) return;
     int32_t named = 0, mode = 0;
     const bool read = g_preTestFreeze == -2 ? ReadMenuFreeze(&named, &mode) : (mode = g_preTestFreeze, g_preTestFreeze >= 0);
+#else
+    if (!IsGt()) return;
+    int32_t named = 0, mode = 0;
+    const bool read = ReadMenuFreeze(&named, &mode);
+#endif
     if (!read || mode != 1) { g_preLoadingFrames = 0; return; }
     if (++g_preLoadingFrames < kPreAfterFrames) return;
     if (!g_preFindTried && !PreloadFind()) { g_preStep = kPreItems; return; }
     if (!g_fnameCtor) { g_preStep = kPreItems; return; }
     if (!g_pool.load(std::memory_order_acquire) && g_preStep >= 1) return;  // class names not readable yet: wait (MenuLoadKeepTick)
+#ifdef OPF_SELFTEST
     if (g_preTestItem) g_preTestItem(g_preStep++);
     else PreloadItem(g_preStep++);
+#else
+    PreloadItem(g_preStep++);
+#endif
     if (g_preStep >= kPreItems) Log("[menuloadkeep] MenuLoadPreload: done for this session");
 }
 
+#ifdef OPF_SELFTEST
 // self-test (review S3-10): the step machine with a fake freeze mode and item sink; returns 0 when every check passes
 namespace {
 int g_preTestItems[16];
@@ -761,6 +756,7 @@ int MenuLoadPreloadTestSteps()
     g_preFindTried = savedTried;
     return fail;
 }
+#endif
 
 void SetMenuLoadPreload(int on)
 {
@@ -811,6 +807,7 @@ void LogMenuLoadKeepStats()
         static_cast<unsigned long long>(g_s.unrooted), g_numKept, g_numData, static_cast<unsigned long long>(g_keptBytes >> 10));
 }
 
+#ifdef OPF_SELFTEST
 // Self-test: the class names, the root / cluster / skip / cap / unroot logic on a fake GUObjectArray. 0 = all checks passed.
 void* g_testInLoopSeen = nullptr;
 void* FakeLoadSync(void* softPtr)
@@ -1040,5 +1037,6 @@ int MenuLoadKeepTestLogic()
     g_s = {};
     return fail;
 }
+#endif
 
 }  // namespace opf

@@ -23,8 +23,7 @@
 //    Unreal-side arrow hit of a session there is no value, and the old engine's hit stays at 1.0 as in the stock game.
 // The multiplier only matters on the hit function's sneak-attack branch; other hits are the same as before. Calls
 // whose attacker is not the player go to the game's function unchanged.
-#include "common.h"
-#include "rollback_safe.h"
+#include "guard_common.h"
 
 #include <atomic>
 #include <bit>
@@ -213,12 +212,8 @@ bool ApplyBowSneakAttackFix()
         FreeOwnCode(stub);
         return Fail("stub out of reach");
     }
-    const uint8_t jmp[] = {0xFF, 0x25, 0, 0, 0, 0};
     void* hooks[2] = {reinterpret_cast<void*>(&QueueHook), reinterpret_cast<void*>(&ImpactHook)};
-    for (int i = 0; i < 2; ++i) {
-        memcpy(stub + 16 * i, jmp, sizeof jmp);
-        memcpy(stub + 16 * i + sizeof jmp, &hooks[i], sizeof(void*));
-    }
+    for (int i = 0; i < 2; ++i) x64::Emitter(stub + 16 * i, 16).jmpAbs(hooks[i]);
     if (!rollback::SealExecMemoryOrFree(stub, 32, "bowsneak")) {
         return Fail("stub protection");
     }
@@ -269,6 +264,7 @@ void LogBowSneakAttackFixStats()
     g_correctedLogged = corrected;
 }
 
+#ifdef OPF_SELFTEST
 bool BowSneakAttackFixInfo(BowSneakInfo* out)
 {
     if (!g_stub) return false;
@@ -297,5 +293,6 @@ void BowSneakAttackFixTestSetup(void* fakeThunk, void* const* fakePlayer, uint64
     g_next = 0;
     ReleaseSRWLockExclusive(&g_lock);
 }
+#endif  // OPF_SELFTEST
 
 }  // namespace opf

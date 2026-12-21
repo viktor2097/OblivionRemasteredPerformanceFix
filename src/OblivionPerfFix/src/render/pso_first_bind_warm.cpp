@@ -13,7 +13,7 @@
 // behind loading/menus, and uses only ONE ID3D12CommandAllocator + ONE ID3D12GraphicsCommandList process-wide
 // (automatically released after 5 s of idle, on MemoryRelief, on device change/removal, or on clean shutdown).
 #include "common.h"
-#include "../core/rollback_safe.h"
+#include "render_common.h"
 
 #include <d3d12.h>
 
@@ -166,7 +166,6 @@ std::atomic<uint32_t> g_qCountAtomic{0};
 
 bool g_installed = false;
 uint8_t* g_relay = nullptr;
-uint64_t g_qpcFreq = 0;
 HANDLE g_workerHandle = nullptr;
 
 std::atomic<bool> g_enabled{false};
@@ -219,34 +218,6 @@ char g_nativeDevMod[128] = "none";
 //   2 = named eligible worker (or OS lacks GetThreadDescription)
 thread_local uint8_t t_producerRole = 0;
 
-inline uint64_t QpcNow()
-{
-    LARGE_INTEGER t;
-    QueryPerformanceCounter(&t);
-    return static_cast<uint64_t>(t.QuadPart);
-}
-
-inline void EnsureQpcFreq()
-{
-    if (!g_qpcFreq) {
-        LARGE_INTEGER f;
-        QueryPerformanceFrequency(&f);
-        g_qpcFreq = static_cast<uint64_t>(f.QuadPart);
-    }
-}
-
-inline uint64_t QpcToUs(uint64_t ticks)
-{
-    const uint64_t f = g_qpcFreq;
-    return f ? QpcToMicroseconds(ticks, f) : 0;
-}
-
-inline void StoreMaxU64(std::atomic<uint64_t>& dst, uint64_t v)
-{
-    uint64_t cur = dst.load(std::memory_order_relaxed);
-    while (v > cur && !dst.compare_exchange_weak(cur, v, std::memory_order_relaxed)) {}
-}
-
 void CopyAscii(char* dst, size_t cap, const char* src)
 {
     if (!dst || !cap) return;
@@ -257,12 +228,6 @@ void CopyAscii(char* dst, size_t cap, const char* src)
     size_t i = 0;
     for (; i + 1 < cap && src[i]; ++i) dst[i] = src[i];
     dst[i] = '\0';
-}
-
-int DefaultTestNativeOk(void*, char* modOut, size_t modCap)
-{
-    CopyAscii(modOut, modCap, "D3D12Core.dll");
-    return static_cast<int>(ModuleCheck::NativeOk);
 }
 
 void RecordNativeDevModOnce(const char* modName)
@@ -693,9 +658,9 @@ __declspec(noinline) bool WarmOnePsoBody(WorkerScratch* s, WarmPending* pending,
     if (SUCCEEDED(hr)) {
         hr = s->list->Reset(s->alloc, nullptr);
         if (SUCCEEDED(hr)) {
-            const uint64_t q0 = QpcNow();
+            const uint64_t q0 = util::NowTicks();
             s->list->SetPipelineState(pso);
-            const uint64_t q1 = QpcNow();
+            const uint64_t q1 = util::NowTicks();
             hr = s->list->Close();
             if (SUCCEEDED(hr)) {
                 *outTicks = q1 > q0 ? (q1 - q0) : 0;
@@ -875,9 +840,9 @@ DWORD WINAPI PsoWarmThreadProc(LPVOID)
             if (ok && psoRelClean) {
                 g_consecutiveErrors.store(0, std::memory_order_relaxed);
                 g_warmed.fetch_add(1, std::memory_order_relaxed);
-                const uint64_t us = QpcToUs(ticks);
+                const uint64_t us = static_cast<uint64_t>(util::TicksToUs(ticks));
                 g_totalUs.fetch_add(us, std::memory_order_relaxed);
-                StoreMaxU64(g_maxUs, us);
+                util::AtomicMax(g_maxUs, us);
                 if (us >= 1000) g_ge1ms.fetch_add(1, std::memory_order_relaxed);
             } else {
                 if (!psoRelClean) outcome = WarmOutcome::SehFault;
@@ -928,7 +893,6 @@ bool EnsureWorkerStarted()
         ReleaseSRWLockExclusive(&g_lifecycleLock);
         return true;
     }
-    EnsureQpcFreq();
     HANDLE h = CreateThread(nullptr, 64 * 1024, PsoWarmThreadProc, nullptr, STACK_SIZE_PARAM_IS_A_RESERVATION, nullptr);
     if (!h) {
         g_disabled.store(true, std::memory_order_release);
@@ -1155,8 +1119,7 @@ bool InstallPsoFirstBindWarm(bool beforeGameCode)
 
     // Check rel32 reach from all 6 sites before emitting or patching.
     for (size_t i = 0; i < kSiteCount; ++i) {
-        const int64_t rel = region - (game.base + rvas[i] + 5);
-        if (rel != static_cast<int32_t>(rel)) {
+        if (!util::FitsRel32(game.base + rvas[i] + 5, region)) {
             FreeOwnCode(region);
             Log("[psowarm] relay stub out of rel32 reach from exe+0x%X: not installed", rvas[i]);
             return false;
@@ -1164,11 +1127,7 @@ bool InstallPsoFirstBindWarm(bool beforeGameCode)
     }
 
     // Emit 14-byte absolute jump relay: FF 25 00 00 00 00 <HookCreatePipelineState>
-    region[0] = 0xFF;
-    region[1] = 0x25;
-    region[2] = region[3] = region[4] = region[5] = 0;
-    const uint64_t target = reinterpret_cast<uint64_t>(&HookCreatePipelineState);
-    memcpy(region + 6, &target, sizeof target);
+    render::WriteJmpAbs(region, reinterpret_cast<const void*>(&HookCreatePipelineState));
 
     rollback::RollbackOps ops{};
     if (g_testSiteWrite) ops.writeCode = g_testSiteWrite;
@@ -1209,7 +1168,6 @@ bool InstallPsoFirstBindWarm(bool beforeGameCode)
         return false;
     }
 
-    EnsureQpcFreq();
     g_relay = region;
     g_installed = true;
     g_stopping.store(false, std::memory_order_release);
@@ -1269,6 +1227,15 @@ void ShutdownPsoFirstBindWarm(bool otherThreadsEnded)
     g_enabled.store(false, std::memory_order_release);
 }
 
+#ifdef OPF_SELFTEST
+namespace {
+int DefaultTestNativeOk(void*, char* modOut, size_t modCap)
+{
+    CopyAscii(modOut, modCap, "D3D12Core.dll");
+    return static_cast<int>(ModuleCheck::NativeOk);
+}
+}  // namespace
+
 // Explicit out-of-DllMain teardown for self-tests ONLY (never called under the loader lock).
 // Returns true iff the worker thread (if started) was proven exited via WAIT_OBJECT_0.
 bool ShutdownPsoFirstBindWarmForTest(uint32_t timeoutMs)
@@ -1313,7 +1280,6 @@ bool PsoFirstBindWarmTestDiscover(const GameModule& game, uint32_t outSiteRvas[6
 void PsoFirstBindWarmTestReset(bool enableForTest, uint32_t idleReleaseMs)
 {
     (void)ShutdownPsoFirstBindWarmForTest(5000);
-    EnsureQpcFreq();
     AcquireSRWLockExclusive(&g_queueLock);
     g_qHead = 0;
     g_qCount = 0;
@@ -1456,24 +1422,10 @@ void PsoFirstBindWarmTestSetInstallHooks(bool (*pinOverride)(),
     g_testFreeRelay = freeRelay;
 }
 
-void* PsoFirstBindWarmTestLastKeptRelay()
-{
-    return g_testLastKeptRelay;
-}
-
-void PsoFirstBindWarmTestSetPriorityFn(BOOL(WINAPI* fn)(HANDLE, int))
-{
-    g_testSetThreadPriority = fn;
-}
-
-uint64_t PsoFirstBindWarmTestPriorityFailures()
-{
-    return g_priorityFailures.load(std::memory_order_relaxed);
-}
-
-void* PsoFirstBindWarmTestRelay()
-{
-    return g_relay;
-}
+void* PsoFirstBindWarmTestLastKeptRelay() { return g_testLastKeptRelay; }
+void PsoFirstBindWarmTestSetPriorityFn(BOOL(WINAPI* fn)(HANDLE, int)) { g_testSetThreadPriority = fn; }
+uint64_t PsoFirstBindWarmTestPriorityFailures() { return g_priorityFailures.load(std::memory_order_relaxed); }
+void* PsoFirstBindWarmTestRelay() { return g_relay; }
+#endif
 
 }  // namespace opf

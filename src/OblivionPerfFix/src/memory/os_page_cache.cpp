@@ -25,7 +25,9 @@
 //   sharded open-addressed provenance table (backward-shift deletion, fail-closed on shard full, unconditional drain on free).
 //   Unknown / pre-OPF / relief-era / non-AllocateImpl blocks are never relabeled to a larger bucket.
 #include "common.h"
-#include "../core/rollback_safe.h"
+#include "detour.h"
+#include "rollback_safe.h"
+#include "util.h"
 
 #include <intrin.h>
 #include <psapi.h>
@@ -151,6 +153,7 @@ void InitArenaSystemInfo()
     InitOnceExecuteOnce(&g_arenaSysInfoOnce, &InitArenaSystemInfoOnce, nullptr, nullptr);
 }
 
+#ifdef OPF_SELFTEST
 void ResetArenaTable()
 {
     AcquireSRWLockExclusive(&g_arenaLock);
@@ -161,6 +164,7 @@ void ResetArenaTable()
     for (auto* s : {&g_arenaCreates, &g_arenaInPlaceGrows, &g_arenaBytesAvoided, &g_arenaNormalFrees, &g_arenaFallbacks})
         s->store(0, std::memory_order_relaxed);
 }
+#endif
 
 void* TryArenaAlloc(SIZE_T size, const void* ret)
 {
@@ -443,8 +447,7 @@ bool TryReserveLiveSlack(uint64_t addSlack, uint64_t* outGen, bool* outCapHit) n
                 ReleaseLiveSlack(addSlack);
                 return false;
             }
-            uint64_t peak = g_peakSlackBytes.load(std::memory_order_relaxed);
-            while (next > peak && !g_peakSlackBytes.compare_exchange_weak(peak, next, std::memory_order_relaxed)) {}
+            util::AtomicMax(g_peakSlackBytes, next);
             if (outGen) *outGen = gen;
             return true;
         }
@@ -480,8 +483,7 @@ int ProvInsertReserved(void* ptr, uint32_t actualBytes, uint32_t slackBytes, uin
             sh.countHint.store(sh.count, std::memory_order_release);
             const uint32_t live = g_provLive.fetch_add(1, std::memory_order_release) + 1;
             ReleaseSRWLockExclusive(&sh.lock);
-            uint32_t peak = g_provPeak.load(std::memory_order_relaxed);
-            while (live > peak && !g_provPeak.compare_exchange_weak(peak, live, std::memory_order_relaxed)) {}
+            util::AtomicMax(g_provPeak, live);
             return 0;
         }
         if (e.ptr == ptr) {
@@ -541,6 +543,7 @@ uint32_t ProvRemove(void* ptr)
     return foundBytes;
 }
 
+#ifdef OPF_SELFTEST
 uint32_t ProvLookupReadOnly(void* ptr)
 {
     if (!g_cache || !ptr) return 0;
@@ -555,16 +558,14 @@ uint32_t ProvLookupReadOnly(void* ptr)
         for (uint32_t step = 0; step < kProvSlots; ++step) {
             const ProvEntry& e = sh.slots[idx];
             if (e.ptr == nullptr) break;
-            if (e.ptr == ptr) {
-                foundBytes = e.actualBytes;
-                break;
-            }
+            if (e.ptr == ptr) { foundBytes = e.actualBytes; break; }
             idx = (idx + 1u) & kMask;
         }
     }
     ReleaseSRWLockShared(&sh.lock);
     return foundBytes;
 }
+#endif
 
 void AddHeld(uint32_t shardIdx, uint64_t bytes)
 {
@@ -600,7 +601,9 @@ std::atomic<uint32_t> g_qLen{0};  // g_q.count, readable without the lock
 std::atomic<bool> g_asyncKey{false};  // the ini key
 std::atomic<bool> g_asyncOn{false};   // the key, the cache on, no relief, the thread running, not paused
 std::atomic<bool> g_asyncPaused{false};
+#ifdef OPF_SELFTEST
 std::atomic<bool> g_asyncHold{false};  // self-test only: the thread takes nothing
+#endif
 std::atomic<bool> g_asyncLow{false};   // memory low (OsPageCacheMemoryLow): releases at once
 std::atomic<uint32_t> g_inFlight{0};   // entries taken off the queue and not yet released (0 or 1: the thread takes one at a time)
 std::atomic<uint64_t> g_inFlightBytes{0};  // bytes currently in-flight on ReleaseThread
@@ -609,16 +612,9 @@ HANDLE g_asyncWake = nullptr;
 HANDLE g_asyncThreadHandle = nullptr;
 bool g_asyncThread = false;
 bool g_asyncEverOn = false;
-LARGE_INTEGER g_asyncFreq{};
 std::atomic<uint64_t> g_aQueued{0}, g_aQueuedBytes{0}, g_aReleased{0}, g_aDrained{0}, g_aFullBlocks{0}, g_aFullBytes{0},
     g_aBusy{0}, g_aPaused{0}, g_aMaxBlocks{0}, g_aMaxBytes{0}, g_aMaxWaitUs{0}, g_aDrains{0}, g_aDrainBusy{0}, g_aOffWait{0},
     g_aLow{0}, g_aThreadUs{0}, g_aThreadMaxUs{0}, g_aSalvaged{0}, g_aSalvagedBytes{0};
-
-void StoreMax(std::atomic<uint64_t>& m, uint64_t v)
-{
-    uint64_t c = m.load(std::memory_order_relaxed);
-    while (v > c && !m.compare_exchange_weak(c, v, std::memory_order_relaxed)) {}
-}
 
 // The queue's lock for a game thread: a few microseconds of tries, never a wait.
 bool TryLockQueue()
@@ -628,13 +624,6 @@ bool TryLockQueue()
         YieldProcessor();
     }
     return false;
-}
-
-uint64_t QpcNow()
-{
-    LARGE_INTEGER t;
-    QueryPerformanceCounter(&t);
-    return static_cast<uint64_t>(t.QuadPart);
 }
 
 // A block the game's thread is done with: queued for the release thread, or released now. Same result as g_osFree for
@@ -667,13 +656,13 @@ BOOL OsRelease(void* ptr, uint64_t bytes)
         AsyncEntry& e = g_q.e[(g_q.head + g_q.count) % kAsyncBlocks];
         e.ptr = ptr;
         e.bytes = bytes;
-        e.qpc = QpcNow();
+        e.qpc = util::NowTicks();
         wake = g_q.count == 0;
         ++g_q.count;
         g_q.bytes += bytes;
         g_qLen.store(g_q.count, std::memory_order_relaxed);
-        StoreMax(g_aMaxBlocks, g_q.count);
-        StoreMax(g_aMaxBytes, g_q.bytes);
+        util::AtomicMax(g_aMaxBlocks, static_cast<uint64_t>(g_q.count));
+        util::AtomicMax(g_aMaxBytes, g_q.bytes);
         queued = true;
     }
     ReleaseSRWLockExclusive(&g_q.lock);
@@ -736,9 +725,8 @@ AsyncEntry PopLocked()
 
 void NoteWait(const AsyncEntry& e)
 {
-    const uint64_t now = QpcNow();
-    if (g_asyncFreq.QuadPart && now > e.qpc)
-        StoreMax(g_aMaxWaitUs, QpcToMicroseconds(now - e.qpc, static_cast<uint64_t>(g_asyncFreq.QuadPart)));
+    const uint64_t now = util::NowTicks();
+    if (now > e.qpc) util::AtomicMax(g_aMaxWaitUs, QpcToMicroseconds(now - e.qpc, util::QpcFreq()));
 }
 
 // Everything queued, released now on the calling thread, oldest first.
@@ -776,7 +764,11 @@ DWORD WINAPI ReleaseThread(void*)
     for (;;) {
         WaitForSingleObject(g_asyncWake, 1000);
         if (g_asyncStop.load(std::memory_order_acquire)) break;
-        while (!g_asyncPaused.load(std::memory_order_relaxed) && !g_asyncHold.load(std::memory_order_relaxed)) {
+        while (!g_asyncPaused.load(std::memory_order_relaxed)
+#ifdef OPF_SELFTEST
+               && !g_asyncHold.load(std::memory_order_relaxed)
+#endif
+        ) {
             AcquireSRWLockExclusive(&g_q.lock);
             if (!g_q.count) {
                 ReleaseSRWLockExclusive(&g_q.lock);
@@ -787,13 +779,13 @@ DWORD WINAPI ReleaseThread(void*)
             g_inFlight.store(1, std::memory_order_release);  // before releasing lock (WaitIdle & oversized cap)
             ReleaseSRWLockExclusive(&g_q.lock);
             NoteWait(e);
-            const uint64_t t0 = QpcNow();
+            const uint64_t t0 = util::NowTicks();
             g_osFree(e.ptr);
-            const uint64_t t1 = QpcNow();
-            if (g_asyncFreq.QuadPart && t1 > t0) {
-                const uint64_t us = QpcToMicroseconds(t1 - t0, static_cast<uint64_t>(g_asyncFreq.QuadPart));
+            const uint64_t t1 = util::NowTicks();
+            if (t1 > t0) {
+                const uint64_t us = QpcToMicroseconds(t1 - t0, util::QpcFreq());
                 g_aThreadUs.fetch_add(us, std::memory_order_relaxed);
-                StoreMax(g_aThreadMaxUs, us);
+                util::AtomicMax(g_aThreadMaxUs, us);
             }
             g_aReleased.fetch_add(1, std::memory_order_relaxed);
             g_inFlightBytes.store(0, std::memory_order_release);
@@ -807,7 +799,7 @@ bool StartReleaseThread()
 {
     if (g_asyncThread) return true;
     g_asyncStop.store(false, std::memory_order_release);
-    QueryPerformanceFrequency(&g_asyncFreq);
+    (void)util::QpcFreq();
     if (!g_asyncWake) g_asyncWake = CreateEventW(nullptr, FALSE, FALSE, nullptr);
     if (!g_asyncWake) return false;
     HANDLE t = CreateThread(nullptr, 64 * 1024, ReleaseThread, nullptr, STACK_SIZE_PARAM_IS_A_RESERVATION, nullptr);
@@ -958,17 +950,24 @@ uint32_t PickOldestShard(uint64_t cap, bool protectSmall)
     return PickOldestShardInRange(0, kShards);
 }
 
-// Evicts oldest blocks strictly from shards in [beginShard, endShard) until heldMetric <= cap.
-uint64_t EvictRangeToCap(uint32_t beginShard, uint32_t endShard, std::atomic<uint64_t>& heldMetric, uint64_t cap,
-                         bool toAsync, bool countAsTrim)
+// Evicts oldest blocks using `pickShard()` until heldMetric <= cap, acquiring at most ONE shard lock at a time.
+template <class PickFn>
+uint64_t EvictToCap(PickFn pickShard, std::atomic<uint64_t>& heldMetric, uint64_t cap, int maxEmptyPasses,
+                    bool toAsync, bool countAsTrim)
 {
     uint64_t evictedTotal = 0;
     void* evict[kMaxEvict];
     uint64_t evictBytes[kMaxEvict];
-    int ne = 0;
-    int emptyPasses = 0;
+    int ne = 0, emptyPasses = 0;
+    const auto flushBatch = [&]() {
+        for (int k = 0; k < ne; ++k) {
+            if (toAsync) OsRelease(evict[k], evictBytes[k]);
+            else g_osFree(evict[k]);
+        }
+        ne = 0;
+    };
     while (heldMetric.load(std::memory_order_relaxed) > cap) {
-        const uint32_t s = PickOldestShardInRange(beginShard, endShard);
+        const uint32_t s = pickShard();
         if (s == kShards) break;
         Shard& sh = g_cache->shards[s];
         void* p = nullptr;
@@ -986,75 +985,29 @@ uint64_t EvictRangeToCap(uint32_t beginShard, uint32_t endShard, std::atomic<uin
         if (p) {
             emptyPasses = 0;
             evict[ne] = p;
-            evictBytes[ne] = bytes;
-            ++ne;
+            evictBytes[ne++] = bytes;
             ++evictedTotal;
             if (!countAsTrim) g_evictCap.fetch_add(1, std::memory_order_relaxed);
-            if (ne == kMaxEvict) {
-                for (int k = 0; k < ne; ++k) {
-                    if (toAsync) OsRelease(evict[k], evictBytes[k]);
-                    else g_osFree(evict[k]);
-                }
-                ne = 0;
-            }
-        } else {
-            if (++emptyPasses > static_cast<int>(endShard - beginShard)) break;
+            if (ne == kMaxEvict) flushBatch();
+        } else if (++emptyPasses > maxEmptyPasses) {
+            break;
         }
     }
-    for (int k = 0; k < ne; ++k) {
-        if (toAsync) OsRelease(evict[k], evictBytes[k]);
-        else g_osFree(evict[k]);
-    }
+    flushBatch();
     return evictedTotal;
 }
 
-// Brings global g_held down to <= cap by evicting globally oldest blocks, acquiring at most ONE shard lock at a time.
+uint64_t EvictRangeToCap(uint32_t beginShard, uint32_t endShard, std::atomic<uint64_t>& heldMetric, uint64_t cap,
+                         bool toAsync, bool countAsTrim)
+{
+    return EvictToCap([=]() { return PickOldestShardInRange(beginShard, endShard); }, heldMetric, cap,
+                      static_cast<int>(endShard - beginShard), toAsync, countAsTrim);
+}
+
 uint64_t EvictGlobalToCap(uint64_t cap, bool toAsync, bool countAsTrim)
 {
-    uint64_t evictedTotal = 0;
-    void* evict[kMaxEvict];
-    uint64_t evictBytes[kMaxEvict];
-    int ne = 0;
-    int emptyPasses = 0;
-    while (g_held.load(std::memory_order_relaxed) > cap) {
-        const uint32_t s = PickOldestShard(cap, !countAsTrim);
-        if (s == kShards) break;
-        Shard& sh = g_cache->shards[s];
-        void* p = nullptr;
-        uint32_t bytes = 0;
-        AcquireSRWLockExclusive(&sh.lock);
-        if (g_held.load(std::memory_order_relaxed) > cap && sh.oldest != kNil16) {
-            p = sh.nodes[sh.oldest].ptr;
-            bytes = sh.nodes[sh.oldest].bytes;
-            Unlink(sh, sh.oldest);
-            UpdateShardHints(sh);
-            SubHeld(s, bytes);
-            g_count.fetch_sub(1, std::memory_order_relaxed);
-        }
-        ReleaseSRWLockExclusive(&sh.lock);
-        if (p) {
-            emptyPasses = 0;
-            evict[ne] = p;
-            evictBytes[ne] = bytes;
-            ++ne;
-            ++evictedTotal;
-            if (!countAsTrim) g_evictCap.fetch_add(1, std::memory_order_relaxed);
-            if (ne == kMaxEvict) {
-                for (int k = 0; k < ne; ++k) {
-                    if (toAsync) OsRelease(evict[k], evictBytes[k]);
-                    else g_osFree(evict[k]);
-                }
-                ne = 0;
-            }
-        } else {
-            if (++emptyPasses > static_cast<int>(kShards)) break;
-        }
-    }
-    for (int k = 0; k < ne; ++k) {
-        if (toAsync) OsRelease(evict[k], evictBytes[k]);
-        else g_osFree(evict[k]);
-    }
-    return evictedTotal;
+    return EvictToCap([=]() { return PickOldestShard(cap, !countAsTrim); }, g_held, cap,
+                      static_cast<int>(kShards), toAsync, countAsTrim);
 }
 
 // Keeps a released block; false = release it to the OS as the game does.
@@ -1150,7 +1103,7 @@ bool Put(void* ptr, uint64_t size)
             EvictGlobalToCap(cap, /*toAsync=*/true, /*countAsTrim=*/false);
             heldNow = g_held.load(std::memory_order_relaxed);
         }
-        StoreMax(g_peak, heldNow);
+        util::AtomicMax(g_peak, heldNow);
     }
     return kept;
 }
@@ -1410,20 +1363,19 @@ bool HotPatchFits(const uint8_t* at)
     return WriteCodeAtomicFits(at, 2);
 }
 
+#ifdef OPF_SELFTEST
 bool PatchJmp(uint8_t* at, const uint8_t* stub)
 {
     const bool hot = CurrentLoadStage() != LoadStage::InDllMain;
     uint8_t* const jmpAt = hot ? at - 5 : at;
-    const int64_t rel = stub - (jmpAt + 5);
-    if (rel != static_cast<int32_t>(rel)) return false;
+    if (!util::FitsRel32(jmpAt + 5, stub)) return false;
     uint8_t code[5] = {0xE9};
-    const int32_t r32 = static_cast<int32_t>(rel);
-    memcpy(code + 1, &r32, 4);
+    util::WriteUnaligned<int32_t>(code + 1, static_cast<int32_t>(stub - (jmpAt + 5)));
     if (!hot) {
         const rollback::PatchSite site = rollback::PatchSite::MakeCode(at, code, sizeof code);
-        const rollback::RollbackOutcome ro = rollback::ApplyPatchTransaction(
-            std::span<const rollback::PatchSite>(&site, 1), nullptr, {}, /*liveExposed=*/false, "oscache");
-        return ro.applied;
+        return rollback::ApplyPatchTransaction(std::span<const rollback::PatchSite>(&site, 1), nullptr, {},
+                                               /*liveExposed=*/false, "oscache")
+            .applied;
     }
     if (!HotPatchFits(at)) {
         Log("[oscache] exe+0x%llX: no 5 bytes of padding before it, so it cannot be switched in one step while other threads "
@@ -1431,14 +1383,16 @@ bool PatchJmp(uint8_t* at, const uint8_t* stub)
         return false;
     }
     const rollback::PatchSite padSite = rollback::PatchSite::MakeCode(jmpAt, code, sizeof code);
-    const rollback::RollbackOutcome roPad = rollback::ApplyPatchTransaction(
-        std::span<const rollback::PatchSite>(&padSite, 1), nullptr, {}, /*liveExposed=*/false, "oscache");
-    if (!roPad.applied) return false;
+    if (!rollback::ApplyPatchTransaction(std::span<const rollback::PatchSite>(&padSite, 1), nullptr, {},
+                                         /*liveExposed=*/false, "oscache")
+             .applied)
+        return false;
     const rollback::PatchSite entrySite = rollback::PatchSite::MakeCodeAtomic(at, kShortBack, sizeof kShortBack);
-    const rollback::RollbackOutcome roEntry = rollback::ApplyPatchTransaction(
-        std::span<const rollback::PatchSite>(&entrySite, 1), nullptr, {}, /*liveExposed=*/true, "oscache");
-    return roEntry.applied;
+    return rollback::ApplyPatchTransaction(std::span<const rollback::PatchSite>(&entrySite, 1), nullptr, {},
+                                           /*liveExposed=*/true, "oscache")
+        .applied;
 }
+#endif
 
 // AllocateImpl's cache-miss calls: "test r14,r14; je; mov rcx,r14; call [LeaveCriticalSection]; mov rcx,rbp; call
 // BinnedAllocFromOS; mov rcx,r14; mov rdi,rax; call [EnterCriticalSection]; jmp; mov rcx,rbp; call BinnedAllocFromOS;
@@ -1519,15 +1473,10 @@ bool VerifyLumenArenaInvariants(const uint8_t* allocFn, const uint8_t* freeFn, c
     const auto limSmall = FindAll(text, ParsePattern(kLimitMallocSmall));
     const auto limFree = FindAll(text, ParsePattern(kLimitFreeCallers));
     if (limLarge.size() != 1 || limSmall.size() != 1 || limFree.size() != 2) return false;
-    auto readU32 = [](const uint8_t* p) -> uint32_t {
-        uint32_t v = 0;
-        memcpy(&v, p, sizeof v);
-        return v;
-    };
-    if (readU32(limLarge[0] + 2) != kBinned2CacheLimit || RipTarget(limLarge[0] + 14, 1, 5) != allocImpl) return false;
-    if (readU32(limSmall[0] + 2) != kBinned2CacheLimit || RipTarget(limSmall[0] + 14, 1, 5) != allocImpl) return false;
-    if (readU32(limFree[0] + 4) != kBinned2CacheLimit || RipTarget(limFree[0] + 8, 1, 5) != freeImpl) return false;
-    if (readU32(limFree[1] + 4) != kBinned2CacheLimit || RipTarget(limFree[1] + 8, 1, 5) != freeImpl) return false;
+    if (util::ReadUnaligned<uint32_t>(limLarge[0] + 2) != kBinned2CacheLimit || RipTarget(limLarge[0] + 14, 1, 5) != allocImpl) return false;
+    if (util::ReadUnaligned<uint32_t>(limSmall[0] + 2) != kBinned2CacheLimit || RipTarget(limSmall[0] + 14, 1, 5) != allocImpl) return false;
+    if (util::ReadUnaligned<uint32_t>(limFree[0] + 4) != kBinned2CacheLimit || RipTarget(limFree[0] + 8, 1, 5) != freeImpl) return false;
+    if (util::ReadUnaligned<uint32_t>(limFree[1] + 4) != kBinned2CacheLimit || RipTarget(limFree[1] + 8, 1, 5) != freeImpl) return false;
 
     out.limitSites[0] = limLarge[0];
     out.limitSites[1] = limSmall[0];
@@ -1585,36 +1534,26 @@ bool InstallOsPageCacheCore(uint8_t* a, uint8_t* f, void** as, void** fs, const 
     const auto freeFn = ops.rb.freeCode ? ops.rb.freeCode : &FreeOwnCode;
     uint8_t* const aJmpAt = ops.hot ? a - 5 : a;
     uint8_t* const fJmpAt = ops.hot ? f - 5 : f;
-    const int64_t relA = region - (aJmpAt + 5);
-    const int64_t relF = (region + 16) - (fJmpAt + 5);
-    if (relA != static_cast<int32_t>(relA) || relF != static_cast<int32_t>(relF)) {
+    if (!util::FitsRel32(aJmpAt + 5, region) || !util::FitsRel32(fJmpAt + 5, region + 16)) {
         (void)freeFn(region);
         ops.freeCache(cache);
         Log("[oscache] detour relay rel32 out of range: not installed");
         return false;
     }
 
-    const uint8_t jmpAbs[6] = {0xFF, 0x25, 0, 0, 0, 0};
-    void* const ah = reinterpret_cast<void*>(&AllocHook);
-    void* const fh = reinterpret_cast<void*>(&FreeHook);
-    memcpy(region, jmpAbs, 6);
-    memcpy(region + 6, &ah, 8);
-    memcpy(region + 16, jmpAbs, 6);
-    memcpy(region + 22, &fh, 8);
+    x64::Emitter em(region, 64);
+    em.jmpAbs(reinterpret_cast<void*>(&AllocHook)).alignCC(16).jmpAbs(reinterpret_cast<void*>(&FreeHook));
 
     // Seal relay to PAGE_EXECUTE_READ and flush icache BEFORE publishing AllocHook/FreeHook thunks; free both on failure.
-    if (!rollback::SealExecMemoryOrFree(region, 64, "oscache", ops.rb)) {
+    if (!em.ok() || !rollback::SealExecMemoryOrFree(region, 64, "oscache", ops.rb)) {
         ops.freeCache(cache);
         Log("[oscache] could not mark detour relay executable: not installed");
         return false;
     }
 
-    uint8_t codeA[5] = {0xE9};
-    uint8_t codeF[5] = {0xE9};
-    const int32_t r32A = static_cast<int32_t>(relA);
-    const int32_t r32F = static_cast<int32_t>(relF);
-    memcpy(codeA + 1, &r32A, 4);
-    memcpy(codeF + 1, &r32F, 4);
+    uint8_t codeA[5] = {0xE9}, codeF[5] = {0xE9};
+    util::WriteUnaligned<int32_t>(codeA + 1, static_cast<int32_t>(region - (aJmpAt + 5)));
+    util::WriteUnaligned<int32_t>(codeF + 1, static_cast<int32_t>((region + 16) - (fJmpAt + 5)));
 
     // Publish ALL immutable slots, cache table, and verified return PCs BEFORE writing any EXE bytes so a
     // concurrent caller entering AllocHook/FreeHook on the early hot-patch route never races initialization.
@@ -1690,8 +1629,10 @@ bool InstallOsPageCacheCore(uint8_t* a, uint8_t* f, void** as, void** fs, const 
 
 }  // namespace
 
+#ifdef OPF_SELFTEST
 // self-test: the thunk patch on a fake thunk as the current stage writes it (review 2, R1: the hot-patch path)
 bool OsPageCacheTestPatchThunk(uint8_t* thunk, const uint8_t* stub) { return PatchJmp(thunk, stub); }
+#endif
 
 bool InstallOsPageCache(bool beforeGameCode, const wchar_t* traceDir, int trace)
 {
@@ -1875,6 +1816,7 @@ void OsPageCacheAsyncPause()
     g_asyncOn.store(false);
 }
 
+#ifdef OPF_SELFTEST
 bool OsPageCacheInfo(OsPageCacheInfoOut* out)
 {
     if (!g_allocFn) return false;
@@ -1884,6 +1826,7 @@ bool OsPageCacheInfo(OsPageCacheInfoOut* out)
     out->cacheRet[1] = static_cast<const uint8_t*>(g_cacheRet[1].load(std::memory_order_acquire));
     return true;
 }
+#endif
 
 // ---- Lumen zero-copy virtual-reserve arena API (used by stream_churn.cpp & self-tests) ----
 bool LumenArenaAvailable()
@@ -2079,6 +2022,23 @@ void LumenArenaStats(LumenArenaStatsOut* out)
     out->verified = g_arenaVerify.verified;
 }
 
+size_t OsPageCacheBucketSize(size_t requested)
+{
+    if (requested <= kMinBucketSize || requested >= kMaxBucketSize) return requested;
+    unsigned long bit = 0;
+    _BitScanReverse64(&bit, static_cast<unsigned __int64>(requested));
+    const size_t pow2Floor = size_t{1} << bit;
+    const size_t step = (std::max)(size_t{4096}, pow2Floor >> 2);
+    const size_t rounded = (requested + step - 1) & ~(step - 1);
+    return rounded > kMaxBucketSize ? kMaxBucketSize : rounded;
+}
+
+uint64_t OsPageCacheSmallReserveBytes(uint64_t capBytes)
+{
+    return (std::min)(kSmallReserveMaxBytes, capBytes / 4);
+}
+
+#ifdef OPF_SELFTEST
 bool LumenArenaVerifyInfo(LumenArenaVerifyOut* out)
 {
     if (!out || !g_arenaVerify.verified) return false;
@@ -2101,24 +2061,7 @@ void OsPageCacheTestSetArena(void* (*osReserve)(SIZE_T), void* (*osCommit)(void*
     }
     g_arenaMinBytes.store(minBytes ? minBytes : kArenaDefaultMinBytes, std::memory_order_relaxed);
     g_arenaReserveBytes.store(reserveBytes ? reserveBytes : kArenaDefaultReserveBytes, std::memory_order_relaxed);
-    if (enableOverride >= 0) g_arenaEnabled.store(enableOverride != 0, std::memory_order_release);
-    else g_arenaEnabled.store(g_arenaVerify.verified, std::memory_order_release);
-}
-
-size_t OsPageCacheBucketSize(size_t requested)
-{
-    if (requested <= kMinBucketSize || requested >= kMaxBucketSize) return requested;
-    unsigned long bit = 0;
-    _BitScanReverse64(&bit, static_cast<unsigned __int64>(requested));
-    const size_t pow2Floor = size_t{1} << bit;
-    const size_t step = (std::max)(size_t{4096}, pow2Floor >> 2);
-    const size_t rounded = (requested + step - 1) & ~(step - 1);
-    return rounded > kMaxBucketSize ? kMaxBucketSize : rounded;
-}
-
-uint64_t OsPageCacheSmallReserveBytes(uint64_t capBytes)
-{
-    return (std::min)(kSmallReserveMaxBytes, capBytes / 4);
+    g_arenaEnabled.store(enableOverride >= 0 ? (enableOverride != 0) : g_arenaVerify.verified, std::memory_order_release);
 }
 
 void OsPageCacheTestBucketStats(OsPageCacheBucketStatsOut* out)
@@ -2575,5 +2518,6 @@ bool OsPageCacheTestInstallHardening()
     VirtualFree(scratchCache, 0, MEM_RELEASE);
     return ok;
 }
+#endif  // OPF_SELFTEST
 
 }  // namespace opf

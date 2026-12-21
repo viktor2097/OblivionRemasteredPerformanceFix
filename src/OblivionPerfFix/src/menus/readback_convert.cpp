@@ -19,7 +19,9 @@
 // The one call in RHIReadSurfaceData is redirected (start-up install); the ini switches it live: 0 off (the game's loop),
 // 1 on, 2 on + verify (also runs the game's loop into a scratch buffer and compares; for testing).
 #include "common.h"
+#include "detour.h"
 #include "rollback_safe.h"
+#include "util.h"
 
 #include <emmintrin.h>
 
@@ -63,18 +65,13 @@ constexpr char kCase[] =
     "49 83 EB 01 0F 85 ?? ?? ?? ?? FF C3 41 3B DE 0F 82";
 
 uint8_t* g_call = nullptr;
+#ifdef OPF_SELFTEST
 uint8_t* g_stub = nullptr;
+#endif
 ConvertFn g_original = nullptr;
 std::atomic<int> g_mode{0};
 std::atomic<uint64_t> g_fast{0}, g_passed{0}, g_fastTicks{0}, g_fastPixels{0}, g_verified{0}, g_mismatch{0}, g_gameTicks{0};
 uint64_t g_fastLogged = 0, g_passedLogged = 0;
-
-uint64_t Ticks()
-{
-    LARGE_INTEGER t;
-    QueryPerformanceCounter(&t);
-    return static_cast<uint64_t>(t.QuadPart);
-}
 
 inline uint32_t Requantize10(uint32_t v)
 {
@@ -130,7 +127,7 @@ void ConvertHook(uint32_t format, uint32_t width, uint32_t height, uint8_t* in, 
         const uintptr_t i0 = reinterpret_cast<uintptr_t>(in), o0 = reinterpret_cast<uintptr_t>(out);
         if (static_cast<uint64_t>(height) * srcPitch < (1ull << 32) && static_cast<uint64_t>(height) * width < (1ull << 32) &&
             (i0 + inBytes <= o0 || o0 + outBytes <= i0)) {
-            const uint64_t t0 = Ticks();
+            const uint64_t t0 = util::NowTicks();
             // ScreenshotParallel on: row bands on its helper threads (same bytes); else all rows here
             struct Ctx {
                 uint32_t width;
@@ -143,15 +140,15 @@ void ConvertHook(uint32_t format, uint32_t width, uint32_t height, uint8_t* in, 
                 ConvertR10G10B10A2ToColor(x->width, y1 - y0, x->in + static_cast<size_t>(y0) * x->pitch, x->pitch,
                                           x->out + static_cast<size_t>(y0) * x->width);
             }, &ctx);
-            const uint64_t t1 = Ticks();
+            const uint64_t t1 = util::NowTicks();
             g_fastTicks.fetch_add(t1 - t0, std::memory_order_relaxed);
             g_fastPixels.fetch_add(static_cast<uint64_t>(width) * height, std::memory_order_relaxed);
             g_fast.fetch_add(1, std::memory_order_relaxed);
             if (mode == 2) {
                 std::vector<uint32_t> ref(static_cast<size_t>(width) * height);
-                const uint64_t t2 = Ticks();
+                const uint64_t t2 = util::NowTicks();
                 g_original(format, width, height, in, srcPitch, ref.data(), flags);
-                g_gameTicks.fetch_add(Ticks() - t2, std::memory_order_relaxed);
+                g_gameTicks.fetch_add(util::NowTicks() - t2, std::memory_order_relaxed);
                 g_verified.fetch_add(1, std::memory_order_relaxed);
                 if (memcmp(ref.data(), out, outBytes) != 0) {
                     g_mismatch.fetch_add(1, std::memory_order_relaxed);
@@ -208,19 +205,16 @@ bool ApplyReadbackConvertFix(bool beforeGameCode)
         return Fail("the R10G10B10A2 case is not the expected requantize loop");
     uint8_t* const region = AllocNearGame(64);
     if (!region) return Fail("no free memory near the game's code");
-    const uint8_t jmpAbs[6] = {0xFF, 0x25, 0, 0, 0, 0};
-    void* const hook = reinterpret_cast<void*>(&ConvertHook);
-    memcpy(region, jmpAbs, sizeof jmpAbs);
-    memcpy(region + sizeof jmpAbs, &hook, sizeof hook);
-    const int64_t rel = region - (call + 5);
-    if (rel != static_cast<int32_t>(rel)) {
+    if (!util::FitsRel32(call + 5, region)) {
         FreeOwnCode(region);
         return Fail("the hook is out of reach");
     }
-    if (!rollback::SealExecMemoryOrFree(region, 64, "readback"))
+    x64::Emitter em(region, 64);
+    em.jmpAbs(reinterpret_cast<void*>(&ConvertHook));
+    if (!em.ok() || !rollback::SealExecMemoryOrFree(region, 64, "readback"))
         return Fail("could not make hook stub executable");
     g_original = reinterpret_cast<ConvertFn>(target);
-    const int32_t rel32 = static_cast<int32_t>(rel);
+    const auto rel32 = static_cast<int32_t>(region - (call + 5));
     const rollback::PatchSite site = rollback::PatchSite::MakeCode(call + 1, &rel32, 4);
     const rollback::RollbackOutcome outcome =
         rollback::ApplyPatchTransaction(std::span<const rollback::PatchSite>(&site, 1), region, {}, /*liveExposed=*/false, "readback");
@@ -229,7 +223,9 @@ bool ApplyReadbackConvertFix(bool beforeGameCode)
         return Fail("could not patch the call");
     }
     g_call = call;
+#ifdef OPF_SELFTEST
     g_stub = region;
+#endif
     Log("[readback] ConvertDXGIToFColor (exe+0x%llX) called at exe+0x%llX; R10G10B10A2 case exe+0x%llX: installed",
         static_cast<unsigned long long>(target - game.base), static_cast<unsigned long long>(call - game.base),
         static_cast<unsigned long long>(caseCode - game.base));
@@ -252,18 +248,16 @@ void LogReadbackConvertStats()
     if (!g_call || (fast == g_fastLogged && passed == g_passedLogged)) return;
     g_fastLogged = fast;
     g_passedLogged = passed;
-    LARGE_INTEGER f;
-    QueryPerformanceFrequency(&f);
-    const double ms = 1000.0 / static_cast<double>(f.QuadPart);
     const uint64_t ver = g_verified.load();
     Log("[readback] screenshots converted the fast way: %llu (%.1f Mpixel, %.2f ms each on average); verified %llu (game's loop "
         "%.2f ms each), mismatches %llu; other formats left to the game: %llu",
         static_cast<unsigned long long>(fast), static_cast<double>(g_fastPixels.load()) / 1e6,
-        fast ? ms * static_cast<double>(g_fastTicks.load()) / static_cast<double>(fast) : 0.0, static_cast<unsigned long long>(ver),
-        ver ? ms * static_cast<double>(g_gameTicks.load()) / static_cast<double>(ver) : 0.0,
+        fast ? util::TicksToMs(g_fastTicks.load()) / static_cast<double>(fast) : 0.0, static_cast<unsigned long long>(ver),
+        ver ? util::TicksToMs(g_gameTicks.load()) / static_cast<double>(ver) : 0.0,
         static_cast<unsigned long long>(g_mismatch.load()), static_cast<unsigned long long>(passed));
 }
 
+#ifdef OPF_SELFTEST
 bool ReadbackConvertFixInfo(uint8_t** call, uint8_t** original, uint8_t** stub, void** hook)
 {
     if (!g_call) return false;
@@ -273,5 +267,6 @@ bool ReadbackConvertFixInfo(uint8_t** call, uint8_t** original, uint8_t** stub, 
     *hook = reinterpret_cast<void*>(&ConvertHook);
     return true;
 }
+#endif
 
 }  // namespace opf

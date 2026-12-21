@@ -1,45 +1,9 @@
-// LoadFast: Save Load & Door Transition engine optimizations.
-//
-// Five independent, toggleable Class-A fixes verified against build 19115871 (TimeDateStamp 0xF19077A4):
-//
-//  1. [LoadFastPsoWatchdog=1]: Fixes Virtuos's broken PSO-completion callback (exe+0x488B52A does
-//     `lock cmpxchg [lcd+0xC0], 0` with eax=0, leaving C0=1 so the queued ArmGate at 0x4882730 always
-//     aborts and cold save loads sit through the entire 5.0 s FadeInExtraDurationPSOCompilation watchdog).
-//     Multi-cache safe: polls on GameThread until IsPrecompiling()==false AND TotalActiveTasks<=0 AND
-//     TotalWaitingTasks<=0, then atomically clears C0, cancels the +0x248 watchdog timer, and calls ArmGate
-//     once. The original 5.0 s watchdog remains untouched as fallback.
-//
-//  2. [PsoPrecompileLoadingBatch=512] (in pso_precompile.cpp): Lifts BatchSize/BatchTime ONLY while an
-//     opaque loading screen is up and shader cache is warm (!g_cold), avoiding the 4.5 s crawl from 61->93.
-//
-//  3. [LoadFastReadinessGate=1]: Replaces the blind 1.0 s (interior) / 1.5 s (seamless/save) fade-gate
-//     first delay with a strict quiescence-driven readiness check on GameThread:
-//       - Gate timer +0x240 active and PSO wait C0 == 0
-//       - Seamless travel flags bB9 == 0 and bBA == 0 (Reverse_Post_Seamless + Barrier #2 finished)
-//       - UWorldPartitionSubsystem::IsAllStreamingCompleted(world) == true
-//       - !UWorld::IsVisibilityRequestPending(world) and !IsAsyncLoading()
-//       - !FShaderPipelineCache::IsPrecompiling() and TotalActiveTasks <= 0 and TotalWaitingTasks <= 0
-//       - Texture streaming converged: StreamBehindLoadingScreen restored pool + ran updates AND
-//         FRenderAssetStreamingManager has 0 async update tasks (+0x3F0) AND 0 assets with
-//         NumRequestedMips != NumResidentMips (exact per-asset mip check!)
-//       - Early Chaos collision preparation (zero-dt flush + CopySolverAccelerationStructure) finished
-//       - Confirmed stable for kQuietFrames consecutive frames + minimal safety dwell
-//     Invokes the engine's REAL gate delegate inside FTimerManager (FindTimer -> ExecuteIfSafe), so stock
-//     UpdateLevelStreaming, FadeToGame, StreamAll, and Unfreeze all execute unchanged. Stock timer remains
-//     as absolute fallback.
-//
-//  4. [LoadFastKeepTextures=1]: In LoadingStart (exe+0x488C4C0), when DXGI VRAM headroom >= 2048 MiB
-//     (< 80% budget), skips the destructive r.Streaming.PoolSize=1 + 2 GB StreamOutTextureData eviction
-//     (preserving SavedPoolSize +0x234/+0x238 and ForceGarbageCollection), and tightens the coarse 10 ms
-//     polling sleep at exe+0x3770B87 to 1 ms. Saves ~40 ms at load start + ~100-145 ms of texture re-streaming.
-//
-//  5. [LoadFastSkipStaleBarrier=1]: In PostSeamless (exe+0x4708AFD), skips the first blocking streaming
-//     barrier ONLY on World-Partition worlds (UWorld::GetWorldPartition() != nullptr, i.e. L_Tamriel),
-//     where Barrier #1 loaded ~208 cells at stale origin (0,0,0) for ~515 ms right before Reverse_Post_Seamless
-//     moves the player to the real door exit and Barrier #2 (0x4899D01) immediately deletes those cells and
-//     streams the real destination cells in one pass.
+// LoadFast: Save Load & Door Transition optimizations (PSO watchdog release, readiness fade gate,
+// VRAM-guarded texture retention, stale WP Barrier #1 skip, interleaved FlushLevelStreaming).
 #include "common.h"
+#include "detour.h"
 #include "rollback_safe.h"
+#include "util.h"
 
 #include <atomic>
 #include <cstdio>
@@ -169,24 +133,9 @@ State g;
 thread_local bool t_skipEvict = false;
 thread_local bool t_inInterleave = false;
 
-double QpcMs()
-{
-    static const double invFreqMs = [] {
-        LARGE_INTEGER f;
-        QueryPerformanceFrequency(&f);
-        return 1000.0 / static_cast<double>(f.QuadPart);
-    }();
-    LARGE_INTEGER c;
-    QueryPerformanceCounter(&c);
-    return static_cast<double>(c.QuadPart) * invFreqMs;
-}
+double QpcMs() { return util::NowMs(); }
 
-void WriteAbsJump(uint8_t* at, const void* target)
-{
-    const uint8_t jmp[6] = {0xFF, 0x25, 0, 0, 0, 0};
-    memcpy(at, jmp, sizeof jmp);
-    memcpy(at + sizeof jmp, &target, sizeof target);
-}
+void WriteAbsJump(uint8_t* at, const void* target) { x64::Emitter(at, 14).jmpAbs(target); }
 
 struct ScopedBool {
     bool& ref;
@@ -204,10 +153,9 @@ bool PlausiblePtr(const void* p) noexcept
 bool TryMakeRel5(uint8_t opcode, uint8_t* site, const uint8_t* target, uint8_t out[5]) noexcept
 {
     const int64_t rel = target - (site + 5);
-    if (rel != static_cast<int32_t>(rel)) return false;
+    if (!util::FitsRel32(rel)) return false;
     out[0] = opcode;
-    const int32_t r32 = static_cast<int32_t>(rel);
-    memcpy(out + 1, &r32, 4);
+    util::WriteUnaligned<int32_t>(out + 1, static_cast<int32_t>(rel));
     return true;
 }
 
@@ -1036,6 +984,7 @@ void LogLoadFastStats()
         static_cast<unsigned long long>(g.interleaveSlices.load()));
 }
 
+#ifdef OPF_SELFTEST
 // ---- Self-test helpers (hardening) ----
 
 // Proves QueryTexturesConvergedFromMgr releases CRITICAL_SECTION via __finally even if an SEH fault occurs mid-scan,
@@ -1434,5 +1383,6 @@ const char* LoadFastTestInstallTransaction()
     g.weakVerified = savedWVer;
     return fail;
 }
+#endif
 
 }  // namespace opf

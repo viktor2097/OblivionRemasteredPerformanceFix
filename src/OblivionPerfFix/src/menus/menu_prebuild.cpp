@@ -50,6 +50,7 @@
 // values). Start-up install when != 0 (the TakeWidget_Private detour), then live; switched off, a tree already held is still
 // handed out at the next open (the same tree stock would build) or let go at the next loading screen. MenuPrebuildMB (default 32): the RAM cap. Not installed with the lab's MenuBuildProbe (same entry).
 #include "common.h"
+#include "menu_ue_common.h"
 #include "rollback_safe.h"
 
 #include <psapi.h>
@@ -65,11 +66,12 @@ void MenuPageAheadBeforeTake(void* self);  // menu_pageahead.cpp (MapPageSlateAh
 
 namespace {
 
-// ---- layouts (UE 5.3, as WeaponCameraStateFix / StuckEffectLookFix use them)
-constexpr size_t kObjIndex = 0x0C, kObjClass = 0x10, kObjName = 0x18, kObjOuter = 0x20;
-constexpr size_t kStructSuper = 0x40, kStructChildren = 0x48, kStructProps = 0x50, kFieldNextObj = 0x28;
-constexpr size_t kFieldNext = 0x18, kFieldName = 0x20, kPropElementSize = 0x34, kPropOffset = 0x44;
-constexpr size_t kFnParmsSize = 0xB6, kFnScriptNum = 0x68;
+// ---- layouts (UE 5.3 via ue_reflect.h)
+constexpr size_t kObjIndex = ue::kObjInternalIndex, kObjClass = ue::kObjClass, kObjName = ue::kObjName, kObjOuter = ue::kObjOuter;
+constexpr size_t kStructSuper = ue::kStructSuper, kStructChildren = ue::kStructChildren, kStructProps = ue::kStructChildProperties;
+constexpr size_t kFieldNextObj = ue::kUFieldNext, kFieldNext = ue::kFFieldNext, kFieldName = ue::kFFieldName;
+constexpr size_t kPropElementSize = ue::kPropElementSize, kPropOffset = ue::kPropOffset;
+constexpr size_t kFnParmsSize = ue::kFuncParmsSize, kFnScriptNum = 0x68;
 constexpr int kAfterFrames = 30;     // as MenuLoadPreload: from the loading screen's 30th frame
 
 // ---- patterns
@@ -97,12 +99,8 @@ constexpr const wchar_t* kNames[kNCount] = {L"WBP_ModernMenu_Player_C", L"Genera
                                             L"GetViewModelRef", L"MenuPage", L"GetMenuFromEnum", L"VLegacyInventoryMenu",
                                             L"VLegacyMagicMenu", L"VLegacyStatsMenu", L"RootWidget",
                                             L"Slots", L"Content", L"VInventoryMenu", L"WidgetTree"};
-struct NameId {
-    uint32_t index = 0, number = 0;
-    bool operator==(const NameId& o) const { return index == o.index && number == o.number; }
-    bool valid() const { return index != 0; }
-};
-using FNameFn = NameId* (*)(NameId* out, const wchar_t* name, int findType);
+using NameId = ue::NameId;
+using FNameFn = menu_ue::FNameCtorFn;
 using PeFn = void (*)(void* obj, void* fn, void* parms);
 using TakePrivFn = void* (*)(void* self, void* ret, void* method);
 using TakeFn = void* (*)(void* self, void* ret);
@@ -173,16 +171,20 @@ std::atomic<int> g_mode{0};
 // was being deleted). Do not use until that is understood.
 std::atomic<int> g_capMb{32};
 DWORD g_gt = 0;
+#ifdef OPF_SELFTEST
 // self-test seams
 int g_testFreeze = -2;                 // -2 = the game's; -1 unreadable; else the mode reported
 uint32_t g_testFade = 0;
 bool (*g_testBuild)() = nullptr;       // replaces the build (returns true when "built")
 void (*g_testDrop)(const char*) = nullptr;
 int g_testShared = -1;                 // the held tree's shared count reported (-1 = the real one)
+#endif
 
 bool IsGt()
 {
+#ifdef OPF_SELFTEST
     if (g_testBuild) return true;
+#endif
     if (g_gt) return GetCurrentThreadId() == g_gt;
     PWSTR name = nullptr;
     bool gt = false;
@@ -193,47 +195,10 @@ bool IsGt()
     if (gt) g_gt = GetCurrentThreadId();
     return gt;
 }
-uint64_t NowUs()
-{
-    static const LARGE_INTEGER f = [] {
-        LARGE_INTEGER x;
-        QueryPerformanceFrequency(&x);
-        return x;
-    }();
-    LARGE_INTEGER c;
-    QueryPerformanceCounter(&c);
-    return static_cast<uint64_t>(c.QuadPart / f.QuadPart * 1000000 + c.QuadPart % f.QuadPart * 1000000 / f.QuadPart);
-}
-template <class T> bool Rd(const void* p, T* out)
-{
-    if (!p) return false;
-    __try {
-        memcpy(out, p, sizeof(T));
-        return true;
-    } __except (EXCEPTION_EXECUTE_HANDLER) {
-        return false;
-    }
-}
-uint8_t* Ptr(const void* p, size_t off)
-{
-    uint8_t* v = nullptr;
-    return p && Rd(static_cast<const uint8_t*>(p) + off, &v) ? v : nullptr;
-}
-NameId NameOf(const void* obj)
-{
-    NameId n;
-    if (obj) Rd(static_cast<const uint8_t*>(obj) + kObjName, &n);
-    return n;
-}
-// FUObjectArray: chunk table +0x10, NumElements +0x24; FUObjectItem 24 bytes {Object, Flags, ClusterRootIndex, Serial}
-const uint8_t* ItemAt(int32_t i)
-{
-    int32_t num = 0;
-    if (!g.objArray || i < 0 || !Rd(g.objArray + 0x24, &num) || i >= num) return nullptr;
-    const uint8_t* const table = Ptr(g.objArray, 0x10);
-    const uint8_t* const chunk = table ? Ptr(table, static_cast<size_t>(i >> 16) * 8) : nullptr;
-    return chunk ? chunk + static_cast<size_t>(i & 0xFFFF) * 0x18 : nullptr;
-}
+template <class T> bool Rd(const void* p, T* out) { return util::SafeRead(p, *out); }
+uint8_t* Ptr(const void* p, size_t off) { return util::SafeReadPtr(p, static_cast<ptrdiff_t>(off)); }
+NameId NameOf(const void* obj) { return ue::NameOf(obj); }
+const uint8_t* ItemAt(int32_t i) { return menu_ue::ObjItem(g.objArray, i); }
 // the object's {index, serial} now (serial 0 = none yet: then the object is only checked by pointer and index)
 bool WeakOf(void* obj, int32_t* index, int32_t* serial)
 {
@@ -256,43 +221,25 @@ bool MakeNames()
 {
     if (g.namesReady) return true;
     if (!g.fname) return false;  // names already made are not asked again (until the shell's class loads: one look-up per take)
-    for (int i = 0; i < kNCount; ++i) {
-        if (g.n[i].valid()) continue;
-        g.fname(&g.n[i], kNames[i], 0);  // FNAME_Find
-        if (!g.n[i].valid()) return false;
-    }
+    for (int i = 0; i < kNCount; ++i)
+        if (!menu_ue::ResolveFName(g.fname, g.n[i], kNames[i])) return false;
     g.namesReady = true;
     return true;
 }
 // a property of the struct (or a parent) by name: offset and element size; -1 if none
 int PropOffset(const uint8_t* st, const NameId& name, int32_t* size = nullptr)
 {
-    for (int depth = 0; st && depth < 24; ++depth, st = Ptr(st, kStructSuper)) {
-        const uint8_t* f = Ptr(st, kStructProps);
-        for (int k = 0; f && k < 2048; ++k, f = Ptr(f, kFieldNext)) {
-            NameId fn;
-            if (!Rd(f + kFieldName, &fn) || !(fn == name)) continue;
-            int32_t off = -1, es = -1;
-            if (!Rd(f + kPropOffset, &off) || !Rd(f + kPropElementSize, &es) || off < 0 || off >= 0x10000) return -1;
-            if (size) *size = es;
-            return off;
-        }
-    }
-    return -1;
+    const uint8_t* const f = ue::FindPropertyById(st, name, /*walkSuper=*/true, 24, 2048);
+    int32_t off = -1, es = -1;
+    if (!f || !Rd(f + kPropOffset, &off) || !Rd(f + kPropElementSize, &es) || off < 0 || off >= 0x10000) return -1;
+    if (size) *size = es;
+    return off;
 }
 uint8_t* FunctionOf(const uint8_t* cls, const NameId& name)
 {
-    for (int depth = 0; cls && depth < 24; ++depth, cls = Ptr(cls, kStructSuper))
-        for (uint8_t* f = Ptr(cls, kStructChildren); f; f = Ptr(f, kFieldNextObj))
-            if (NameOf(f) == name) return f;
-    return nullptr;
+    return const_cast<uint8_t*>(ue::FindFunctionById(cls, name, /*walkSuper=*/true, 24));
 }
-bool ClassChainHas(const uint8_t* cls, const NameId& name)
-{
-    for (int depth = 0; cls && depth < 32; ++depth, cls = Ptr(cls, kStructSuper))
-        if (NameOf(cls) == name) return true;
-    return false;
-}
+bool ClassChainHas(const uint8_t* cls, const NameId& name) { return ue::FindSuperById(cls, name, 32) != nullptr; }
 // ProcessEvent on a getter: the object result at the UFunction's ReturnValue property (by name "ReturnValue": offset);
 // args written by the caller into parms first. nullptr when not callable.
 void* CallObjectGetter(void* obj, const NameId& fnName, uint8_t* parms, size_t parmsSize, int argOff = -1, uint8_t arg = 0)
@@ -349,7 +296,9 @@ bool ArrayHas(const void* arr, const void* obj)
 }
 int32_t SharedCount(const uint8_t* ctrl)
 {
+#ifdef OPF_SELFTEST
     if (g_testShared >= 0) return g_testShared;
+#endif
     int32_t n = 0;
     return ctrl && Rd(ctrl + 8, &n) ? n : 0;
 }
@@ -379,11 +328,13 @@ size_t PrivateBytes()
 // where: 0 behind a loading screen, 1 at the push (open frame), 2 in a menu frame (G10)
 void Drop(const char* why, int where)
 {
+#ifdef OPF_SELFTEST
     if (g_testDrop) {
         g_testDrop(why);
         g.held = Held{};
         return;
     }
+#endif
     if (!g.held.ctrl) return;
     uint8_t* const ctrl = g.held.ctrl;
     // our SObjectWidget's teardown runs NativeDestruct and ReleaseSlateResources on the shell: never while the shell shows
@@ -395,10 +346,10 @@ void Drop(const char* why, int where)
         Log("[menuprebuild] held tree NOT let go (%s): the player menu has another live tree; kept, key off for this session", why);
         return;
     }
-    const uint64_t t0 = NowUs();
+    const uint64_t t0 = util::NowUs();
     g.held = Held{};
     ReleaseShared(ctrl);
-    g.lastDropMs = (NowUs() - t0) / 1000.0;
+    g.lastDropMs = (util::NowUs() - t0) / 1000.0;
     (where == 0 ? g.dropsLoad : where == 1 ? g.dropsCheck : g.dropsMenu)++;
     if (g_mode.load(std::memory_order_relaxed) >= 2 || where != 0)
         Log("[menuprebuild] held tree let go (%s, %s): %.2f ms", why,
@@ -516,7 +467,7 @@ const char* TryBuild()
     const int input = InputTypeOf(g.shell);
     if (input < 0) return "input type not readable (G3)";
     const size_t m0 = PrivateBytes();
-    const uint64_t t0 = NowUs();
+    const uint64_t t0 = util::NowUs();
     g.building = true;
     struct {
         void* obj;
@@ -524,7 +475,7 @@ const char* TryBuild()
     } ref{};
     g.takeWidget(g.shell, &ref);
     g.building = false;
-    const double ms = (NowUs() - t0) / 1000.0;
+    const double ms = (util::NowUs() - t0) / 1000.0;
     const double mb = (static_cast<double>(PrivateBytes()) - static_cast<double>(m0)) / (1024.0 * 1024.0);
     if (!ref.obj || !ref.ctrl) return "TakeWidget returned nothing";
     Held h;
@@ -651,10 +602,10 @@ void UnusedPageDrop(void* shell)
         if (*keep) ++g_un.kept, g_un.why = keep;
         return;
     }
-    const uint64_t t0 = NowUs();
+    const uint64_t t0 = util::NowUs();
     alignas(16) uint8_t none[16] = {};
     g.pe(shell, fn, none);
-    g_un.lastMs = (NowUs() - t0) / 1000.0;
+    g_un.lastMs = (util::NowUs() - t0) / 1000.0;
     const int left = SwitcherPages(shell);
     if (left != 0) {
         ++g_un.failed;
@@ -784,11 +735,11 @@ int OldHintDrop(void* shell)
         ++g_ft.kept, g_ft.why = keep;
         return 0;
     }
-    const uint64_t t0 = NowUs();
+    const uint64_t t0 = util::NowUs();
     alignas(16) uint8_t none[16] = {};
     g.pe(footer, clear, none);
     const int left = FootHints(shell, &footer);
-    g_ft.lastMs = (NowUs() - t0) / 1000.0;
+    g_ft.lastMs = (util::NowUs() - t0) / 1000.0;
     if (left != 0) {  // (cannot happen with the game's function)
         ++g_ft.failed;
         g_ft.stopped = true;
@@ -833,7 +784,9 @@ void* g_shellNow = nullptr;  // the shell whose push take runs (GT)
 // reads the menu's own page classes from it before the first opening
 void* g_seenShell = nullptr;
 int32_t g_seenIndex = -1, g_seenSerial = 0;
+#ifdef OPF_SELFTEST
 void* g_testSeenShell = nullptr;
+#endif
 uint32_t g_settingsEpoch = 0;
 std::atomic<bool> g_pageAheadWants{false};
 bool IsShell(void* self)
@@ -897,14 +850,9 @@ bool BuildSlot(uint8_t* fn, const Pattern& expect, void* hook, uint8_t* slot)
 {
     const size_t n = expect.bytes.size();
     if (n < 5 || n > 24 || !MatchesAt(fn, expect)) return false;
-    const uint8_t jmpAbs[6] = {0xFF, 0x25, 0, 0, 0, 0};
-    uint8_t* const resume = fn + n;
-    memcpy(slot, fn, n);
-    memcpy(slot + n, jmpAbs, 6);
-    memcpy(slot + n + 6, &resume, 8);
-    memcpy(slot + 64, jmpAbs, 6);
-    memcpy(slot + 64 + 6, &hook, 8);
-    return true;
+    x64::Emitter em(slot, 96);
+    em.bytes(fn, n).jmpAbs(fn + n).alignCC(64).jmpAbs(hook);
+    return em.ok();
 }
 
 }  // namespace
@@ -1036,12 +984,16 @@ int MenuPrebuildShellTakeDepth() { return g_shellTakeDepth; }
 void* MenuPrebuildShellNow() { return g_shellNow; }
 void* MenuPrebuildShellSeen()
 {
+#ifdef OPF_SELFTEST
     if (g_testSeenShell) return g_testSeenShell;
+#endif
     // noted before its first weak pointer (serial 0): the same object in the same slot, and still of the menu's class
     const bool live = StillLive(g_seenShell, g_seenIndex, g_seenSerial) || (!g_seenSerial && Ptr(ItemAt(g_seenIndex), 0) == g_seenShell);
     return g_seenShell && live && IsShell(g_seenShell) ? g_seenShell : nullptr;
 }
+#ifdef OPF_SELFTEST
 void MenuPrebuildTestShellSeen(void* shell) { g_testSeenShell = shell; }
+#endif
 uint32_t MenuPrebuildSettingsEpoch() { return g_settingsEpoch; }
 bool MenuPrebuildHoldsTree() { return g.held.ctrl != nullptr; }
 void MenuPrebuildServePageAhead(bool on) { g_pageAheadWants.store(on, std::memory_order_relaxed); }
@@ -1079,19 +1031,32 @@ void SetMenuPrebuildMap(int on)
 void SetMenuPrebuildLoad(int mode, int capMb)
 {
     g_capMb.store(capMb > 0 ? capMb : 32, std::memory_order_relaxed);
-    if (g.installed || g_testBuild) g_mode.store(mode, std::memory_order_relaxed);
+#ifdef OPF_SELFTEST
+    const bool active = g.installed || g_testBuild;
+#else
+    const bool active = g.installed;
+#endif
+    if (active) g_mode.store(mode, std::memory_order_relaxed);
 }
 
 // game thread, NpcCreationPacing's frame end
 void MenuPrebuildFrameEnd()
 {
-    if (!g.installed && !g_testBuild) return;
+#ifdef OPF_SELFTEST
+    const bool testing = g_testBuild != nullptr;
+#else
+    constexpr bool testing = false;
+#endif
+    if (!g.installed && !testing) return;
     if (!IsGt()) return;
     // a handed-out tree: ours is let go once the pool holds it
     if (g.held.ctrl && g.held.handedOut) {
         if (SharedCount(g.held.ctrl) > 1) {
+#ifdef OPF_SELFTEST
             if (g_testDrop) g.held = Held{};
-            else {
+            else
+#endif
+            {
                 uint8_t* const ctrl = g.held.ctrl;
                 g.held = Held{};
                 ReleaseShared(ctrl);
@@ -1103,7 +1068,11 @@ void MenuPrebuildFrameEnd()
     }
     if (g.held.ctrl && !g.held.handedOut && g.held.settingsSeen) Drop("settings menu opened (G10)", 2);
     int32_t named = 0, mode = 0;
+#ifdef OPF_SELFTEST
     const bool read = g_testFreeze == -2 ? ReadMenuFreeze(&named, &mode) : (mode = g_testFreeze, g_testFreeze >= 0);
+#else
+    const bool read = ReadMenuFreeze(&named, &mode);
+#endif
     if (!read || mode != 1) {
         g.inLoad = false;
         // the live HUD's layout has Slate in the world: a shell whose layout has none here belongs to an old UI (a save load
@@ -1112,7 +1081,11 @@ void MenuPrebuildFrameEnd()
         return;
     }
     bool hooked = false;
-    const uint32_t fade = g_testBuild ? g_testFade : FadeToGameCalls(&hooked);
+#ifdef OPF_SELFTEST
+    const uint32_t fade = testing ? g_testFade : FadeToGameCalls(&hooked);
+#else
+    const uint32_t fade = FadeToGameCalls(&hooked);
+#endif
     if (!g.inLoad) {
         g.inLoad = true;
         g.loadFrames = 0;
@@ -1127,7 +1100,7 @@ void MenuPrebuildFrameEnd()
         g.triedThisLoad = true;
         return;
     }
-    if (!hooked && !g_testBuild) {  // without the fade hook the end of the loading screen cannot be seen (G9)
+    if (!hooked && !testing) {  // without the fade hook the end of the loading screen cannot be seen (G9)
         g.triedThisLoad = true;
         ++g.skips;
         g.lastSkip = "no fade-to-game hook (G9)";
@@ -1136,8 +1109,11 @@ void MenuPrebuildFrameEnd()
     }
     g.triedThisLoad = true;
     const char* why = nullptr;
+#ifdef OPF_SELFTEST
     if (g_testBuild) why = g_testBuild() ? nullptr : "test";
-    else if (!MakeNames()) why = "names not made yet";
+    else
+#endif
+    if (!MakeNames()) why = "names not made yet";
     else why = TryBuild();
     if (why) {
         ++g.skips;
@@ -1159,6 +1135,7 @@ void LogMenuPrebuildStats()
         g.lastSkip, g.lastBuildMs, g.lastMb, g.lastDropMs, g.stopped ? "; off for this session" : "");
 }
 
+#ifdef OPF_SELFTEST
 // ---- self-test: the loading-screen state machine with a fake freeze mode, fade counter, build and drop
 namespace {
 int g_tBuilds = 0, g_tDrops = 0;
@@ -1445,5 +1422,6 @@ int MenuOldHintTestSteps()
     g_ff = nullptr;
     return fails;
 }
+#endif
 
 }  // namespace opf

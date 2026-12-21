@@ -73,6 +73,7 @@
 // NpcCreationPacing), then live. MapOpenSplitMarginMs (2, 0-10). The public build reads 2 and 3 as 1.
 // Credit: the blocked-tick path is Epic's own (UE 5.3 UMG, UUMGSequencePlayer::Tick); UE 5.4-5.7 keep it.
 #include "common.h"
+#include "menu_ue_common.h"
 #include "rollback_safe.h"
 
 #include <algorithm>
@@ -135,18 +136,13 @@ constexpr size_t kTickComp1 = 0x22, kTickComp2 = 0x2A, kTickFlags = 0x3C, kTickC
 constexpr uint8_t kStopping = 1, kBeginning = 2;
 constexpr int32_t kPlaying = 1;
 
-// UE 5.3 layouts: UObjectBase InternalIndex +0x0C, ClassPrivate +0x10, NamePrivate +0x18, OuterPrivate +0x20; UStruct
-// SuperStruct +0x40, Children +0x48, ChildProperties +0x50, PropertiesSize +0x58, Script +0x60; UField Next +0x28; FField
-// ClassPrivate +0x08, Next +0x18, NamePrivate +0x20; FProperty ArrayDim +0x30, ElementSize +0x34, PropertyFlags +0x38,
-// Offset +0x44; FFieldClass CastFlags +0x10; GUObjectArray chunks +0x10, NumElements +0x24, FUObjectItem 24 bytes
-// {Object, Flags, ClusterRootIndex, SerialNumber}. The same offsets MapPageAhead / FurnitureStandUpFix use.
-constexpr size_t kObjIndex = 0x0C, kObjClass = 0x10, kObjName = 0x18, kObjOuter = 0x20;
-constexpr size_t kStructSuper = 0x40, kStructChildren = 0x48, kStructProps = 0x50, kStructSize = 0x58, kStructScript = 0x60;
-constexpr size_t kFieldNextObj = 0x28, kFieldClass = 0x08, kFieldNext = 0x18, kFieldName = 0x20;
-constexpr size_t kPropArrayDim = 0x30, kPropElemSize = 0x34, kPropFlags = 0x38, kPropOffset = 0x44, kFieldClassCast = 0x10;
-constexpr size_t kArrayChunks = 0x10, kArrayNum = 0x24, kItemSize = 24, kItemFlags = 8, kItemSerial = 16;
-constexpr uint32_t kChunkItems = 64 * 1024;
-constexpr int32_t kItemDead = (1 << 21) | (1 << 28) | (1 << 29);  // Garbage, Unreachable, PendingKill
+// UE 5.3 layouts via ue_reflect.h / menu_ue_common.h
+constexpr size_t kObjClass = ue::kObjClass, kObjName = ue::kObjName, kObjOuter = ue::kObjOuter;
+constexpr size_t kStructSuper = ue::kStructSuper, kStructChildren = ue::kStructChildren, kStructProps = ue::kStructChildProperties;
+constexpr size_t kStructSize = ue::kStructPropertiesSize, kStructScript = ue::kStructScript;
+constexpr size_t kFieldNextObj = ue::kUFieldNext, kFieldClass = ue::kFFieldClass, kFieldNext = ue::kFFieldNext;
+constexpr size_t kPropArrayDim = ue::kPropArrayDim, kPropElemSize = ue::kPropElementSize, kPropFlags = ue::kPropFlags, kPropOffset = ue::kPropOffset;
+constexpr size_t kFieldClassCast = 0x10;
 
 // The class fingerprints {shell, page, map parts} of the stock game mode 1 may split for (UI-mod guard; modes 2 / 3 log both at every
 // open). Evidence for the stock pair (2026-12-15, mapzero2): the same pair in all 110 logged opens of three sessions; 8 split
@@ -184,12 +180,8 @@ constexpr uint64_t kPresentAfterUs = 7000;
 constexpr int kForgetAfter = 2;  // refusals in a row that drop the split's samples
 }  // namespace rule
 
-struct NameId {
-    uint32_t index = 0, number = 0;
-    bool operator==(const NameId& o) const { return index == o.index && number == o.number; }
-    bool valid() const { return index != 0; }
-};
-using FNameFn = NameId* (*)(NameId* out, const wchar_t* name, int findType);
+using NameId = ue::NameId;
+using FNameFn = menu_ue::FNameCtorFn;
 using ExecFn = uint64_t (*)(void* cmd);
 using PushFn = uint64_t (*)(void* sub, const uint64_t* ti);
 using PopFn = uint64_t (*)(void* sub, void* arg);
@@ -343,13 +335,9 @@ struct State {
     Ring moved;                     // MenuPreviewRefreshLater / MapLocalCaptureInsideLater: what ran right before the replay (0 = none)
     Ring icons;                     // MapOpenSplitIcons: an open's icon build (split: in the replay)
     Ring rLoad, b2Load, iconsLoad;  // the same three of the split first opens after a loading screen with their markers ready
-    int testFg = -2;                // self-test: FrameGenState() (-2 = the real one)
     int refused = 0, refusedLoad = 0;  // opens in a row refused by the prediction (kept ones / first ones after a load)
-    int testReady = -1, testNeed = 0, testHave = 0;  // self-test: MapIconsReady() (-1 = the real one; 0 no, 1 yes)
-    int testShown = -2;             // self-test: ShownMap() (-2 = read it)
     bool localOff = false;          // a page read as local met a world map list in its open: the world test for the rest of the session
     uint64_t local0 = 0, handed0 = 0;  // MapSpreadListsBuilt(1) and MapSpreadSparesHanded() when the open command began
-    bool testLocal = false;         // self-test: with testReady >= 0, the need is the local list's
     bool carrySeen = false;         // the key as the rings were filled
     MapIconWork work0;              // MapPopupSpread's counts when the open command began
     bool edgePending = false;       // the cap hook's bookkeeping ran, its replay point not yet (a lab end slot between)
@@ -360,11 +348,16 @@ struct State {
     uint32_t xConnected = 0;        // XInput slots that answered at the last poll (review S3-4)
     uint64_t xProbeUs = 0;          // last poll of the other slots
     OpenRec rec;
-    // test seams
+#ifdef OPF_SELFTEST
+    int testFg = -2;                // self-test: FrameGenState() (-2 = the real one)
+    int testReady = -1, testNeed = 0, testHave = 0;  // self-test: MapIconsReady() (-1 = the real one; 0 no, 1 yes)
+    int testShown = -2;             // self-test: ShownMap() (-2 = read it)
+    bool testLocal = false;         // self-test: with testReady >= 0, the need is the local list's
     bool testAnyCaller = false;
     int testIdentity = -1;          // -1 real; 0 fail; 1 pass (class, prints, weak references)
     int testInput = -1;             // -1 real; else keys held
     int (*testFrameClock)(uint64_t* elapsed) = nullptr;
+#endif
 };
 State g;
 std::atomic<int> g_mode{0}, g_marginUs{2000}, g_icons{0};
@@ -378,33 +371,14 @@ bool Fail(const char* why)
     return false;
 }
 
-template <class T> bool Rd(const void* p, T* v)
-{
-    if (!p) return false;
-    __try {
-        memcpy(v, p, sizeof(T));
-        return true;
-    } __except (EXCEPTION_EXECUTE_HANDLER) {
-        return false;
-    }
-}
+template <class T> bool Rd(const void* p, T* v) { return util::SafeRead(p, *v); }
 const uint8_t* Ptr(const void* p, size_t off)
 {
     const uint8_t* v = nullptr;
-    return p && Rd(static_cast<const uint8_t*>(p) + off, &v) ? v : nullptr;
+    return p && util::SafeReadAt(p, static_cast<ptrdiff_t>(off), v) ? v : nullptr;
 }
-NameId NameAt(const uint8_t* p)
-{
-    NameId n;
-    if (p) Rd(p, &n);
-    return n;
-}
-NameId Lookup(const wchar_t* text)
-{
-    NameId n;
-    if (g.fname) g.fname(&n, text, 0);  // FNAME_Find: none until the name exists
-    return n;
-}
+NameId NameAt(const uint8_t* p) { NameId n; if (p) Rd(p, &n); return n; }
+NameId Lookup(const wchar_t* text) { return menu_ue::LookupFName(g.fname, text); }
 
 uint64_t Now() { return NpcPacingNowUs(); }
 uint64_t FrameNo() { return g.edges; }  // own count: FrameRun (pacing's frame) does not run on ticks without a world tick
@@ -416,46 +390,30 @@ int Mode()
 }
 
 // ---- weak references (GUObjectArray item: same object, not dead, same serial when it had one) ----
-const uint8_t* Item(int32_t idx)
-{
-    int32_t num = 0;
-    const uint8_t* const* chunks = nullptr;
-    if (!g.objArray || idx < 0 || !Rd(g.objArray + kArrayNum, &num) || idx >= num || !Rd(g.objArray + kArrayChunks, &chunks) || !chunks)
-        return nullptr;
-    const uint8_t* chunk = nullptr;
-    if (!Rd(chunks + idx / kChunkItems, &chunk) || !chunk) return nullptr;
-    return chunk + kItemSize * (idx % kChunkItems);
-}
 bool MakeWeak(void* obj, Weak* w)
 {
     *w = Weak{};
     if (!obj) return false;
+#ifdef OPF_SELFTEST
     if (g.testIdentity >= 0) {
         w->obj = obj;
         return g.testIdentity == 1;
     }
-    int32_t idx = -1;
-    if (!Rd(static_cast<uint8_t*>(obj) + kObjIndex, &idx)) return false;
-    const uint8_t* const item = Item(idx);
-    const uint8_t* o = nullptr;
-    int32_t flags = 0, serial = 0;
-    if (!item || !Rd(item, &o) || o != obj || !Rd(item + kItemFlags, &flags) || (flags & kItemDead) || !Rd(item + kItemSerial, &serial))
-        return false;
+#endif
+    if (!menu_ue::WeakOf(g.objArray, obj, &w->index, &w->serial)) return false;
     w->obj = obj;
-    w->index = idx;
-    w->serial = serial;
     return true;
 }
 bool WeakValid(const Weak& w)
 {
     if (!w.obj) return false;
+#ifdef OPF_SELFTEST
     if (g.testIdentity >= 0) return g.testIdentity == 1;
-    const uint8_t* const item = Item(w.index);
-    const uint8_t* o = nullptr;
+#endif
+    const uint8_t* const item = menu_ue::ObjItem(g.objArray, w.index);
     int32_t flags = 0, serial = 0;
-    if (!item || !Rd(item, &o) || o != w.obj || !Rd(item + kItemFlags, &flags) || (flags & kItemDead) || !Rd(item + kItemSerial, &serial))
-        return false;
-    return w.serial == 0 || serial == w.serial;
+    return item && Ptr(item, 0) == w.obj && Rd(item + menu_ue::kItemFlags, &flags) && !(flags & menu_ue::kItemDead) &&
+           Rd(item + menu_ue::kItemSerial, &serial) && (w.serial == 0 || serial == w.serial);
 }
 
 // ---- class fingerprint (MapPageAhead's rule: sizes, property layout / flags, bytecode lengths of the chain; no names) ----
@@ -503,16 +461,8 @@ uint64_t ClassPrint(const uint8_t* cls)
 // a property's offset by name in the class chain, with its element size (-1 = none or another size)
 int32_t PropOffset(const uint8_t* cls, const NameId& name, int32_t size = 8)
 {
-    for (int depth = 0; cls && depth < 32; ++depth, cls = Ptr(cls, kStructSuper)) {
-        const uint8_t* f = Ptr(cls, kStructProps);
-        for (int n = 0; f && n < 4096; ++n, f = Ptr(f, kFieldNext)) {
-            if (!(NameAt(f + kFieldName) == name)) continue;
-            int32_t elem = 0, off = -1;
-            if (!Rd(f + kPropElemSize, &elem) || !Rd(f + kPropOffset, &off) || elem != size || off < 0x28 || off > 0x4000 || off % 8) return -1;
-            return off;
-        }
-    }
-    return -1;
+    const int32_t off = ue::PropOffset(cls, name, size, /*walkSuper=*/true, 0x4001);
+    return off >= 0x28 && off % 8 == 0 ? off : -1;
 }
 
 // The map behind the page: both map pages, their map widgets and the marker class of each (0 = one of them is missing)
@@ -559,7 +509,9 @@ bool PrintAllowed(uint64_t shell, uint64_t page, uint64_t map)
 // keys / buttons held now (read only; generic Shift / Ctrl / Alt not counted twice)
 int HeldInputs()
 {
+#ifdef OPF_SELFTEST
     if (g.testInput >= 0) return g.testInput;
+#endif
     int n = 0;
     using KeyStateFn = SHORT(WINAPI*)(int);
     static KeyStateFn keyState = nullptr;  // user32 (the game has it loaded; never loaded here)
@@ -609,7 +561,9 @@ int HeldInputs()
 // the frame's time so far (since the cap's wait ended)
 bool FrameElapsed(uint64_t* elapsed)
 {
+#ifdef OPF_SELFTEST
     if (g.testFrameClock) return g.testFrameClock(elapsed) != 0;
+#endif
     uint64_t start = 0;
     return NpcPacingFrameClock(&start, elapsed);
 }
@@ -722,7 +676,9 @@ void NoteRefused(bool byPrediction, bool afterLoad)
 // why not. Without MapOpenSplitIcons the icons stay in frame 1, and nothing is gained.
 const char* Ready(int shown, int used, int* need, int* have, bool* local)
 {
+#ifdef OPF_SELFTEST
     if (g.testReady >= 0) return *need = g.testNeed, *have = g.testHave, *local = g.testLocal, g.testReady ? nullptr : "self-test";
+#endif
     const char* const why = MapIconsReadyFor(g.localOff ? -1 : shown, used, need, have, local);
     return CarryOn() ? why : "MapOpenSplitIcons is off";
 }
@@ -732,7 +688,9 @@ const char* Ready(int shown, int used, int* need, int* have, bool* local)
 // in Decide and refuses the split; until then this value is only used for the readiness test and the log.
 int ShownMap(const uint8_t* shell)
 {
+#ifdef OPF_SELFTEST
     if (g.testShown >= -1) return g.testShown;
+#endif
     if (!shell || !NamesReady() || !g.nWorld.valid() || !g.nLocal.valid() || !g.nMap.valid()) return -1;
     const uint8_t* const cls = Ptr(shell, kObjClass);
     if (!cls || !(NameAt(cls + kObjName) == g.nShell)) return -1;
@@ -755,7 +713,12 @@ bool Decide(void* sub, const uint64_t* ti, int* why)
         r.shown = ShownMap(reinterpret_cast<const uint8_t*>(ti[0]));
         r.world0 = MapSpreadListsBuilt(0);
         r.owed0 = MapHiddenListOwedBuilt();
-        r.localBuilt = g.testReady < 0 && MapSpreadListsBuilt(1) != g.local0;  // the local list came before the decision (S3-1)
+#ifdef OPF_SELFTEST
+        const bool realReady = g.testReady < 0;
+#else
+        constexpr bool realReady = true;
+#endif
+        r.localBuilt = realReady && MapSpreadListsBuilt(1) != g.local0;  // the local list came before the decision (S3-1)
         r.used = r.localBuilt ? static_cast<int>(MapSpreadSparesHanded() - g.handed0) : 0;
         r.notReady = Ready(r.shown, r.used, &r.need, &r.have, &r.local);
         if (!r.local) r.localBuilt = false, r.used = 0;
@@ -766,11 +729,20 @@ bool Decide(void* sub, const uint64_t* ti, int* why)
     } else {
         r.t1 = 0;
     }
+#ifdef OPF_SELFTEST
     r.fg = g.testFg >= -1 ? g.testFg : FrameGenState();
+#else
+    r.fg = FrameGenState();
+#endif
     if (g.disarmed) return *why = kWhyDisarmed, false;
     void* const widget = reinterpret_cast<void*>(ti[0]);
     if (!widget) return *why = kWhyNoWidget, false;
-    if (g.testIdentity < 0) {
+#ifdef OPF_SELFTEST
+    const int testId = g.testIdentity;
+#else
+    constexpr int testId = -1;
+#endif
+    if (testId < 0) {
         if (!NamesReady()) return *why = kWhyNames, false;
         const uint8_t* const cls = Ptr(widget, kObjClass);
         if (!(NameAt(cls + kObjName) == g.nShell)) return *why = kWhyClass, false;
@@ -783,7 +755,7 @@ bool Decide(void* sub, const uint64_t* ti, int* why)
         r.pagePrint = page ? ClassPrint(Ptr(page, kObjClass)) : 0;
         r.mapPrint = page ? MapPrint(page) : 0;
         if (mode == 1 && !PrintAllowed(r.shellPrint, r.pagePrint, r.mapPrint)) return *why = kWhyPrint, false;
-    } else if (g.testIdentity == 0) {
+    } else if (testId == 0) {
         return *why = kWhyClass, false;
     }
     // lab verify: odd opens split; MapOpenSplitMarginMs=9 = even ones (the session's first open then runs as stock)
@@ -929,7 +901,12 @@ uint64_t PushHook(void* sub, const uint64_t* ti)
     const void* const ret = _ReturnAddress();
     if (!Gt()) return g.push(sub, ti);
     if (g.held && !g.inReplay) Replay(kAtPush);  // flush before observe: the held push first
-    const bool site = g.inOpen && !g.openTried && !g.inReplay && (ret == g.s.siteRet || g.testAnyCaller);
+#ifdef OPF_SELFTEST
+    const bool callerOk = ret == g.s.siteRet || g.testAnyCaller;
+#else
+    const bool callerOk = ret == g.s.siteRet;
+#endif
+    const bool site = g.inOpen && !g.openTried && !g.inReplay && callerOk;
     if (!site) return g.push(sub, ti);
     g.openTried = true;
     ++g.opens;
@@ -1106,11 +1083,7 @@ void Measure(uint64_t busy)
 }
 
 // ---- discovery ----
-uint8_t* UniqueIn(const Section& sec, const char* pattern)
-{
-    const auto hits = FindAll(sec, ParsePattern(pattern));
-    return hits.size() == 1 ? hits[0] : nullptr;
-}
+uint8_t* UniqueIn(const Section& sec, const char* pattern) { return pat::FindUnique(sec, pattern); }
 uint8_t* FindIn(uint8_t* from, size_t span, const char* pattern)
 {
     const Pattern p = ParsePattern(pattern);
@@ -1195,20 +1168,14 @@ struct Detour {
 };
 bool BuildDetour(Detour& d, uint8_t* mem)
 {
-    const uint8_t jmpAbs[6] = {0xFF, 0x25, 0, 0, 0, 0};
     d.tramp = mem;
-    memcpy(mem, d.fn, d.steal);
-    memcpy(mem + d.steal, jmpAbs, 6);
-    uint8_t* const back = d.fn + d.steal;
-    memcpy(mem + d.steal + 6, &back, 8);
     uint8_t* const stub = mem + 32;
-    memcpy(stub, jmpAbs, 6);
-    memcpy(stub + 6, &d.hook, 8);
-    const int64_t rel = stub - (d.fn + 5);
-    if (rel != static_cast<int32_t>(rel)) return false;
+    if (!util::FitsRel32(d.fn + 5, stub)) return false;
+    x64::Emitter em(mem, 48);
+    em.bytes(d.fn, d.steal).jmpAbs(d.fn + d.steal).alignCC(32).jmpAbs(d.hook);
+    if (!em.ok()) return false;
     d.bytes[0] = 0xE9;
-    const int32_t r32 = static_cast<int32_t>(rel);
-    memcpy(d.bytes + 1, &r32, 4);
+    util::WriteUnaligned<int32_t>(d.bytes + 1, static_cast<int32_t>(stub - (d.fn + 5)));
     for (size_t i = 5; i < d.steal; ++i) d.bytes[i] = 0x90;
     return true;
 }
@@ -1390,6 +1357,20 @@ void LogMapOpenSplitStats()
             static_cast<unsigned long long>(ip), static_cast<unsigned long long>(ig));
 }
 
+// MapIconAhead, before the session's first opening: the pages behind questPage, their map widgets and their marker classes are the
+// game's own (the map part of the allow-list). fnameFind: FName's constructor (used when MapOpenSplit is not installed). Game thread.
+bool MapOpenSplitMapStock(const void* questPage, void* fnameFind)
+{
+    if (!g.fname) g.fname = reinterpret_cast<FNameFn>(fnameFind);
+    if (!questPage || !g.fname) return false;
+    NamesReady();  // makes the names asked below; a missing one gives no print
+    const uint64_t map = MapPrint(static_cast<const uint8_t*>(questPage));
+    for (const PrintPair& p : kPrints)
+        if (p.map && p.map == map) return true;
+    return false;
+}
+
+#ifdef OPF_SELFTEST
 // ---- self-test seams ----
 void MapOpenSplitTestSetup(const MapOpenSplitTestFakes& f)
 {
@@ -1464,18 +1445,6 @@ uint64_t MapOpenSplitTestIconUsLoad(int need, int have, bool local) { return Ico
 bool MapOpenSplitTestCounts(const MapOpenSplitPrediction& p, uint64_t marginUs, int fg) { return CountsAsRefusal(Worth(p, marginUs, fg), p); }
 bool MapOpenSplitTestPrint(uint64_t shell, uint64_t page, uint64_t map) { return PrintAllowed(shell, page, map); }
 uint64_t MapOpenSplitTestStockMapPrint() { return kPrints[0].map; }
-// MapIconAhead, before the session's first opening: the pages behind questPage, their map widgets and their marker classes are the
-// game's own (the map part of the allow-list). fnameFind: FName's constructor (used when MapOpenSplit is not installed). Game thread.
-bool MapOpenSplitMapStock(const void* questPage, void* fnameFind)
-{
-    if (!g.fname) g.fname = reinterpret_cast<FNameFn>(fnameFind);
-    if (!questPage || !g.fname) return false;
-    NamesReady();  // makes the names asked below; a missing one gives no print
-    const uint64_t map = MapPrint(static_cast<const uint8_t*>(questPage));
-    for (const PrintPair& p : kPrints)
-        if (p.map && p.map == map) return true;
-    return false;
-}
 void MapOpenSplitTestMoved(uint64_t* replayUs, uint64_t* movedUs) { *replayUs = g.rec.replayUs, *movedUs = g.rec.movedUs; }
 void MapOpenSplitTestMovedSample(uint64_t us) { g.moved.Add(us); }
 void MapOpenSplitTestFg(int fg) { g.testFg = fg; }
@@ -1722,5 +1691,6 @@ const char* MapOpenSplitTestRollback()
     g.mem = savedMem;
     return fail;
 }
+#endif
 
 }  // namespace opf

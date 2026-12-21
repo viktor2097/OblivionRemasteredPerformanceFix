@@ -23,6 +23,7 @@
 // Anything else (other bytes, another bank version, a read-only bank) leaves that container as the game ships it; per
 // container, not all-or-nothing (each container is an independent variant choice; a mixed result is never worse than stock).
 #include "common.h"
+#include "util.h"
 
 #include <atomic>
 #include <cstring>
@@ -44,12 +45,7 @@ constexpr uint32_t kBankVersion = 150;  // BKHD dwBankGeneratorVersion of the ga
 constexpr uint8_t kSwitchContainer = 6;  // HIRC object type
 constexpr uint32_t kGroupPerspective = 0xE4CE6EB1, kFirstPerson = 0x47C78432, kThirdPerson = 0xA4B0480F;
 
-uint32_t Rd32(const uint8_t* p)
-{
-    uint32_t v;
-    memcpy(&v, p, 4);
-    return v;
-}
+uint32_t Rd32(const uint8_t* p) { return util::ReadUnaligned<uint32_t>(p); }
 
 // One listed container's body (after its id): 1 = default FirstPerson (to change), 2 = already ThirdPerson, 0 = differs.
 // *at = the offset of the default switch value within the body.

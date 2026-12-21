@@ -25,7 +25,10 @@
 //
 // 100% bit-for-bit order-identical and memory-identical to stock; zero INI knobs; GPU/CPU universal.
 #include "common.h"
-#include "../core/rollback_safe.h"
+#include "detour.h"
+#include "pattern.h"
+#include "rollback_safe.h"
+#include "util.h"
 
 #include <atomic>
 #include <cstdint>
@@ -343,11 +346,7 @@ uint8_t FastRemoveDelegateInstance(void* listVoid, uint64_t handle)
     if (!listVoid || handle == 0) return g_origRemove(listVoid, handle);
 
     auto* const list = static_cast<FMulticastDelegateList*>(listVoid);
-    const int32_t numNow = list->num;
-    if (numNow > s_peakListNum.load(std::memory_order_relaxed)) {
-        int32_t prev = s_peakListNum.load(std::memory_order_relaxed);
-        while (numNow > prev && !s_peakListNum.compare_exchange_weak(prev, numNow, std::memory_order_relaxed)) {}
-    }
+    util::AtomicMax(s_peakListNum, list->num);
 
     AcquireSRWLockExclusive(&g_lock);
     ListShadow* const sh = GetShadowLocked(listVoid);
@@ -483,19 +482,18 @@ bool InstallEndPlayDelegateFast(bool beforeGameCode)
     if (!beforeGameCode) return Fail("start-up only (loaded late here)");
 
     const GameModule& game = Game();
-    const auto hits12 = FindAll(game.text, ParsePattern(kEndPlayDel12));
-    const auto hits34 = FindAll(game.text, ParsePattern(kEndPlayDel34));
-    if (hits12.size() != 1 || hits34.size() != 1) {
-        Log("[endplaydel] UVPhysicsControllerComponent::EndPlay unbind sites found %zu/%zu (expected 1/1): unavailable",
-            hits12.size(), hits34.size());
+    uint8_t* const h12 = pat::FindUnique(game.text, kEndPlayDel12);
+    uint8_t* const h34 = pat::FindUnique(game.text, kEndPlayDel34);
+    if (!h12 || !h34) {
+        Log("[endplaydel] UVPhysicsControllerComponent::EndPlay unbind sites not uniquely found: unavailable");
         return false;
     }
 
     uint8_t* calls[4] = {
-        hits12[0] + kCall0Off,
-        hits12[0] + kCall1Off,
-        hits34[0] + kCall2Off,
-        hits34[0] + kCall3Off,
+        h12 + kCall0Off,
+        h12 + kCall1Off,
+        h34 + kCall2Off,
+        h34 + kCall3Off,
     };
 
     uint8_t* const removeFn = RipTarget(calls[0], 1, 5);
@@ -520,18 +518,14 @@ bool InstallEndPlayDelegateFast(bool beforeGameCode)
 
     int32_t rels[4] = {};
     for (int i = 0; i < 4; ++i) {
-        const int64_t d = stub - (calls[i] + 5);
-        rels[i] = static_cast<int32_t>(d);
-        if (d != rels[i]) {
+        if (!util::FitsRel32(calls[i] + 5, stub)) {
             FreeOwnCode(stub);
             return Fail("stub out of rel32 reach");
         }
+        rels[i] = static_cast<int32_t>(stub - (calls[i] + 5));
     }
 
-    const uint8_t jmpAbs[6] = {0xFF, 0x25, 0, 0, 0, 0};
-    void* const hook = reinterpret_cast<void*>(&FastRemoveDelegateInstance);
-    memcpy(stub, jmpAbs, sizeof jmpAbs);
-    memcpy(stub + sizeof jmpAbs, &hook, sizeof hook);
+    x64::Emitter(stub, 32).jmpAbs(reinterpret_cast<void*>(&FastRemoveDelegateInstance));
     if (!rollback::SealExecMemoryOrFree(stub, 32, "endplaydel")) {
         return Fail("could not make stub executable");
     }

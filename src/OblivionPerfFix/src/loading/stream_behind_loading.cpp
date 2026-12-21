@@ -1,98 +1,9 @@
-// StreamBehindLoadingScreen (on by default): after a door, city gate or fast travel the new area's textures stream in
-// while the loading screen is still up, instead of the game holding the fade-in until they are in.
-//
-// What the game does (build 19115871): when a transition's loading screen starts, the transition object stores the
-// texture streaming pool size (r.Streaming.PoolSize) in a TOptional (+0x234 value, +0x238 set) and sets the pool to
-// 1 MB, so every streamed mip is dropped while the new area loads. When the heavy loading is over it arms a 0.5 s
-// looping gate; the gate's tick waits until the new world has streamed in (world partition streaming completed, no
-// pending travel, no async loading) and schedules fade-to-game for the next tick. Fade-to-game's handler sets the stored
-// pool size back and calls "stream all resources", which blocks until the new view's textures are in: 150-160 ms after
-// an interior entry and 300-350 ms after stepping outside at 5120x2160 (100 / 260 ms at 720p), every time, with the
-// last loading-screen image frozen meanwhile.
-//
-// The change: once the gate is armed and async loading is idle (the gate's own queries), the stored pool size is set
-// back (the console-variable call the fade handler makes, same value, same "set by code") and the streaming manager's
-// normal update runs once per frame until fade-to-game (non-blocking: it issues requests and returns; it is the update
-// stream-all itself runs first). The game's gate, its fade-to-game, its pool-size call and its blocking stream-all run
-// as before; the stream-all only finds the textures already in. The freeze, the fade and the moment the player gets
-// control are not touched, nothing is waited for here, and the image when the world appears is the one the game's own
-// wait produces. Starting earlier (right at arming) competed with the level's last loads and sometimes cost one more
-// gate tick (0.5 s of loading screen); waiting for async loading to be idle does not.
-//
-// Everything runs on the game thread: a pass-through detour of the gate-arming function (its 11-byte prologue moves to
-// a trampoline) tells us the transition; NpcCreationPacing's frame hook does the per-frame part.
-//
-// Found by byte pattern (build 19115871 addresses in the comments); anything unexpected: one log line, not installed.
-//  - the gate lambda (exe+0x4878670): from its GetWorld call through its checks; read from it: GetWorld's vtable slot,
-//    the travel query (exe+0x3864220) and the global async-loading query pointer (exe+0x8DAA2E8);
-//  - the gate-arming function (exe+0x4882730): its prologue, and that it uses the gate timer handle's offset (+0x240,
-//    from the fade-to-game hook's search);
-//  - the loading-start handler (exe+0x488C4C0): the cached r.Streaming.PoolSize console variable (a function static)
-//    and the stored-pool TOptional's offsets, read from its "store the pool size once" code;
-//  - the streaming manager: a lazily created singleton (exe+0x924C970, read only, never created here) whose vtable +0x10
-//    must be the update that stream-all (exe+0x30D6CB0) calls first.
-//
-// World drawing behind the loading screen (part of UnfreezeBehindLoadingScreen, below).
-// The game hides the world during the loading screen with the game viewport's bDisableWorldRendering (bit 1 of
-// viewport +0x6C; UGameplayStatics::SetEnableWorldRendering, exe+0x31D8600, writes exactly that bit) and turns it back on
-// right after fade-to-game. When UnfreezeBehindLoadingScreen unfreezes a transition (the same "loading idle" point as
-// above) the bit is cleared, so the world is drawn behind the opaque loading screen while it runs; if the unfreeze call
-// fails, the bit is set back at once. The fade gate's 0.5 s tick is skipped (its delegate's Execute / ExecuteIfSafe
-// vtable slots, pass-through otherwise) until the world has run long enough (below), at most kHoldCapUs; then the
-// game's own gate, fade-to-game and fade run as before. Drawing the frozen world without unfreezing it was tried as a
-// separate switch; on its own it was not enough (the player still dropped into place in view), so it was removed.
-//  - the gate delegate's thunks: add rcx,18h; jmp / call the gate body; their two .rdata slots (vtable exe+0x7D7BD78
-//    + 11 / 12 * 8); the transition object is at the delegate instance + 0x18;
-//  - UWorld::GetGameViewport (exe+0x385EE90) and the switch's tail (exe+0x31D86CA): call GetGameViewport; ...;
-//    and ecx,~2 / xor edx,1 / add edx,edx / or edx,ecx / mov [rax+6Ch],edx.
-//
-// DrawBehindLoadingScreen (worker loadreveal 2026-11-02, findings "loadreveal", "loadprep"; public since 1.3.0, port130k;
-// review rev130f; default 3). When the streaming above starts (the area's loading idle), the world is still frozen and
-// hidden; the bit is cleared for N frames (2..10) so the frozen world is drawn behind the opaque loading screen (render
-// thread, texture streaming, Lumen and the temporal history get their first frames of the new area), then set back to the
-// game's value; the game's own fade-to-game shows it again as stock. Nothing else changes: the world never ticks for it (only
-// the viewport's bDisableWorldRendering bit is touched; UE 5.3 GameViewportClient.cpp:1706-1770: the bit selects
-// BeginRenderingViewFamily vs PerFrameCleanupIfSkipRenderer; views, streaming views and the HUD run either way), the freeze,
-// the gate, the fade and the player's control are the game's. Equivalent: the first fade-in frame continues the temporal
-// history of those N frames at the same camera instead of resetting it (SceneVisibility.cpp:4420-4433; a camera that moved
-// in between resets as stock). Starts and undoes only while the transition's loading flag (+0x200) is set: once the game
-// unfreezes (its level-loaded handler after an interior entry) it shows the world itself and it is left so (rev130f D-S1);
-// never starts without the fade-to-game hook (D-S2: the undo needs its counter). Cost: rarely one more gate tick (0.5 s) of
-// loading screen; on average the loading picture went 76-500 ms sooner (loadreveal).
-//
-// Prototype UnfreezeBehindLoadingScreen (off by default; a TRADE-OFF: the world runs before it is seen).
-// After an interior entry the game unfreezes the world behind the loading screen as soon as the interior has loaded
-// (its level-loaded handler, exe+0x48354B0, calls the transition's SetLoadingFreeze(off)), so the player stands in an
-// idle pose and the area has rendered by the time the picture fades in. After an exit the freeze lasts until the game's
-// unfreeze timer, which runs only once the fade-in has started: the player is seen landing into place. With the switch
-// at N ms: when the area has loaded and the transition is still frozen, the game's own SetLoadingFreeze(transition, off)
-// (exe+0x4887110) is called, the world is drawn behind the loading screen, and the fade gate's tick is skipped until
-// the world has run N ms (cap as above). Only frames with the freeze subsystem actually out of its loading mode count,
-// each at most kRunFrameCapUs: the old engine often stalls the game thread for a second or more right after the call,
-// and the freeze ends a few frames after it. The game's unfreeze timer at the fade-in then finds nothing to do (it checks
-// the same flag). Interiors (already unfrozen) are left alone.
-//  - SetLoadingFreeze: its whole body by pattern; the flag it tests and clears (+0x200) and the second flag it clears
-//    (+0x1F1) must be the fade hook's, and its "off" path must call the same two functions as the unfreeze timer body.
-// UnfreezeBehindLoadingScreenFastTravel (, ms, 0 = UnfreezeBehindLoadingScreen's value): the hold above after a
-// fast travel. A fast travel is recognised by the map menu's VMapMenuViewModel::DelayFastTravelRequestUntilFadeEnd(true),
-// called once per map fast travel (UE4SS hook in a probe game; doors and teleports do not call it). Its exec thunk (found
-// by the registered name, exe+0x468ACF0) reads the bool and calls the function (exe+0x4918830) at +0x6E; that call goes
-// to a stub that notes the time when the argument is true and calls the same function. The next transition armed within
-// kFastTravelUs counts as that fast travel. Not usable (measured): VLevelChangeData.bIsFastTravelling (stays false),
-// bIsSeamlessTravelling (set on doors and teleports too), OnFadeToBlackOverBeforeFastTravel (not called).
-// Loading a save gets the same hold. A load reads its save through the engine's save system (ISaveGameSystem's
-// LoadGame, vtable +0x38, next to SaveGame at +0x28; this build: FGenericSaveGameSystem, LoadGame exe+0x35876B0), from
-// the main menu as from the pause menu's Load, while a door, a gate or a fast travel reads none; the Load list itself
-// reads none either (logged in play: two loads, each with one LoadGame of its slot, and doors without). So
-// a transition counts as a save load when a save other than the settings' was read since the previous transition
-// ended (the read comes before the arming from the main menu and between two armings from the pause menu; the check is
-// made when the hold is needed). The save system is the one the settings save's writer uses: that function (found by
-// pattern, HdrMenuRows's kSaveWriter) gets the platform features module and its save system (+0x40) and calls its
-// SaveGame (+0x28); its LoadGame slot is redirected once, on the first frame after start-up, to a stub that notes the
-// time and calls it. Not usable (seen in play): who arms the gate (the timer, the old engine's level change
-// and the doors' path each carried both loads and doors), and a menu just before the arming (also before doors).
+// StreamBehindLoadingScreen, DrawBehindLoadingScreen, UnfreezeBehindLoadingScreen, EarlierDoorCheck:
+// restores r.Streaming.PoolSize and runs texture streaming / optional frozen draw / unfreeze behind loading screens.
 #include "common.h"
+#include "detour.h"
 #include "rollback_safe.h"
+#include "util.h"
 
 
 #include <algorithm>
@@ -267,17 +178,9 @@ struct State {
 };
 State g;
 
-uint64_t NowUs()
-{
-    static const uint64_t freq = [] { LARGE_INTEGER f; QueryPerformanceFrequency(&f); return static_cast<uint64_t>(f.QuadPart); }();
-    LARGE_INTEGER c;
-    QueryPerformanceCounter(&c);
-    return QpcToMicroseconds(static_cast<uint64_t>(c.QuadPart), freq);
-}
-
+uint64_t NowUs() { return util::NowUs(); }
 unsigned Rva(const void* p) { return static_cast<unsigned>(static_cast<const uint8_t*>(p) - Game().base); }
-
-uint32_t Disp32(const uint8_t* at) { return *reinterpret_cast<const uint32_t*>(at); }
+uint32_t Disp32(const uint8_t* at) { return util::ReadUnaligned<uint32_t>(at); }
 
 // An exec function (UFunction thunk) by its registered name. The engine's native function tables are {const char* name,
 // function} pairs: the name's one copy in .rdata (a whole string), the pairs that point to it and to code (.rdata or
@@ -697,13 +600,7 @@ bool ExecIfSafeHook(void* delegateInstance)
     return g.origExecIfSafe(delegateInstance);
 }
 
-// jmp [rip+0]; dq target
-void WriteAbsJump(uint8_t* at, const void* target)
-{
-    const uint8_t jmp[6] = {0xFF, 0x25, 0, 0, 0, 0};
-    memcpy(at, jmp, sizeof jmp);
-    memcpy(at + sizeof jmp, &target, sizeof target);
-}
+void WriteAbsJump(uint8_t* at, const void* target) { x64::Emitter(at, 14).jmpAbs(target); }
 
 // DrawBehindLoadingScreen helpers (game thread; SEH-guarded reads/writes of the viewport field and the loading flag)
 bool ReadU32(const uint32_t* p, uint32_t* v)
@@ -1114,6 +1011,7 @@ void SetEarlierDoorCheck(int mode)
             "not installed. Requires the startup option, version.dll, recognised sites and standard freeze.");
 }
 
+#ifdef OPF_SELFTEST
 bool EarlierDoorCheckSelfTest()
 {
     auto check = [](uint32_t t, float delay, bool eligible, bool save, bool ft) {
@@ -1127,6 +1025,7 @@ bool EarlierDoorCheckSelfTest()
            InitialDelay(0, 0.5f, false, 1, true, false, false) == 1 &&
            InitialDelay(0, 1, true, 1, true, false, false) == 1;
 }
+#endif
 
 
 void SetDrawBehindLoading(int mode)
@@ -1268,6 +1167,7 @@ void LogStreamBehindLoadingStats()
 
 uint8_t* FindExecByName(const char* name, const char* shape) { return ExecByName(name, shape); }
 
+#ifdef OPF_SELFTEST
 namespace {
 uint32_t g_testFades = 0;
 bool g_testHooked = true;
@@ -1420,5 +1320,6 @@ bool StreamBehindLoadingTestFastTravelLate()
     g.ftHandler = savedFt;
     return pass;
 }
+#endif
 
 }  // namespace opf

@@ -966,6 +966,7 @@ void LogFlowSessionGuardStats()
         static_cast<unsigned long long>(dd), static_cast<unsigned long long>(se), static_cast<unsigned long long>(f));
 }
 
+#ifdef OPF_SELFTEST
 // ---- self-test helpers ----
 
 void* FlowSessionGuardTestFind(uint8_t* sessionMap, int32_t key)
@@ -1070,5 +1071,6 @@ rollback::RollbackOutcome FlowSessionGuardTestRollback(std::span<const rollback:
     g_origMapFind = prevFind;
     return out;
 }
+#endif  // OPF_SELFTEST
 
 }  // namespace opf

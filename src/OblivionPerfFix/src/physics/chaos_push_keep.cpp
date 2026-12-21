@@ -1,48 +1,9 @@
-// ChaosPushKeep:
-// Bounded capacity retention for pooled Chaos FPushPhysicsData arrays in
-// FDirtyPropertiesManager::PrepareBuckets (exe+0x177FB50) and SetNumShapes (exe+0x1A365E0).
-//
-// Why (Live Probe E6, Tamriel 70 s):
-//   0x177FB50 (max 6.29 ms, 18 calls >= 2 ms) + 0x1A365E0 (max 5.35 ms, 14 calls >= 2 ms)
-//   produce up to 11.6 ms single-frame GameThread stalls under the exclusive Chaos solver SRW lock
-//   (0x1A2EAFF..0x1A2ECAC). Across only ~8 pooled FPushPhysicsData buffers, 99.7% (18,655 of 18,710)
-//   of all grows on +0x20/+0x50/+0x60 (0x177FB50) and +0x130/+0x140 (0x1A365E0) were pointless
-//   shrink-then-regrow Binned2 large-block churn inside each buffer's own previous peak.
-//
-// How (exact equivalence, zero visual/physics compromise, zero new INI knobs):
-//   Hooks 10 high-churn pooled TArray shrink sites across 0x177FB50 (+0x00, +0x10, +0x20, +0x30,
-//   +0x40, +0x50, +0x60, +0x70) and 0x1A365E0 (+0x130, +0x140), the unconditional post-push
-//   call site 0x1A2EB3B -> 0x1A365E0 inside PushPhysicsState (0x1A2EAB0), AND the sole call site
-//   0x176327B -> 0x17639E0 (FPushPhysicsData::~FPushPhysicsData inside BackingBuffer teardown 0x17631F0):
-//     - Pure ResizeShrink sites (+0x00/+0x10/+0x20/+0x30/+0x50/+0x70/+0x130): all 7 arrays are
-//       trivially destructible (verified in FPushPhysicsData::~FPushPhysicsData 0x17639E0 calling
-//       raw FMemory::Free only) and Num is stored before the shrink call. Wrapper skips ResizeShrink
-//       only when policy approves retention.
-//     - RemoveAt sites (+0x40 at 0x177FD10 -> 0x1782D80 [TSharedPtr], +0x140 at 0x1A3672A ->
-//       0x16AB600 [4x nested TArray]): NEVER skips the call — only flips bAllowShrinking (r9b)
-//       from 1 -> 0 when retention is approved so all element destructors and Num decrements run
-//       unconditionally.
-//     - SetNum site (+0x60 at 0x177FD5F -> 0x1786880): NEVER skips the call — on shrink only, flips
-//       bAllowShrinking (r8b) from 1 -> 0 when retention is approved; growth & constructors run
-//       completely untouched.
-//     - Exact lifetime via sole dtor call site 0x176327B -> 0x17639E0 (0x17639E0 itself stays untouched):
-//       NEVER expires tracked slots by wall-clock TTL. Retained slack charges stay booked against the
-//       160 MiB cap until stock destruction (0x17639E0) frees the buffer's 10 arrays or a live shrink/
-//       reconciliation confirms release. If the fixed 512-slot table fills, new keeps fail closed to
-//       stock shrink rather than evicting a live buffer's charge. Stored keys are NEVER dereferenced.
-//     - Unconditional post-push live reconciliation (0x1A2EB3B -> 0x1A365E0): runs after both 0x177FB50
-//       and 0x1A365E0 have updated Num/destructors/constructors on pushData, inspecting all 10 live
-//       headers directly (even if activeSlots == 0 or an array had no prior record) so equal-count
-//       0->0 returns always reconcile MemoryRelief, 12 MiB/160 MiB caps, and 1,800-call idle decay.
-//
-// Bounds:
-//   - Per-array capacity ceiling: 12 MiB (arr->max * stride <= 12 MiB).
-//   - Aggregate retained slack cap across all active pooled buffers: 160 MiB (Tamriel 8-buf peak ~131 MiB).
-//   - Prolonged inactivity decay: >= 1,800 consecutive calls with Num * 4 < Max triggers one stock shrink.
-//   - MemoryRelief fallback: SetChaosPushKeepRelief(true) immediately forwards all shrinks and sweeps
-//     to stock ResizeShrink / bAllowShrinking=1.
+// ChaosPushKeep: bounded capacity retention for pooled Chaos FPushPhysicsData arrays (12 MiB/array, 160 MiB aggregate,
+// 1,800-call idle decay, MemoryRelief fallback, exact lifetime cleanup via sole dtor call site 0x176327B -> 0x17639E0).
 #include "common.h"
+#include "detour.h"
 #include "rollback_safe.h"
+#include "util.h"
 
 #include <atomic>
 #include <cstddef>
@@ -501,6 +462,7 @@ RemoveAtFn g_removeAt140 = nullptr;
 SetNumShapesFn g_setNumShapes = nullptr;
 PushDataDtorFn g_pushDataDtor = nullptr;
 
+#ifdef OPF_SELFTEST
 // Real pointers saved during test overrides so ChaosPushKeepTestReset(nullptr) restores cleanly.
 bool g_testFakesActive = false;
 PureShrinkFn g_savedPureShrink[kArrayCount] = {};
@@ -509,9 +471,9 @@ SetNumFn g_savedSetNum60 = nullptr;
 RemoveAtFn g_savedRemoveAt140 = nullptr;
 SetNumShapesFn g_savedSetNumShapes = nullptr;
 PushDataDtorFn g_savedPushDataDtor = nullptr;
-
 uint8_t* g_stub = nullptr;
 size_t g_stubSize = 0;
+#endif
 bool g_installed = false;
 bool g_installIncompleteRollback = false;
 
@@ -794,36 +756,29 @@ bool InstallChaosPushKeep(bool beforeGameCode)
         return false;
     }
 
-    // Build all 12 16-byte RX trampolines (`ff 25 00 00 00 00 <addr64> cc cc`) and verify rel32 reach before any write.
-    uint8_t stubBuf[kTotalStubBytes];
-    memset(stubBuf, 0xCC, sizeof(stubBuf));
+    x64::Emitter e(stub, kTotalStubBytes);
     uint32_t siteRvas[kPatchSiteCount] = {};
     uint8_t* siteAddrs[kPatchSiteCount] = {};
     const uint8_t* origBytes[kPatchSiteCount] = {};
     uint8_t patchBytes[kPatchSiteCount][5] = {};
     for (size_t i = 0; i < kPatchSiteCount; ++i) {
         uint8_t* const tramp = stub + i * kSlotBytes;
-        const uintptr_t fnAddr = reinterpret_cast<uintptr_t>(WrapperForSite(i));
-        stubBuf[i * kSlotBytes + 0] = 0xFFu;
-        stubBuf[i * kSlotBytes + 1] = 0x25u;
-        memset(stubBuf + i * kSlotBytes + 2, 0, 4);
-        memcpy(stubBuf + i * kSlotBytes + 6, &fnAddr, 8);
+        e.jmpAbs(WrapperForSite(i));
+        e.alignCC(kSlotBytes);
 
         siteRvas[i] = SiteRvaForSite(i);
         siteAddrs[i] = game.base + siteRvas[i];
         origBytes[i] = OrigCall5ForSite(i);
         const int64_t disp = tramp - (siteAddrs[i] + 5);
-        if (disp != static_cast<int32_t>(disp)) {
+        if (!util::FitsRel32(disp)) {
             FreeOwnCode(stub);
             Log("[chaospush] rel32 out of range at site %zu (exe+0x%X): ChaosPushKeep not installed", i, siteRvas[i]);
             return false;
         }
-        const int32_t rel = static_cast<int32_t>(disp);
         patchBytes[i][0] = 0xE8u;
-        memcpy(patchBytes[i] + 1, &rel, 4);
+        util::WriteUnaligned<int32_t>(patchBytes[i] + 1, static_cast<int32_t>(disp));
     }
 
-    memcpy(stub, stubBuf, kTotalStubBytes);
     if (!rollback::SealExecMemoryOrFree(stub, kTotalStubBytes, "chaospush")) {
         Log("[chaospush] SealExecMemory failed: ChaosPushKeep not installed");
         return false;
@@ -846,8 +801,10 @@ bool InstallChaosPushKeep(bool beforeGameCode)
         return false;
     }
 
+#ifdef OPF_SELFTEST
     g_stub = stub;
     g_stubSize = kTotalStubBytes;
+#endif
     g_installed = true;
     Log("[chaospush] ChaosPushKeep installed: 10 arrays (0x177FB50 +0x00..+0x70, 0x1A365E0 +0x130/+0x140) + post-push sweep (0x1A2EB3B) + dtor cleanup (0x176327B->0x17639E0), caps 12 MiB/arr 160 MiB total, idle %u calls",
         kIdleShrinkCalls);
@@ -881,6 +838,7 @@ void LogChaosPushKeepStats()
         savedMiB);
 }
 
+#ifdef OPF_SELFTEST
 bool ChaosPushKeepInstalledInfo(uint8_t** stubOut, size_t* stubSizeOut)
 {
     if (!g_installed) return false;
@@ -1204,5 +1162,6 @@ uint32_t ChaosPushKeepTestRollbackHardening()
     g_pushDataDtor = savedDtor;
     return failMask;
 }
+#endif
 
 }  // namespace opf

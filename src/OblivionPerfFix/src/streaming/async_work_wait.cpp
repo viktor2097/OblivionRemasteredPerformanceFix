@@ -54,7 +54,10 @@
 //
 // Zero INI knobs, 100% identical outputs, zero visual/gameplay compromise, universal across hardware.
 #include "common.h"
+#include "detour.h"
+#include "pattern.h"
 #include "rollback_safe.h"
+#include "util.h"
 
 #include <atomic>
 #include <cstddef>
@@ -393,8 +396,10 @@ bool g_dxrAltarInstalled = false;
 bool g_dxrInstallIncompleteRollback = false;
 const uint8_t* g_companionBwSites[kDequeueSiteCount] = {};
 size_t g_companionBwSiteCount = 0;
+#ifdef OPF_SELFTEST
 int g_testCompanionBwOverride = -1;  // self-test override only: -1 = auto/live, 0 = off, 1 = on
 const uint32_t* g_testSchedulerDepthPtr = nullptr;  // self-test override only (nullptr in production)
+#endif
 thread_local uint32_t g_tlsAltarWaitDepth = 0;
 std::atomic<uint64_t> s_altarWaitsScoped{0};
 std::atomic<uint64_t> s_dxrAltarPutBacks{0};
@@ -402,11 +407,13 @@ std::atomic<uint64_t> s_dxrNestedAllowed{0};
 
 bool IsCompanionBusyWaitCheckActive()
 {
+#ifdef OPF_SELFTEST
     if (g_testCompanionBwOverride >= 0) return g_testCompanionBwOverride != 0;
-    if (g_companionBwSiteCount != kDequeueSiteCount) {
-        // Standalone pre-install unit tests use mock scheduler depth with no installed companion sites.
+    if (g_companionBwSiteCount != kDequeueSiteCount)
         return g_testSchedulerDepthPtr != nullptr && !g_dxrAltarInstalled;
-    }
+#else
+    if (g_companionBwSiteCount != kDequeueSiteCount) return false;
+#endif
     for (size_t i = 0; i < kDequeueSiteCount; ++i) {
         // BusyWaitFlagCheck live-toggles each put-back opcode byte between 0x81 (jno, active) and 0x85 (jne, stock).
         if (*reinterpret_cast<const volatile uint8_t*>(g_companionBwSites[i]) != 0x81u) return false;
@@ -416,7 +423,9 @@ bool IsCompanionBusyWaitCheckActive()
 
 inline const uint32_t* ReadSchedulerBusyWaitDepthPtr()
 {
+#ifdef OPF_SELFTEST
     if (g_testSchedulerDepthPtr) return g_testSchedulerDepthPtr;
+#endif
     if (!g_exeTlsIndexPtr) return nullptr;
     const auto* const tlsArray = reinterpret_cast<uint8_t* const*>(__readgsqword(0x58));
     if (!tlsArray) return nullptr;
@@ -584,9 +593,8 @@ bool DiscoverAsyncWork(const GameModule& game, DiscoveredAsyncWork* out, const c
 
     // 1. Grass task start + GThreadPool global + FAsyncGrassTask vtable verification
     {
-        const auto hits = FindAll(game.text, ParsePattern(kGrassTaskStartPat));
-        if (hits.size() != 1) return fail("FAsyncGrassTask start not found once");
-        uint8_t* const base = hits[0];
+        uint8_t* const base = pat::FindUnique(game.text, kGrassTaskStartPat);
+        if (!base) return fail("FAsyncGrassTask start not found once");
         void* const* const vt = reinterpret_cast<void* const*>(RipTarget(base + kGrassVtableLeaOff, 3, 7));
         const uint8_t* const getter = (vt && game.rdata.Contains(vt)) ? static_cast<const uint8_t*>(vt[2]) : nullptr;
         if (!getter || !game.text.Contains(getter) || !MatchesAt(getter, ParsePattern(kFlagsGetterPat)))
@@ -605,10 +613,10 @@ bool DiscoverAsyncWork(const GameModule& game, DiscoveredAsyncWork* out, const c
 
     // 2. FSkeletalMeshMerge::DoMerge async dispatch call
     {
-        const auto hits = FindAll(game.text, ParsePattern(kSkelMergeDispatchPat));
-        if (hits.size() != 1) return fail("FSkeletalMeshMerge::DoMerge dispatch not found once");
-        uint8_t* const callSite = hits[0] + kSkelMergeCallOff;
-        uint8_t* const origTarget = RipTarget(callSite, 1, 5);
+        uint8_t* const hit = pat::FindUnique(game.text, kSkelMergeDispatchPat);
+        if (!hit) return fail("FSkeletalMeshMerge::DoMerge dispatch not found once");
+        uint8_t* const callSite = hit + kSkelMergeCallOff;
+        uint8_t* const origTarget = pat::FollowCall(callSite);
         if (!game.text.Contains(origTarget)) return fail("AsyncTask target out of text");
         out->skelCallSite = callSite;
         out->skelOrigAsyncTask = origTarget;
@@ -634,10 +642,10 @@ bool DiscoverPsoTaskNoBusyWait(const GameModule& game, DiscoveredPsoNoBusyWait* 
 
     // 1. QueueTask -> FScheduler::Launch call site
     {
-        const auto hits = FindAll(game.text, ParsePattern(kQueueTaskLaunchPat));
-        if (hits.size() != 1) return fail("QueueTask FScheduler::Launch site not found once");
-        uint8_t* const callSite = hits[0] + kQueueTaskLaunchCallOff;
-        uint8_t* const origTarget = RipTarget(callSite, 1, 5);
+        uint8_t* const hit = pat::FindUnique(game.text, kQueueTaskLaunchPat);
+        if (!hit) return fail("QueueTask FScheduler::Launch site not found once");
+        uint8_t* const callSite = hit + kQueueTaskLaunchCallOff;
+        uint8_t* const origTarget = pat::FollowCall(callSite);
         if (!game.text.Contains(origTarget)) return fail("FScheduler::Launch target out of text");
         out->launchCallSite = callSite;
         out->origLaunch = origTarget;
@@ -645,9 +653,9 @@ bool DiscoverPsoTaskNoBusyWait(const GameModule& game, DiscoveredPsoNoBusyWait* 
 
     // 2. TGraphTask<FCompileRayTracingPipelineStateTask> vtable
     {
-        const auto hits = FindAll(game.text, ParsePattern(kRtPsoCtorPat));
-        if (hits.size() != 1) return fail("FCompileRayTracingPipelineStateTask ctor not found once");
-        auto* const vt = reinterpret_cast<void* const*>(RipTarget(hits[0] + kPsoCtorVtableLeaOff, 3, 7));
+        uint8_t* const hit = pat::FindUnique(game.text, kRtPsoCtorPat);
+        if (!hit) return fail("FCompileRayTracingPipelineStateTask ctor not found once");
+        auto* const vt = reinterpret_cast<void* const*>(RipTarget(hit + kPsoCtorVtableLeaOff, 3, 7));
         if (!vt || !game.rdata.Contains(vt)) return fail("RT PSO vtable out of rdata");
         const auto* const execFn = static_cast<const uint8_t*>(vt[1]);
         const Pattern execPat = ParsePattern(kRtPsoExecPat);
@@ -786,11 +794,9 @@ bool EmitDequeueFilterStubRegion(uint8_t* mem, uint64_t encodedTagField, bool in
     memset(mem, 0xCC, kDxrStubRegionSize);
     memcpy(mem, kDequeueFilterStubBytes, sizeof(kDequeueFilterStubBytes));
 
-    const uint64_t maskVal = kPackedDebugNameFieldMask;
-    const uint64_t helperVal = reinterpret_cast<uint64_t>(&DequeueFilterSlowPath);
-    memcpy(mem + kDxrStubDataMaskOff, &maskVal, 8);
-    memcpy(mem + kDxrStubDataTagOff, &encodedTagField, 8);
-    memcpy(mem + kDxrStubDataHelperOff, &helperVal, 8);
+    util::WriteUnaligned<uint64_t>(mem + kDxrStubDataMaskOff, kPackedDebugNameFieldMask);
+    util::WriteUnaligned<uint64_t>(mem + kDxrStubDataTagOff, encodedTagField);
+    util::WriteUnaligned<uint64_t>(mem + kDxrStubDataHelperOff, reinterpret_cast<uint64_t>(&DequeueFilterSlowPath));
 
     // Win64 unwind metadata for slow_path [0x20..0xD4): prolog = 7 bytes (`sub rsp, 0xB8`), UWOP_ALLOC_LARGE(0xB8 / 8 = 0x17).
     RUNTIME_FUNCTION rf{};
@@ -811,10 +817,8 @@ bool EmitDequeueFilterStubRegion(uint8_t* mem, uint64_t encodedTagField, bool in
     memcpy(mem + kDxrStubUnwindInfoOff, unwindInfo, sizeof(unwindInfo));
 
     if (includeScopeTramp) {
-        const uint8_t jmp[6] = {0xFF, 0x25, 0, 0, 0, 0};
-        const void* const scopePtr = reinterpret_cast<const void*>(&AltarBusyWaitScopeHook);
-        memcpy(mem + kDxrScopeTrampOff, jmp, 6);
-        memcpy(mem + kDxrScopeTrampOff + 6, &scopePtr, 8);
+        x64::Emitter em(mem + kDxrScopeTrampOff, 16);
+        em.jmpAbs(reinterpret_cast<const void*>(&AltarBusyWaitScopeHook));
     }
 
     if (!rollback::SealExecMemory(mem, kDxrStubRegionSize, rbOps)) {
@@ -864,9 +868,8 @@ bool DiscoverDxrAltarPutBack(const GameModule& game, DiscoveredDxrAltarPutBack* 
     const uint8_t* queueSchedPtr = nullptr;
     uint32_t queueDepthOff = 0;
     {
-        const auto hits = FindAll(game.text, ParsePattern(kQueueTaskLaunchPat));
-        if (hits.size() != 1) return fail("QueueTask site not found once for DxrAltarPutBack cross-check");
-        const uint8_t* const q = hits[0];
+        const uint8_t* const q = pat::FindUnique(game.text, kQueueTaskLaunchPat);
+        if (!q) return fail("QueueTask site not found once for DxrAltarPutBack cross-check");
         if (q - game.text.begin < -kQueueTaskTlsIdxRel || !game.text.Contains(q + kQueueTaskSchedLeaRel + 7))
             return fail("QueueTask cross-check bounds out of text");
         const uint8_t* const tlsOp = q + kQueueTaskTlsIdxRel;
@@ -883,7 +886,7 @@ bool DiscoverDxrAltarPutBack(const GameModule& game, DiscoveredDxrAltarPutBack* 
 
         queueTlsIdxPtr = RipTarget(tlsOp, 2, 6);
         const uint8_t* const stockName = RipTarget(nameOp, 3, 7);
-        memcpy(&queueDepthOff, depthOp + 2, 4);
+        queueDepthOff = util::ReadUnaligned<uint32_t>(depthOp + 2);
         queueSchedPtr = RipTarget(schedOp, 3, 7);
 
         if (!game.data.Contains(queueTlsIdxPtr)) return fail("QueueTask _tls_index out of data");
@@ -1209,37 +1212,14 @@ bool InstallPsoTaskNoBusyWaitSub(const GameModule& game)
         Log("[asyncwait] PsoTaskNoBusyWait discovery failed (%s): skipped", why);
         return false;
     }
-    uint8_t* const tramp = AllocNearGame(16);
-    if (!tramp) {
-        Log("[asyncwait] no near-game executable memory for PsoTaskNoBusyWait");
-        return false;
-    }
-    const int64_t delta = tramp - (p.launchCallSite + 5);
-    const int32_t rel = static_cast<int32_t>(delta);
-    if (delta != rel) {
-        FreeOwnCode(tramp);
-        Log("[asyncwait] PsoTaskNoBusyWait trampoline out of rel32 range");
-        return false;
-    }
-    const uint8_t jmp[6] = {0xFF, 0x25, 0, 0, 0, 0};
-    const void* const hookPtr = reinterpret_cast<const void*>(&LaunchPsoNoBusyWaitHook);
-    memcpy(tramp, jmp, 6);
-    memcpy(tramp + 6, &hookPtr, 8);
-    if (!rollback::SealExecMemoryOrFree(tramp, 16, "asyncwait")) {
-        return false;
-    }
-
     g_rtPsoVtable = p.rtPsoVtable;
     g_gfxPsoVtable = p.gfxPsoVtable;
-    g_origLaunch = reinterpret_cast<SchedulerLaunchFn>(p.origLaunch);
-    const rollback::PatchSite psoSite = rollback::PatchSite::MakeCode(p.launchCallSite + 1, &rel, 4);
-    const rollback::RollbackOutcome psoOutcome = rollback::ApplyPatchTransaction(
-        std::span<const rollback::PatchSite>(&psoSite, 1), tramp, {}, CurrentLoadStage() == LoadStage::Late, "asyncwait");
-    if (!psoOutcome.applied) {
-        if (psoOutcome.canClearOriginals) {
+    const hook::HookResult hr = hook::InstallCallRedirect("asyncwait", p.launchCallSite, &LaunchPsoNoBusyWaitHook,
+                                                          &g_origLaunch, CurrentLoadStage() == LoadStage::Late);
+    if (!hr.ok) {
+        if (hr.rollback.canClearOriginals) {
             g_rtPsoVtable = nullptr;
             g_gfxPsoVtable = nullptr;
-            g_origLaunch = nullptr;
         }
         Log("[asyncwait] failed to patch QueueTask FScheduler::Launch call");
         return false;
@@ -1290,37 +1270,12 @@ bool InstallAsyncWorkNoBusyWait(bool beforeGameCode)
     g_grassInstalled = true;
 
     // 2. Patch SkeletalMergeNoBusyWait (retarget 5-byte call at exe+0x36DB6CE to near-game jmp trampoline).
-    uint8_t* const tramp = AllocNearGame(16);
-    if (!tramp) {
-        Log("[asyncwait] no near-game executable memory for SkeletalMergeNoBusyWait (GrassBuildNoBusyWait still active)");
-        return true;
-    }
-    const int64_t delta = tramp - (d.skelCallSite + 5);
-    const int32_t rel = static_cast<int32_t>(delta);
-    if (delta != rel) {
-        FreeOwnCode(tramp);
-        Log("[asyncwait] SkeletalMerge trampoline out of rel32 range");
-        return true;
-    }
-    const uint8_t jmp[6] = {0xFF, 0x25, 0, 0, 0, 0};
-    const void* const hookPtr = reinterpret_cast<const void*>(&SkeletalMergeAsyncHook);
-    memcpy(tramp, jmp, 6);
-    memcpy(tramp + 6, &hookPtr, 8);
-    if (!rollback::SealExecMemoryOrFree(tramp, 16, "asyncwait")) {
-        return true;
-    }
-
     g_threadPoolPtr = d.threadPoolPtr;
-    g_origAsyncTask = reinterpret_cast<AsyncTaskFn>(d.skelOrigAsyncTask);
-    const rollback::PatchSite skelSite = rollback::PatchSite::MakeCode(d.skelCallSite + 1, &rel, 4);
-    const rollback::RollbackOutcome skelOutcome = rollback::ApplyPatchTransaction(
-        std::span<const rollback::PatchSite>(&skelSite, 1), tramp, {}, /*liveExposed=*/!beforeGameCode, "asyncwait");
-    if (!skelOutcome.applied) {
-        if (skelOutcome.canClearOriginals) {
-            g_threadPoolPtr = nullptr;
-            g_origAsyncTask = nullptr;
-        }
-        Log("[asyncwait] failed to patch SkeletalMerge dispatch call");
+    const hook::HookResult skelHr =
+        hook::InstallCallRedirect("asyncwait", d.skelCallSite, &SkeletalMergeAsyncHook, &g_origAsyncTask, !beforeGameCode);
+    if (!skelHr.ok) {
+        if (skelHr.rollback.canClearOriginals) g_threadPoolPtr = nullptr;
+        Log("[asyncwait] failed to patch SkeletalMerge dispatch call (GrassBuildNoBusyWait still active)");
         return true;
     }
     g_skelInstalled = true;
@@ -1359,6 +1314,7 @@ void LogAsyncWorkNoBusyWaitStats()
         static_cast<unsigned long long>(putBack), static_cast<unsigned long long>(nested));
 }
 
+#ifdef OPF_SELFTEST
 // ---- Self-test entry points ----
 
 bool AsyncWorkNoBusyWaitTestDiscover(const GameModule& game, uint32_t rvas[5], const char** why)
@@ -2369,5 +2325,6 @@ uint32_t DxrAltarPutBackTestLiveScopeWithCompanion(bool expectActive)
     g_tlsAltarWaitDepth = savedTls;
     return fail;
 }
+#endif  // OPF_SELFTEST
 
 }  // namespace opf

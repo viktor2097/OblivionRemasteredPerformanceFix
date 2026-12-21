@@ -223,6 +223,7 @@ void LogSceneClockCarryStats()
         static_cast<double>(t), static_cast<double>(t) / 3600.0, static_cast<unsigned long long>(c), static_cast<unsigned long long>(r));
 }
 
+#ifdef OPF_SELFTEST
 bool SceneClockCarryInstalledInfo(uint8_t** sites, uint8_t** stub, float** t, void** data)
 {
     if (!s.installed) return false;
@@ -233,5 +234,6 @@ bool SceneClockCarryInstalledInfo(uint8_t** sites, uint8_t** stub, float** t, vo
     *data = s.data;
     return true;
 }
+#endif
 
 }  // namespace opf

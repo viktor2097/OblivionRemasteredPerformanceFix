@@ -19,8 +19,7 @@
 // spatialization "position + orientation" (the value of their correctly set parents), and for the torch's NPC container also
 // attenuation on (its own 20 m curve). A bank whose bytes differ (another Wwise version, a re-authored sound) is loaded
 // unchanged. Nothing on disk changes; nothing else in any bank is touched; every other sound plays as before.
-#include "common.h"
-#include "../core/rollback_safe.h"
+#include "guard_common.h"
 
 #include <atomic>
 #include <cstdio>
@@ -231,17 +230,11 @@ bool PrologueOk(const uint8_t* fn)
 // with a jmp to slot + 32 (one aligned qword written atomically when it fits: safe while the game runs).
 bool Trampoline(uint8_t* fn, void* hook, uint8_t* slot)
 {
-    if (!PrologueOk(fn)) return false;
-    const int64_t rel = (slot + 32) - (fn + 5);
-    if (rel != static_cast<int32_t>(rel)) return false;
-    const uint8_t jmpAbs[6] = {0xFF, 0x25, 0, 0, 0, 0};
-    uint8_t* const resume = fn + 5;
-    memcpy(slot, fn, 5);
-    memcpy(slot + 5, jmpAbs, sizeof jmpAbs);
-    memcpy(slot + 11, &resume, sizeof resume);
-    memcpy(slot + 32, jmpAbs, sizeof jmpAbs);
-    memcpy(slot + 38, &hook, sizeof hook);
-    return true;
+    if (!PrologueOk(fn) || !util::FitsRel32(fn + 5, slot + 32)) return false;
+    x64::Emitter tramp(slot, 32), relay(slot + 32, 32);
+    tramp.bytes(fn, 5).jmpAbs(fn + 5);
+    relay.jmpAbs(hook);
+    return tramp.ok() && relay.ok();
 }
 
 }  // namespace
@@ -404,6 +397,7 @@ bool WorldSoundPositionInfo(uint8_t* const** fns, int* n)
     return g_installed;
 }
 
+#ifdef OPF_SELFTEST
 void WorldSoundPositionTestCall(int which, void* data, uint32_t size, LoadFn_t fake, bool worldOn)
 {
     LoadFn const keep = g_orig[which];
@@ -413,5 +407,6 @@ void WorldSoundPositionTestCall(int which, void* data, uint32_t size, LoadFn_t f
     g_on = on;
     g_orig[which] = keep;
 }
+#endif  // OPF_SELFTEST
 
 }  // namespace opf

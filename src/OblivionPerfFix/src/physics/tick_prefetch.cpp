@@ -1,21 +1,9 @@
-// TickQueuePrefetch:
-// Overlaps the two-level dependent DRAM pointer chase (FTickFunction* -> FInternalData*) inside
-// FTickTaskLevel::QueueAllTicks (exe+0x37C7610 -> FTickFunction::QueueTickFunction exe+0x37C7920).
-//
-// Why (w59_profile 1 kHz captures):
-//   exe+0x37C7949 (after `mov rcx, [rcx+20h]` reading FTickFunction::InternalData) and exe+0x37C795A
-//   (after `movsxd rax, [rcx+4]` reading InternalData->LastFrameTicked) burned 27 GameThread samples
-//   on slow Tamriel frames — classic serialized DRAM cache misses across thousands of scattered tick
-//   functions and heap-allocated TUniquePtr<FInternalData> objects in AllEnabledTickFunctions.
-//
-// How (100% read-only before calling stock QueueAllTicks):
-//   Redirects FTickTaskManager::StartFrame's single call site (exe+0x37CCDA8) to a small wrapper that
-//   walks the level's AllEnabledTickFunctions TSet allocation bitset (TSparseArray at level+0x08) in a
-//   two-stage software prefetch pipeline (prefetching FTickFunction* 8 elements ahead and
-//   FTickFunction::InternalData at +0x20 once FTickFunction* has arrived), then calls stock QueueAllTicks.
-//   Zero state mutations, zero behavior change, 100% identical tick ordering.
+// TickQueuePrefetch: read-only two-stage software prefetch over AllEnabledTickFunctions before FTickTaskLevel::QueueAllTicks.
 #include "common.h"
+#include "detour.h"
+#include "pattern.h"
 #include "rollback_safe.h"
+#include "util.h"
 
 #include <intrin.h>
 #include <xmmintrin.h>
@@ -23,56 +11,26 @@
 #include <algorithm>
 #include <atomic>
 #include <cstdint>
-#include <cstring>
 
 namespace opf {
 namespace {
 
 using QueueAllTicksFn = void (*)(void* level);
 
-// FTickTaskManager::StartFrame loop calling FTickTaskLevel::QueueAllTicks (exe+0x37CCD92..0x37CCDB8)
 constexpr char kStartFrameLoop[] =
-    "85 C0 7E 22 "                // +00: test eax, eax; jle +22h
-    "48 8B FE "                   // +04: mov rdi, rsi
-    "0F 1F 80 00 00 00 00 "       // +07: nop7
-    "48 8B 4B 10 "                // +0E: mov rcx, [rbx+10h]
-    "48 8B 0C 39 "                // +12: mov rcx, [rcx+rdi]
-    "E8 ?? ?? ?? ?? "             // +16: call FTickTaskLevel::QueueAllTicks
-    "FF C6 "                      // +1B: inc esi
-    "48 8D 7F 08 "                // +1D: lea rdi, [rdi+8]
-    "3B 73 18 7C E8";             // +21: cmp esi, [rbx+18h]; jl -18h
+    "85 C0 7E 22 48 8B FE 0F 1F 80 00 00 00 00 48 8B 4B 10 48 8B 0C 39 E8 ?? ?? ?? ?? FF C6 48 8D 7F 08 3B 73 18 7C E8";
 constexpr size_t kCallOff = 0x16;
-
-// Pin FTickTaskLevel::AllEnabledTickFunctions layout inside QueueAllTicks (exe+0x37C7643):
-//   +0x08: TSparseArray::Data (16B TSetElement: [+0x00] FTickFunction*)
-//   +0x10: TSparseArray::Data.ArrayNum
-//   +0x18: AllocationFlags.InlineData[4] (16B)
-//   +0x28: AllocationFlags.SecondaryData (uint32*)
-//   +0x30: AllocationFlags.NumBits
-constexpr char kQueueLayoutCheck[] =
-    "49 8D 77 08 "                // +33: lea rsi, [r15+8]
-    "44 89 45 A7 "                // +37: mov [rbp-59h], r8d
-    "44 8B 5E 28 "                // +3B: mov r11d, [rsi+28h]
-    "4C 8D 56 10";                // +3F: lea r10, [rsi+10h]
+constexpr char kQueueLayoutCheck[] = "49 8D 77 08 44 89 45 A7 44 8B 5E 28 4C 8D 56 10";
 constexpr size_t kQueueLayoutOff = 0x33;
-
-// Pin QueueTickFunction's InternalData (+0x20) and LastFrameTicked (+0x04) loads (exe+0x37C7945)
-constexpr char kQueueFnCheck[] =
-    "48 8B 49 20 "                // +25: mov rcx, [rcx+20h]
-    "4D 8B E8 "                   // +29: mov r13, r8
-    "4C 8B 05 ?? ?? ?? ?? "       // +2C: mov r8, [GFrameCounter]
-    "48 8B EA "                   // +33: mov rbp, rdx
-    "48 63 41 04 "                // +36: movsxd rax, [rcx+4]
-    "49 3B C0";                   // +3A: cmp rax, r8
-constexpr size_t kQueueFnOff = 0x25;
-constexpr size_t kQueueCallInAllTicks = 0x14E;  // exe+0x37C775E: call QueueTickFunction
+constexpr char kQueueFnCheck[] = "48 8B 49 20 4D 8B E8 4C 8B 05 ?? ?? ?? ?? 48 8B EA 48 63 41 04 49 3B C0";
+constexpr size_t kQueueFnOff = 0x25, kQueueCallInAllTicks = 0x14E;
 
 QueueAllTicksFn g_origQueueAllTicks = nullptr;
+#ifdef OPF_SELFTEST
 uint8_t* g_callSite = nullptr;
-uint8_t* g_stub = nullptr;
+#endif
 bool g_installed = false;
-std::atomic<uint64_t> g_calls{0};
-std::atomic<uint64_t> g_prefetched{0};
+std::atomic<uint64_t> g_calls{0}, g_prefetched{0};
 
 void PrefetchLevelTickFunctions(const uint8_t* level)
 {
@@ -103,24 +61,16 @@ void PrefetchLevelTickFunctions(const uint8_t* level)
             const size_t idx = (static_cast<size_t>(w) << 5) | static_cast<size_t>(bit);
             const uint8_t* const ft = *reinterpret_cast<const uint8_t* const*>(data + idx * 16);
             if (ft) _mm_prefetch(reinterpret_cast<const char*>(ft), _MM_HINT_T0);
-            const uint8_t* const prev = ring[pos & (kLag - 1)];
-            if (prev) {
-                const char* const idata = *reinterpret_cast<const char* const*>(prev + 0x20);
-                _mm_prefetch(idata, _MM_HINT_T0);
-            }
+            if (const uint8_t* const prev = ring[pos & (kLag - 1)])
+                _mm_prefetch(*reinterpret_cast<const char* const*>(prev + 0x20), _MM_HINT_T0);
             ring[pos & (kLag - 1)] = ft;
             ++pos;
         }
     }
-
     const size_t drain = pos < kLag ? pos : kLag;
-    for (size_t i = 0; i < drain; ++i) {
-        const uint8_t* const prev = ring[(pos - drain + i) & (kLag - 1)];
-        if (prev) {
-            const char* const idata = *reinterpret_cast<const char* const*>(prev + 0x20);
-            _mm_prefetch(idata, _MM_HINT_T0);
-        }
-    }
+    for (size_t i = 0; i < drain; ++i)
+        if (const uint8_t* const prev = ring[(pos - drain + i) & (kLag - 1)])
+            _mm_prefetch(*reinterpret_cast<const char* const*>(prev + 0x20), _MM_HINT_T0);
 
     g_calls.fetch_add(1, std::memory_order_relaxed);
     g_prefetched.fetch_add(static_cast<uint64_t>(pos), std::memory_order_relaxed);
@@ -134,18 +84,10 @@ void QueueAllTicksHook(void* level)
 
 }  // namespace
 
-void TickQueuePrefetchRunDirect(const void* level)
-{
-    PrefetchLevelTickFunctions(static_cast<const uint8_t*>(level));
-}
-
 bool InstallTickQueuePrefetch(bool beforeGameCode)
 {
     if (g_installed) return true;
-    if (!beforeGameCode) {
-        Log("[tickpf] only at start-up: TickQueuePrefetch not installed");
-        return false;
-    }
+    if (!beforeGameCode) { Log("[tickpf] only at start-up: TickQueuePrefetch not installed"); return false; }
     const GameModule& game = Game();
     const auto hits = FindAll(game.text, ParsePattern(kStartFrameLoop));
     if (hits.size() != 1) {
@@ -155,8 +97,7 @@ bool InstallTickQueuePrefetch(bool beforeGameCode)
     uint8_t* const callSite = hits[0] + kCallOff;
     uint8_t* const queueAll = RipTarget(callSite, 1, 5);
     if (!game.text.Contains(queueAll) || queueAll + 0x180 > game.text.end ||
-        !MatchesAt(queueAll + kQueueLayoutOff, ParsePattern(kQueueLayoutCheck)) ||
-        queueAll[kQueueCallInAllTicks] != 0xE8) {
+        !MatchesAt(queueAll + kQueueLayoutOff, ParsePattern(kQueueLayoutCheck)) || queueAll[kQueueCallInAllTicks] != 0xE8) {
         Log("[tickpf] QueueAllTicks layout mismatch: not installed");
         return false;
     }
@@ -166,49 +107,31 @@ bool InstallTickQueuePrefetch(bool beforeGameCode)
         Log("[tickpf] QueueTickFunction layout mismatch: not installed");
         return false;
     }
-
     uint8_t* const stub = AllocNearGame(16);
-    if (!stub) {
-        Log("[tickpf] AllocNearGame failed: not installed");
-        return false;
-    }
-    uint8_t stubCode[16];
-    memset(stubCode, 0xCC, sizeof stubCode);
-    stubCode[0] = 0xFF;
-    stubCode[1] = 0x25;
-    memset(stubCode + 2, 0, 4);
-    const uintptr_t hookAddr = reinterpret_cast<uintptr_t>(&QueueAllTicksHook);
-    memcpy(stubCode + 6, &hookAddr, 8);
-    memcpy(stub, stubCode, sizeof stubCode);
+    if (!stub) { Log("[tickpf] AllocNearGame failed: not installed"); return false; }
     const int64_t disp = stub - (callSite + 5);
-    if (disp != static_cast<int32_t>(disp)) {
-        FreeOwnCode(stub);
-        Log("[tickpf] rel32 out of range: not installed");
-        return false;
-    }
-    if (!rollback::SealExecMemoryOrFree(stub, 16, "tickpf")) {
-        Log("[tickpf] SealExecMemory failed: not installed");
-        return false;
-    }
+    if (!util::FitsRel32(disp)) { FreeOwnCode(stub); Log("[tickpf] rel32 out of range: not installed"); return false; }
+    x64::Emitter e(stub, 16);
+    e.jmpAbs(reinterpret_cast<const void*>(&QueueAllTicksHook));
+    e.alignCC(16);
+    if (!rollback::SealExecMemoryOrFree(stub, 16, "tickpf")) { Log("[tickpf] SealExecMemory failed: not installed"); return false; }
     g_origQueueAllTicks = reinterpret_cast<QueueAllTicksFn>(queueAll);
-    uint8_t patch[5] = {0xE8, 0, 0, 0, 0};
-    const int32_t rel = static_cast<int32_t>(disp);
-    memcpy(patch + 1, &rel, 4);
+    uint8_t patch[5] = {0xE8};
+    util::WriteUnaligned<int32_t>(patch + 1, static_cast<int32_t>(disp));
     const rollback::PatchSite site = rollback::PatchSite::MakeCode(callSite, patch, 5);
     const rollback::RollbackOutcome outcome = rollback::ApplyPatchTransaction(
-        std::span<const rollback::PatchSite>(&site, 1), stub, {}, /*liveExposed=*/!beforeGameCode, "tickpf");
+        std::span<const rollback::PatchSite>(&site, 1), stub, {}, !beforeGameCode, "tickpf");
     if (!outcome.applied) {
         if (outcome.canClearOriginals) g_origQueueAllTicks = nullptr;
         Log("[tickpf] WriteCode failed: not installed");
         return false;
     }
-
+#ifdef OPF_SELFTEST
     g_callSite = callSite;
-    g_stub = stub;
+#endif
     g_installed = true;
     Log("[tickpf] TickQueuePrefetch installed: call exe+0x%X -> QueueAllTicks exe+0x%X (QueueTickFunction exe+0x%X)",
-        static_cast<unsigned>(callSite - game.base),
-        static_cast<unsigned>(queueAll - game.base),
+        static_cast<unsigned>(callSite - game.base), static_cast<unsigned>(queueAll - game.base),
         static_cast<unsigned>(queueFn - game.base));
     return true;
 }
@@ -220,11 +143,13 @@ void LogTickQueuePrefetchStats()
     const uint64_t p = g_prefetched.load(std::memory_order_relaxed);
     if (c == lastCalls) return;
     Log("[tickpf] since last report: %llu levels, %llu tick functions prefetched",
-        static_cast<unsigned long long>(c - lastCalls),
-        static_cast<unsigned long long>(p - lastPf));
+        static_cast<unsigned long long>(c - lastCalls), static_cast<unsigned long long>(p - lastPf));
     lastCalls = c;
     lastPf = p;
 }
+
+#ifdef OPF_SELFTEST
+void TickQueuePrefetchRunDirect(const void* level) { PrefetchLevelTickFunctions(static_cast<const uint8_t*>(level)); }
 
 bool TickQueuePrefetchInfo(uint8_t** callSiteOut, uint8_t** origOut)
 {
@@ -233,5 +158,6 @@ bool TickQueuePrefetchInfo(uint8_t** callSiteOut, uint8_t** origOut)
     if (origOut) *origOut = reinterpret_cast<uint8_t*>(g_origQueueAllTicks);
     return true;
 }
+#endif
 
 }  // namespace opf

@@ -44,6 +44,7 @@
 //    FRHICommandEndFrame, whose vtable must be BeginFrame's + 0x10 (the two commands are declared together);
 //  - FGraphEvent::IsComplete's "closed" bit from its inlined copies (all must agree).
 #include "common.h"
+#include "render_common.h"
 #include "rollback_safe.h"
 
 #include <atomic>
@@ -155,8 +156,7 @@ bool Fail(const char* what)
 
 uint8_t* FindIn(uint8_t* from, size_t len, const char* pattern)
 {
-    const auto hits = FindAll(Section{from, from + len}, ParsePattern(pattern));
-    return hits.size() == 1 ? hits[0] : nullptr;
+    return pat::FindUnique(Section{from, from + len}, pattern);
 }
 
 }  // namespace
@@ -229,24 +229,16 @@ bool InstallFrameFence(bool beforeGameCode)
     // region: [0] trampoline: the replaced instruction, jmp [rip+0] -> BeginFrame + 5; [32] jmp [rip+0] -> hook
     uint8_t* const trampoline = region;
     uint8_t* const stub = region + 32;
-    const int64_t rel = stub - (g.beginFrame + 5);
-    if (rel != static_cast<int32_t>(rel)) {
+    uint8_t jmp[5]{};
+    if (!render::BuildRelJmpBytes(g.beginFrame, sizeof jmp, stub, jmp)) {
         FreeOwnCode(region);
         return Fail("the hook is out of reach");
     }
-    const uint8_t jmpAbs[6] = {0xFF, 0x25, 0, 0, 0, 0};
-    uint8_t* const resume = g.beginFrame + sizeof kPrologue;
-    void* const hook = reinterpret_cast<void*>(&BeginFrameHook);
     memcpy(trampoline, kPrologue, sizeof kPrologue);
-    memcpy(trampoline + sizeof kPrologue, jmpAbs, sizeof jmpAbs);
-    memcpy(trampoline + sizeof kPrologue + sizeof jmpAbs, &resume, sizeof resume);
-    memcpy(stub, jmpAbs, sizeof jmpAbs);
-    memcpy(stub + sizeof jmpAbs, &hook, sizeof hook);
+    render::WriteJmpAbs(trampoline + sizeof kPrologue, g.beginFrame + sizeof kPrologue);
+    render::WriteJmpAbs(stub, reinterpret_cast<const void*>(&BeginFrameHook));
     if (!rollback::SealExecMemoryOrFree(region, 0x10000, "rdg", {}, nullptr, region, 64))
         return Fail("could not make the trampoline executable");
-    uint8_t jmp[5] = {0xE9};
-    const int32_t rel32 = static_cast<int32_t>(rel);
-    memcpy(jmp + 1, &rel32, sizeof rel32);
     const BeginFrameFn prevOrig = g.original;
     g.original = reinterpret_cast<BeginFrameFn>(trampoline);
     const rollback::RollbackOutcome outcome = rollback::CommitSingleSiteAtomic(
@@ -308,6 +300,7 @@ void LogFrameFenceStats()
     lastNone = none;
 }
 
+#ifdef OPF_SELFTEST
 bool FrameFenceInfo(FrameFenceInfoOut* out)
 {
     if (!g.found) return false;
@@ -326,6 +319,7 @@ void FrameFenceTestFakes(void* fakeThreadFence, void* fakeRecycle)
     g.threadFence = static_cast<uint8_t*>(fakeThreadFence);
     g.recycle = static_cast<uint8_t*>(fakeRecycle);
 }
+#endif
 
 // ---- an RHI thread fence on the immediate command list at any moment (FrameGenOffRaceFix 2, S-076) ----
 // FrameGenOffRaceFix queues one at every frame generation "off" the render thread sends, to tell the "on" commands the render
@@ -459,6 +453,7 @@ bool FindImmediateCommandList()
     return true;
 }
 
+#ifdef OPF_SELFTEST
 uint8_t* ImmediateCommandListForTest() { return g_immediate.load(); }
 size_t ImmediateCommandListSitesForTest() { return g_immediateSites; }
 void ImmediateCommandListOffsetsForTest(uint32_t* top, uint32_t* end)
@@ -471,6 +466,7 @@ void ImmediateCommandListTestSet(uint8_t* list)
     g_immediate = list;
     g_immediateState = 0;
 }
+#endif
 bool ImmediateFenceUnavailable() { return g_immediateState.load() < 0; }
 
 void* QueueImmediateFence()

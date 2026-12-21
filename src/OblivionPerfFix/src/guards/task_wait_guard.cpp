@@ -42,8 +42,7 @@
 // IsComplete = bit 26 of the event's first word).
 // PsoCompileThreadPool (pso_pool.cpp) is applied only while this guard is installed in mode 1; the guard keeps mode 1
 // for as long as that pool runs (a live switch to 0 or 2 is refused with a log line).
-#include "common.h"
-#include "../core/rollback_safe.h"
+#include "guard_common.h"
 
 #include <atomic>
 #include <cstdio>
@@ -114,7 +113,9 @@ ReserveFn g_doReserve = nullptr;
 TriggerFn g_trigger = nullptr;
 std::atomic<int> g_mode{0};
 bool g_installed = false;
+#ifdef OPF_SELFTEST
 std::atomic<bool> g_testForceWorker{false};
+#endif
 
 // ---- statistics
 std::atomic<uint64_t> g_waits{0}, g_fallbacks{0}, g_rescues{0}, g_lateTriggers{0}, g_lag100{0}, g_lag1000{0}, g_lagMaxUs{0},
@@ -125,18 +126,8 @@ std::atomic<int64_t> g_orphans{0};       // waits whose tasks were seen done whi
 std::atomic<int64_t> g_orphansMax{0};
 std::atomic<uint64_t> g_orphanSinceUs{0};  // when the gauge last went from 0 to 1 (0 = at zero)
 
-uint64_t NowUs()
-{
-    static const uint64_t freq = [] { LARGE_INTEGER f; QueryPerformanceFrequency(&f); return static_cast<uint64_t>(f.QuadPart); }();
-    LARGE_INTEGER c;
-    QueryPerformanceCounter(&c);
-    return QpcToMicroseconds(static_cast<uint64_t>(c.QuadPart), freq);
-}
-void RaiseMax(std::atomic<uint64_t>& m, uint64_t v)
-{
-    uint64_t cur = m.load(std::memory_order_relaxed);
-    while (v > cur && !m.compare_exchange_weak(cur, v, std::memory_order_relaxed)) {}
-}
+uint64_t NowUs() { return util::NowUs(); }
+void RaiseMax(std::atomic<uint64_t>& m, uint64_t v) { util::AtomicMax(m, v); }
 void OrphanUp()
 {
     const int64_t n = g_orphans.fetch_add(1) + 1;
@@ -362,7 +353,9 @@ bool ReserveWait(void* self, const void* tasks, int mode)
 
 bool IsTaskWorker()
 {
+#ifdef OPF_SELFTEST
     if (g_testForceWorker.load(std::memory_order_relaxed)) return true;
+#endif
     if (!g_found.tlsIndex) return false;
     const auto* tlsArray = reinterpret_cast<uint8_t* const*>(__readgsqword(0x58));
     const uint8_t* block = tlsArray[*g_found.tlsIndex];
@@ -459,7 +452,9 @@ void WaitHook(void* self, const void* tasks, uint32_t currentThreadIfKnown)
 // bytes of slot 1 (the lambda's Call): [Index at +0, event array at +8 (inline pointers, heap pointer +0x28, count
 // +0x30)], the event's first word read atomically, IsComplete = bit 26. A game update that changes any of these leaves the
 // guard off (logged) instead of waiting on garbage.
+#ifdef OPF_SELFTEST
 uint8_t* g_lastCondCall = nullptr;   // the stock Call last examined (self-test)
+#endif
 bool StockConditionReadsEventsLikeUs(const GameModule& game, const uint8_t* reserveCall)
 {
     const uint8_t* ctor = RipTarget(reserveCall + kReserveCtorCallAt, 1, 5);
@@ -475,7 +470,9 @@ bool StockConditionReadsEventsLikeUs(const GameModule& game, const uint8_t* rese
             if (game.rdata.Contains(table) && table + 16 <= game.rdata.end) {
                 uint8_t* call = reinterpret_cast<uint8_t* const*>(table)[1];
                 if (game.text.Contains(call)) {
+#ifdef OPF_SELFTEST
                     g_lastCondCall = call;
+#endif
                     uint8_t* callEnd = call + kCondSearch;
                     if (callEnd > game.text.end) callEnd = game.text.end;
                     const Section body{call, callEnd};
@@ -536,12 +533,12 @@ bool FindTaskWaitGuard()
     // the vtable slot: exactly one pointer to the function in .rdata, and the next slot is TriggerEventWhenTasksComplete
     void** slot = nullptr;
     size_t slots = 0;
-    {
-        char hex[8 * 3 + 1] = {};
-        const auto v = reinterpret_cast<uintptr_t>(fn);
-        for (int i = 0; i < 8; ++i) snprintf(hex + i * 3, 4, i < 7 ? "%02X " : "%02X", static_cast<unsigned>((v >> (8 * i)) & 0xFF));
-        for (uint8_t* p : FindAll(game.rdata, ParsePattern(hex)))
-            if ((reinterpret_cast<uintptr_t>(p) & 7) == 0 && p + 16 <= game.rdata.end) { slot = reinterpret_cast<void**>(p); ++slots; }
+    const uintptr_t wantFn = reinterpret_cast<uintptr_t>(fn);
+    for (uint8_t* p = game.rdata.begin; p + 16 <= game.rdata.end; p += 8) {
+        if (*reinterpret_cast<const uintptr_t*>(p) == wantFn) {
+            slot = reinterpret_cast<void**>(p);
+            ++slots;
+        }
     }
     if (slots != 1 || slot[1] != f.trigger || !game.text.Contains(f.doReserve) || !game.text.Contains(f.trigger) ||
         (f.triggerThread & 0xFF) != 0xFF) {
@@ -627,6 +624,7 @@ void LogTaskWaitGuardStats()
             static_cast<long long>(om), wm / 1000.0);
 }
 
+#ifdef OPF_SELFTEST
 bool TaskWaitGuardInfo(TaskWaitGuardInfoOut* out)
 {
     if (!g_findOk) return false;
@@ -663,11 +661,16 @@ bool TaskWaitGuardTestConditionCheck(uint8_t** call)
     if (call) *call = g_lastCondCall;
     return ok;
 }
+#endif  // OPF_SELFTEST
 
 bool TaskWaitGuardReserveWhile(bool (*isDone)(void* ctx), void* ctx, uint32_t pollMs)
 {
     if (!isDone || !g_doReserve || !g_found.reserveScheduler) return false;
-    if (!g_installed && !g_testForceWorker.load(std::memory_order_relaxed)) return false;
+    if (!g_installed
+#ifdef OPF_SELFTEST
+        && !g_testForceWorker.load(std::memory_order_relaxed)
+#endif
+    ) return false;
     if (!IsTaskWorker()) return false;
 
     GenWaitCtx* c = new (std::nothrow) GenWaitCtx;
@@ -698,6 +701,7 @@ bool TaskWaitGuardReserveWhile(bool (*isDone)(void* ctx), void* ctx, uint32_t po
     return true;
 }
 
+#ifdef OPF_SELFTEST
 void TaskWaitGuardTestSetForceWorker(bool force) { g_testForceWorker.store(force, std::memory_order_relaxed); }
 
 int64_t TaskWaitGuardTestLiveWaits() { return g_liveCtx.load(); }
@@ -710,5 +714,6 @@ TaskWaitGuardCounters TaskWaitGuardTestCounters()
     c.orphans = g_orphans.load();
     return c;
 }
+#endif  // OPF_SELFTEST
 
 }  // namespace opf

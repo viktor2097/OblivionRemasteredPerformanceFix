@@ -14,6 +14,7 @@
 //    2 = trim intersecting landscape draws + 1-quad (2-tri) offscreen fallback for disjoint draws
 //    3 = trim intersecting landscape draws + remove disjoint 0-pixel draws before BuildRenderingCommands
 #include "common.h"
+#include "render_common.h"
 #include "rollback_safe.h"
 #include "rvt_landscape_clip.h"
 #include <array>
@@ -336,34 +337,27 @@ static void HookBuildRC(void* pass, void* rdg, void* view, void* scene, void* dr
                                         clip.first + clip.count <= 387096u) {
                                         g_landMatched.fetch_add(1, std::memory_order_relaxed);
                                         g_landIdxBefore.fetch_add(387096ull, std::memory_order_relaxed);
+                                        auto emitTrimmed = [&] {
+                                            const U32 slot = g_cmdNext.fetch_add(1, std::memory_order_relaxed) & (kCmdRingSize - 1);
+                                            uint8_t* dst = g_cmdRing[slot];
+                                            memcpy(dst, cmd, kMeshDrawCmdSize);
+                                            *reinterpret_cast<U32*>(dst + 0xC4) = clip.first;
+                                            *reinterpret_cast<U32*>(dst + 0xC8) = clip.count / 3u;
+                                            *reinterpret_cast<const uint8_t**>(vis + 0x00) = dst;
+                                            g_landTrimmed.fetch_add(1, std::memory_order_relaxed);
+                                        };
                                         if (clip.mask == 0u) {
                                             g_landDisjoint.fetch_add(1, std::memory_order_relaxed);
                                             if (mode == 3) {
                                                 dropThis = true;
                                                 g_landDropped.fetch_add(1, std::memory_order_relaxed);
-                                            } else if (mode == 2) {
-                                                const U32 slot = g_cmdNext.fetch_add(1, std::memory_order_relaxed) & (kCmdRingSize - 1);
-                                                uint8_t* dst = g_cmdRing[slot];
-                                                memcpy(dst, cmd, kMeshDrawCmdSize);
-                                                *reinterpret_cast<U32*>(dst + 0xC4) = clip.first;
-                                                *reinterpret_cast<U32*>(dst + 0xC8) = clip.count / 3u;
-                                                *reinterpret_cast<const uint8_t**>(vis + 0x00) = dst;
-                                                g_landTrimmed.fetch_add(1, std::memory_order_relaxed);
-                                                g_landIdxAfter.fetch_add(clip.count, std::memory_order_relaxed);
                                             } else {
+                                                if (mode == 2) emitTrimmed();
                                                 g_landIdxAfter.fetch_add(clip.count, std::memory_order_relaxed);
                                             }
                                         } else if (clip.count < 387096u) {
                                             g_landIdxAfter.fetch_add(clip.count, std::memory_order_relaxed);
-                                            if (mode >= 2) {
-                                                const U32 slot = g_cmdNext.fetch_add(1, std::memory_order_relaxed) & (kCmdRingSize - 1);
-                                                uint8_t* dst = g_cmdRing[slot];
-                                                memcpy(dst, cmd, kMeshDrawCmdSize);
-                                                *reinterpret_cast<U32*>(dst + 0xC4) = clip.first;
-                                                *reinterpret_cast<U32*>(dst + 0xC8) = clip.count / 3u;
-                                                *reinterpret_cast<const uint8_t**>(vis + 0x00) = dst;
-                                                g_landTrimmed.fetch_add(1, std::memory_order_relaxed);
-                                            }
+                                            if (mode >= 2) emitTrimmed();
                                         } else {
                                             g_landIdxAfter.fetch_add(387096ull, std::memory_order_relaxed);
                                         }
@@ -416,7 +410,6 @@ struct PrimXformEntry {
 };
 static PrimXformEntry g_primTable[kPrimTableSize];
 static SRWLOCK g_primLocks[kPrimStripes];
-static bool g_primLocksInit = false;
 
 static void HookUpdatePrimitiveTransform(void* scene, uint8_t* comp)
 {
@@ -532,26 +525,19 @@ static void InstallRtSbtCacheFix(const GameModule& game)
         Log("[rtsbt] AllocNearGame failed");
         return;
     }
-    // Emit absolute jmp to HashRtSbtKey
-    relay[0] = 0xFF; relay[1] = 0x25;
-    relay[2] = 0; relay[3] = 0; relay[4] = 0; relay[5] = 0;
-    const void* fnPtr = reinterpret_cast<const void*>(&HashRtSbtKey);
-    memcpy(relay + 6, &fnPtr, 8);
-    const intptr_t rel = reinterpret_cast<intptr_t>(relay) - reinterpret_cast<intptr_t>(hashCall) - 5;
-    if (rel < INT32_MIN || rel > INT32_MAX) {
+    render::WriteJmpAbs(relay, reinterpret_cast<const void*>(&HashRtSbtKey));
+    const rollback::PatchSite callSite = render::MakeRel32DispSite(hashCall, relay);
+    if (!callSite.snapshotOk) {
         FreeOwnCode(relay);
         return;
     }
     if (!rollback::SealExecMemoryOrFree(relay, 32, "rtsbt")) return;
     g_origCityHash64 = reinterpret_cast<CityHash64Fn>(origHash);
     g_rtSbtRelay = relay;
-    uint8_t callPatch[5] = {0xE8};
-    const int32_t r32 = static_cast<int32_t>(rel);
-    memcpy(callPatch + 1, &r32, 4);
     // cmp ecx, 6; nop; nop; nop  (allows 0 <= NumUniformBuffers <= 6 into CacheShaderRecords)
     const uint8_t gatePatch[6] = {0x83, 0xF9, 0x06, 0x90, 0x90, 0x90};
     const rollback::PatchSite sites[2] = {
-        rollback::PatchSite::MakeCode(hashCall, callPatch, 5),
+        callSite,
         rollback::PatchSite::MakeCode(gate, gatePatch, 6),
     };
     const rollback::RollbackOutcome outcome = rollback::ApplyPatchTransaction(
@@ -734,8 +720,7 @@ static void UploadSbtDirect(void* dstBuf, void* directCtx, void* srcData)
 
     g_sbtUpCalls.fetch_add(1, std::memory_order_relaxed);
     g_sbtUpBytes.fetch_add(size, std::memory_order_relaxed);
-    U64 prevMax = g_sbtUpMaxBytes.load(std::memory_order_relaxed);
-    while (size > prevMax && !g_sbtUpMaxBytes.compare_exchange_weak(prevMax, size, std::memory_order_relaxed)) {}
+    util::AtomicMax(g_sbtUpMaxBytes, static_cast<U64>(size));
 }
 
 static void InstallSbtDirectUpload(const GameModule& game)
@@ -791,15 +776,12 @@ static void InstallSbtDirectUpload(const GameModule& game)
         Log("[sbtup] AllocNearGame failed");
         return;
     }
-    relay[0] = 0xFF; relay[1] = 0x25;
-    relay[2] = 0; relay[3] = 0; relay[4] = 0; relay[5] = 0;
-    const void* fnPtr = reinterpret_cast<const void*>(&UploadSbtDirect);
-    memcpy(relay + 6, &fnPtr, 8);
-    const intptr_t rel = reinterpret_cast<intptr_t>(relay) - reinterpret_cast<intptr_t>(site + 12) - 5;
-    if (rel < INT32_MIN || rel > INT32_MAX) {
+    render::WriteJmpAbs(relay, reinterpret_cast<const void*>(&UploadSbtDirect));
+    if (!util::FitsRel32(site + 17, relay)) {
         FreeOwnCode(relay);
         return;
     }
+    const int32_t r32 = static_cast<int32_t>(reinterpret_cast<intptr_t>(relay) - reinterpret_cast<intptr_t>(site + 17));
     if (!rollback::SealExecMemoryOrFree(relay, 32, "sbtup")) return;
     g_sbtResLocCtor = reinterpret_cast<SbtResLocCtorFn>(fnCtor);
     g_sbtUploadAlloc = reinterpret_cast<SbtUploadAllocFn>(fnAlloc);
@@ -814,13 +796,8 @@ static void InstallSbtDirectUpload(const GameModule& game)
     //   mov rdx, r15 (49 8B D7) ; nop (90)
     //   call relay   (E8 rel32)
     //   jmp short transSite (EB delta)
-    uint8_t patch[11];
-    patch[0] = 0x49; patch[1] = 0x8B; patch[2] = 0xD7; patch[3] = 0x90;
-    patch[4] = 0xE8;
-    const int32_t r32 = static_cast<int32_t>(rel);
-    memcpy(patch + 5, &r32, 4);
-    patch[9] = 0xEB;
-    patch[10] = static_cast<uint8_t>(jmpDelta);
+    uint8_t patch[11] = {0x49, 0x8B, 0xD7, 0x90, 0xE8, 0, 0, 0, 0, 0xEB, static_cast<uint8_t>(jmpDelta)};
+    util::WriteUnaligned<int32_t>(patch + 5, r32);
     const rollback::PatchSite sbtSite = rollback::PatchSite::MakeCode(site + 8, patch, sizeof(patch));
     const rollback::RollbackOutcome outcome = rollback::ApplyPatchTransaction(
         std::span<const rollback::PatchSite>(&sbtSite, 1), relay, {}, CurrentLoadStage() == LoadStage::Late, "sbtup");
@@ -1063,10 +1040,9 @@ static void HookSetRayTracingBindingsFast(void* ctx, void* rtScene, void* rtPipe
         g_frtOverlap.fetch_add(1, std::memory_order_relaxed);
     }
 
-    LARGE_INTEGER t0{}, t1{};
-    QueryPerformanceCounter(&t0);
+    const uint64_t t0 = util::NowTicks();
     g_origSetRtBindingsFast(ctx, rtScene, rtPipeline, numBindings, bindings, bindingType);
-    QueryPerformanceCounter(&t1);
+    const uint64_t t1 = util::NowTicks();
 
     if (ownsCache) {
         g_rtEpochActive.store(0, std::memory_order_release);
@@ -1080,12 +1056,11 @@ static void HookSetRayTracingBindingsFast(void* ctx, void* rtScene, void* rtPipe
     }
     g_rtActiveCallers.fetch_sub(1, std::memory_order_acq_rel);
     FrtCounts().Flush();
-    const U64 dt = (t1.QuadPart > t0.QuadPart) ? static_cast<U64>(t1.QuadPart - t0.QuadPart) : 0ull;
+    const U64 dt = (t1 > t0) ? (t1 - t0) : 0ull;
     g_frtBindCalls.fetch_add(1, std::memory_order_relaxed);
     g_frtBindTotal.fetch_add(numBindings, std::memory_order_relaxed);
     g_frtBindTicks.fetch_add(dt, std::memory_order_relaxed);
-    U64 prevMax = g_frtBindMaxTicks.load(std::memory_order_relaxed);
-    while (dt > prevMax && !g_frtBindMaxTicks.compare_exchange_weak(prevMax, dt, std::memory_order_relaxed)) {}
+    util::AtomicMax(g_frtBindMaxTicks, dt);
 }
 
 static void FastSetRayTracingHitGroup(
@@ -1192,19 +1167,18 @@ static void FastSetRayTracingHitGroup(
         }
         h ^= (h >> 31);
 
-        if (numUBs <= 6u && shaderIdx <= 0xFFFFu) {
-            const uint32_t h32 = static_cast<uint32_t>(h ^ (h >> 32));
-            const size_t startSlot = static_cast<size_t>(h) & kRtUb6Mask;
+        auto lookupAndPublish = [&](auto* table, size_t mask, auto matchHash, auto fillMeta) {
+            const size_t startSlot = static_cast<size_t>(h) & mask;
             int firstFree = -1;
             for (uint32_t probe = 0; probe < 12u; ++probe) {
-                const size_t idx = (startSlot + probe) & kRtUb6Mask;
-                UbCacheSlot6& s = g_ub6Table[idx];
+                const size_t idx = (startSlot + probe) & mask;
+                auto& s = table[idx];
                 const uint32_t g = s.gen.load(std::memory_order_acquire);
                 if ((g & 0x7FFFFFFFu) != curGen) {
                     if (firstFree < 0) firstFree = static_cast<int>(idx);
                     break;
                 }
-                if (g == curGen && s.hashLo == h32 && s.shaderIdx == shaderIdx && s.numUBs == numUBs) {
+                if (g == curGen && matchHash(s) && s.shaderIdx == shaderIdx && s.numUBs == numUBs) {
                     bool eq = true;
                     for (uint32_t i = 0; i < numUBs; ++i) {
                         if (s.ubs[i] != ubs[i]) { eq = false; break; }
@@ -1218,68 +1192,42 @@ static void FastSetRayTracingHitGroup(
                     }
                 }
             }
-
             { auto& fc = FrtCounts(); ++fc.miss; fc.Tick(); }
             g_origSetRtHitGroup(cmdCtx, device, sbt, scene, pipeline, instanceIdx, segmentIdx, shaderSlot,
                                 shaderIdx, numUBs, ubs, looseSize, looseData, userData, taskIndex);
             if (firstFree >= 0 && g_rtEpochActive.load(std::memory_order_acquire) == curGen && ShaderIdEq32(dst, shaderIdPtr)) {
-                UbCacheSlot6& s = g_ub6Table[firstFree];
+                auto& s = table[firstFree];
                 uint32_t g = s.gen.load(std::memory_order_relaxed);
-                if ((g & 0x7FFFFFFFu) != curGen) {
-                    if (s.gen.compare_exchange_strong(g, curGen | 0x80000000u, std::memory_order_acquire, std::memory_order_relaxed)) {
-                        s.recIdx = recordIdx;
-                        s.shaderIdx = static_cast<uint16_t>(shaderIdx);
-                        s.numUBs = static_cast<uint16_t>(numUBs);
-                        s.hashLo = h32;
-                        for (uint32_t i = 0; i < numUBs; ++i) s.ubs[i] = ubs[i];
-                        s.gen.store(curGen, std::memory_order_release);
-                    }
-                }
-            }
-            return;
-        }
-
-        const size_t startSlot = static_cast<size_t>(h) & kRtUb12Mask;
-        int firstFree = -1;
-        for (uint32_t probe = 0; probe < 12u; ++probe) {
-            const size_t idx = (startSlot + probe) & kRtUb12Mask;
-            UbCacheSlot12& s = g_ub12Table[idx];
-            const uint32_t g = s.gen.load(std::memory_order_acquire);
-            if ((g & 0x7FFFFFFFu) != curGen) {
-                if (firstFree < 0) firstFree = static_cast<int>(idx);
-                break;
-            }
-            if (g == curGen && s.hash == h && s.shaderIdx == shaderIdx && s.numUBs == numUBs) {
-                bool eq = true;
-                for (uint32_t i = 0; i < numUBs; ++i) {
-                    if (s.ubs[i] != ubs[i]) { eq = false; break; }
-                }
-                if (eq) {
-                    const uint8_t* cachedRec = recBase + hitGroupOff + static_cast<size_t>(s.recIdx) * stride;
-                    CopySbtHitFast(dst, cachedRec, shaderIdPtr, getSysParamSrc(), userData, bc.instContribBase[instanceIdx], stride);
-                    if (!sbtBytes[0x58]) sbtBytes[0x58] = 1;
-                    auto& fc = FrtCounts(); ++fc.hitUb; fc.Tick();
-                    return;
-                }
-            }
-        }
-
-        { auto& fc = FrtCounts(); ++fc.miss; fc.Tick(); }
-        g_origSetRtHitGroup(cmdCtx, device, sbt, scene, pipeline, instanceIdx, segmentIdx, shaderSlot,
-                            shaderIdx, numUBs, ubs, looseSize, looseData, userData, taskIndex);
-        if (firstFree >= 0 && g_rtEpochActive.load(std::memory_order_acquire) == curGen && ShaderIdEq32(dst, shaderIdPtr)) {
-            UbCacheSlot12& s = g_ub12Table[firstFree];
-            uint32_t g = s.gen.load(std::memory_order_relaxed);
-            if ((g & 0x7FFFFFFFu) != curGen) {
-                if (s.gen.compare_exchange_strong(g, curGen | 0x80000000u, std::memory_order_acquire, std::memory_order_relaxed)) {
-                    s.shaderIdx = shaderIdx;
-                    s.numUBs = numUBs;
-                    s.recIdx = recordIdx;
-                    s.hash = h;
+                if ((g & 0x7FFFFFFFu) != curGen &&
+                    s.gen.compare_exchange_strong(g, curGen | 0x80000000u, std::memory_order_acquire, std::memory_order_relaxed)) {
+                    fillMeta(s);
                     for (uint32_t i = 0; i < numUBs; ++i) s.ubs[i] = ubs[i];
                     s.gen.store(curGen, std::memory_order_release);
                 }
             }
+        };
+
+        if (numUBs <= 6u && shaderIdx <= 0xFFFFu) {
+            const uint32_t h32 = static_cast<uint32_t>(h ^ (h >> 32));
+            lookupAndPublish(
+                g_ub6Table, kRtUb6Mask,
+                [h32](const UbCacheSlot6& s) { return s.hashLo == h32; },
+                [&](UbCacheSlot6& s) {
+                    s.recIdx = recordIdx;
+                    s.shaderIdx = static_cast<uint16_t>(shaderIdx);
+                    s.numUBs = static_cast<uint16_t>(numUBs);
+                    s.hashLo = h32;
+                });
+        } else {
+            lookupAndPublish(
+                g_ub12Table, kRtUb12Mask,
+                [h](const UbCacheSlot12& s) { return s.hash == h; },
+                [&](UbCacheSlot12& s) {
+                    s.shaderIdx = shaderIdx;
+                    s.numUBs = numUBs;
+                    s.recIdx = recordIdx;
+                    s.hash = h;
+                });
         }
         return;
     }
@@ -1354,10 +1302,7 @@ static void InstallFastRtHitGroup(const GameModule& game)
         Log("[fastrt] allocation failed");
         return;
     }
-    relay[0] = 0xFF; relay[1] = 0x25;
-    relay[2] = 0; relay[3] = 0; relay[4] = 0; relay[5] = 0;
-    const void* fnPtr = reinterpret_cast<const void*>(&FastSetRayTracingHitGroup);
-    memcpy(relay + 6, &fnPtr, 8);
+    render::WriteJmpAbs(relay, reinterpret_cast<const void*>(&FastSetRayTracingHitGroup));
     if (!rollback::SealExecMemoryOrFree(relay, 32, "fastrt")) return;
 
     g_origSetRtBindingsFast = reinterpret_cast<SetRtBindingsFn>(bindFn);
@@ -1381,17 +1326,14 @@ static void InstallFastRtHitGroup(const GameModule& game)
 
     int patchedSites = 0;
     for (int i = 0; i < numSites; ++i) {
-        const intptr_t rel = reinterpret_cast<intptr_t>(relay) - reinterpret_cast<intptr_t>(callSites[i]) - 5;
-        if (rel < INT32_MIN || rel > INT32_MAX) {
+        const rollback::PatchSite ps = render::MakeRel32DispSite(callSites[i], relay);
+        if (!ps.snapshotOk) {
             FreeOwnCode(relay);
             g_fastHitGroupRelay = nullptr;
             Log("[fastrt] call site %d out of rel32 range", i);
             return;
         }
-        uint8_t patch[5] = {0xE8};
-        const int32_t r32 = static_cast<int32_t>(rel);
-        memcpy(patch + 1, &r32, 4);
-        txSites.push_back(rollback::PatchSite::MakeCode(callSites[i], patch, 5));
+        txSites.push_back(ps);
         ++patchedSites;
     }
     if (patchedSites == 0) {
@@ -1448,7 +1390,6 @@ static void InstallRtPsoCachePatch(const GameModule& game)
 static void InstallPrimTransformDedup(const GameModule& game)
 {
     for (auto& lk : g_primLocks) InitializeSRWLock(&lk);
-    g_primLocksInit = true;
     // Unique 1-of-1 pattern for FScene::UpdatePrimitiveTransform (exe+0x22A4BD0 in 19115871)
     constexpr char kUpdPrimPat[] =
         "40 55 53 57 48 8D AC 24 10 F9 FF FF 48 81 EC F0 07 00 00 48 8B 05 ?? ?? ?? ?? 48 33 C4 48 89 85 40 06 00 00";
@@ -1567,30 +1508,7 @@ static U64 Fnv1a(const uint8_t* p, size_t n)
 
 static bool CheckCallTarget(const uint8_t* base, U32 site, U32 expectedTarget)
 {
-    const uint8_t* p = base + site;
-    if (p[0] != 0xE8) return false;
-    int32_t rel = 0;
-    memcpy(&rel, p + 1, 4);
-    return static_cast<U32>(site + 5 + rel) == expectedTarget;
-}
-
-static bool MakeRel32Site(uint8_t* at, const uint8_t* target, rollback::PatchSite* out)
-{
-    const intptr_t d = reinterpret_cast<intptr_t>(target) - reinterpret_cast<intptr_t>(at) - 5;
-    if (d < INT32_MIN || d > INT32_MAX) return false;
-    const int32_t rel = static_cast<int32_t>(d);
-    uint8_t patch[5];
-    patch[0] = at[0];
-    memcpy(patch + 1, &rel, 4);
-    *out = rollback::PatchSite::MakeCode(at, patch, 5);
-    return out->snapshotOk;
-}
-
-static void WriteAbsJump(uint8_t* slot, const void* fn)
-{
-    slot[0] = 0xFF; slot[1] = 0x25;
-    slot[2] = 0; slot[3] = 0; slot[4] = 0; slot[5] = 0;
-    memcpy(slot + 6, &fn, 8);
+    return pat::FollowCall(base + site) == base + expectedTarget;
 }
 
 static bool CheckLayout(const GameModule& game)
@@ -1633,32 +1551,22 @@ bool InstallRvtAndRtFast(bool beforeGameCode)
         return false;
     }
 
-    WriteAbsJump(relay +  0, reinterpret_cast<const void*>(&HookRenderPages));
-    WriteAbsJump(relay + 16, reinterpret_cast<const void*>(&HookAddSimpleMeshPass));
-    WriteAbsJump(relay + 32, reinterpret_cast<const void*>(&HookBuildRC));
-    WriteAbsJump(relay + 48, reinterpret_cast<const void*>(&HookCreateViewUB));
+    render::WriteJmpAbs(relay +  0, reinterpret_cast<const void*>(&HookRenderPages));
+    render::WriteJmpAbs(relay + 16, reinterpret_cast<const void*>(&HookAddSimpleMeshPass));
+    render::WriteJmpAbs(relay + 32, reinterpret_cast<const void*>(&HookBuildRC));
+    render::WriteJmpAbs(relay + 48, reinterpret_cast<const void*>(&HookCreateViewUB));
 
     // Offset 96: TickPoolElements relay (28 bytes)
     uint8_t* tp = relay + 96;
-    const uint8_t tpHead[12] = {
-        0x8B, 0x46, 0x30,
-        0x2B, 0x81, 0x8C, 0x00, 0x00, 0x00,
-        0x52,
-        0x48, 0xBA
-    };
+    const uint8_t tpHead[12] = {0x8B, 0x46, 0x30, 0x2B, 0x81, 0x8C, 0x00, 0x00, 0x00, 0x52, 0x48, 0xBA};
     memcpy(tp, tpHead, 12);
-    const void* holdAddr = &g_holdFrames;
-    memcpy(tp + 12, &holdAddr, 8);
+    util::WriteUnaligned<const void*>(tp + 12, &g_holdFrames);
     tp[20] = 0x3B; tp[21] = 0x02; // cmp eax, dword ptr [rdx]
     tp[22] = 0x5A;                // pop rdx
-    tp[23] = 0xE9;                // jmp kTickPoolResume
-    const intptr_t dRes = reinterpret_cast<intptr_t>(game.base + kTickPoolResume) - reinterpret_cast<intptr_t>(tp + 23) - 5;
-    if (dRes < INT32_MIN || dRes > INT32_MAX) {
+    if (!render::BuildRelJmpBytes(tp + 23, 5, game.base + kTickPoolResume, tp + 23)) {
         FreeOwnCode(relay);
         return false;
     }
-    int32_t relRes = static_cast<int32_t>(dRes);
-    memcpy(tp + 24, &relRes, 4);
 
     if (!rollback::SealExecMemoryOrFree(relay, 256, "rvtfast")) return false;
 
@@ -1671,8 +1579,7 @@ bool InstallRvtAndRtFast(bool beforeGameCode)
 
     // Chain FRuntimeVirtualTextureFinalizer::Finalize vtable slot
     uint8_t* finSlot = game.base + kFinalizeVslot;
-    FinalizeFn curFin = nullptr;
-    memcpy(&curFin, finSlot, sizeof(curFin));
+    const FinalizeFn curFin = util::ReadUnaligned<FinalizeFn>(finSlot);
     if (!curFin) {
         FreeOwnCode(relay);
         return false;
@@ -1680,28 +1587,27 @@ bool InstallRvtAndRtFast(bool beforeGameCode)
     g_origFinalize = curFin;
     const FinalizeFn newFin = &HookFinalize;
 
-    const intptr_t dTp = reinterpret_cast<intptr_t>(tp) - reinterpret_cast<intptr_t>(game.base + kTickPoolCmp) - 5;
-    if (dTp < INT32_MIN || dTp > INT32_MAX) {
+    uint8_t tpPatch[12]{};
+    if (!render::BuildRelJmpBytes(game.base + kTickPoolCmp, sizeof tpPatch, tp, tpPatch)) {
         FreeOwnCode(relay);
         return false;
     }
-    uint8_t tpPatch[12];
-    tpPatch[0] = 0xE9;
-    int32_t relTp = static_cast<int32_t>(dTp);
-    memcpy(tpPatch + 1, &relTp, 4);
-    memset(tpPatch + 5, 0x90, 7);
 
-    rollback::PatchSite rvtSites[7]{};
-    rvtSites[0] = rollback::PatchSite::MakeCode(game.base + kTickPoolCmp, tpPatch, 12);
-    rvtSites[1] = rollback::PatchSite::MakeCodeAtomic(finSlot, &newFin, sizeof(newFin));
-    if (!MakeRel32Site(game.base + kRenderPagesC1, relay + 0, &rvtSites[2]) ||
-        !MakeRel32Site(game.base + kRenderPagesC2, relay + 0, &rvtSites[3]) ||
-        !MakeRel32Site(game.base + kCreateVubCall, relay + 48, &rvtSites[4]) ||
-        !MakeRel32Site(game.base + kAddPassCall, relay + 16, &rvtSites[5]) ||
-        !MakeRel32Site(game.base + kBuildRcCall, relay + 32, &rvtSites[6])) {
-        FreeOwnCode(relay);
-        Log("[rvtfast] one or more rel32 targets out of range");
-        return false;
+    rollback::PatchSite rvtSites[7] = {
+        rollback::PatchSite::MakeCode(game.base + kTickPoolCmp, tpPatch, sizeof tpPatch),
+        rollback::PatchSite::MakeCodeAtomic(finSlot, &newFin, sizeof(newFin)),
+        render::MakeRel32DispSite(game.base + kRenderPagesC1, relay + 0),
+        render::MakeRel32DispSite(game.base + kRenderPagesC2, relay + 0),
+        render::MakeRel32DispSite(game.base + kCreateVubCall, relay + 48),
+        render::MakeRel32DispSite(game.base + kAddPassCall, relay + 16),
+        render::MakeRel32DispSite(game.base + kBuildRcCall, relay + 32),
+    };
+    for (int i = 2; i < 7; ++i) {
+        if (!rvtSites[i].snapshotOk) {
+            FreeOwnCode(relay);
+            Log("[rvtfast] one or more rel32 targets out of range");
+            return false;
+        }
     }
 
     const rollback::RollbackOutcome rvtOutcome = rollback::ApplyPatchTransaction(
@@ -1779,9 +1685,6 @@ void LogRvtAndRtFastStats()
             double(maxB) / 1024.0);
     }
     if (g_fastRtHitGroupInstalled) {
-        LARGE_INTEGER hz{};
-        QueryPerformanceFrequency(&hz);
-        const double ms = hz.QuadPart ? (1000.0 / static_cast<double>(hz.QuadPart)) : 0.0;
         const U64 calls = g_frtBindCalls.load(std::memory_order_relaxed);
         const U64 totB = g_frtBindTotal.load(std::memory_order_relaxed);
         const U64 h0 = g_frtHit0.load(std::memory_order_relaxed);
@@ -1789,8 +1692,8 @@ void LogRvtAndRtFastStats()
         const U64 miss = g_frtMiss.load(std::memory_order_relaxed);
         const U64 fb = g_frtFallback.load(std::memory_order_relaxed);
         const U64 hTot = h0 + hub + miss + fb;
-        const double totMs = ms * static_cast<double>(g_frtBindTicks.load(std::memory_order_relaxed));
-        const double maxMs = ms * static_cast<double>(g_frtBindMaxTicks.load(std::memory_order_relaxed));
+        const double totMs = util::TicksToMs(g_frtBindTicks.load(std::memory_order_relaxed));
+        const double maxMs = util::TicksToMs(g_frtBindMaxTicks.load(std::memory_order_relaxed));
         Log("[fastrt] calls=%llu bindings=%llu(avg=%.0f) time=%.1fms(avg=%.3fms max=%.3fms %.1fns/b) | hit0=%llu hitUb=%llu miss=%llu fb=%llu overlap=%llu sbtMiss=%llu (hitRate=%.1f%%)",
             calls, totB, calls ? double(totB) / double(calls) : 0.0,
             totMs, calls ? totMs / double(calls) : 0.0, maxMs,

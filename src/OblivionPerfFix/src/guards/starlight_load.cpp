@@ -43,8 +43,7 @@
 // effect's end (force 0, nothing left: a record that never expires). Trigger_Magic_Shader_Hit_Effect's handler (exe+0x4775BA0)
 // gets an entry jump that counts triggers per form id (any character), type -1 adds release them, and the remove handler's
 // stop call is redirected: its record is taken off when no trigger of that shader is on its way.
-#include "common.h"
-#include "rollback_safe.h"
+#include "guard_common.h"
 
 #include <atomic>
 #include <cstdio>
@@ -163,14 +162,21 @@ uint8_t* g_mem = nullptr;
 StarlightLoadFixInfo g_info{};
 bool g_installed = false;
 std::atomic<bool> g_enabled{true};
-std::atomic<uint64_t> g_starts{0}, g_adds{0}, g_shaderAdds{0}, g_queued{0}, g_dropped{0}, g_kept{0}, g_testNow{0};
+std::atomic<uint64_t> g_starts{0}, g_adds{0}, g_shaderAdds{0}, g_queued{0}, g_dropped{0}, g_kept{0};
+#ifdef OPF_SELFTEST
+std::atomic<uint64_t> g_testNow{0};
+#endif
 std::atomic<uint64_t> g_shaderTriggers{0}, g_shaderQueued{0}, g_shaderDropped{0}, g_shaderKept{0};
 uint64_t g_droppedLogged = 0, g_keptLogged = 0, g_shaderDroppedLogged = 0, g_shaderKeptLogged = 0;
 
 uint64_t Now()
 {
+#ifdef OPF_SELFTEST
     const uint64_t t = g_testNow.load(std::memory_order_relaxed);
     return t ? t : GetTickCount64();
+#else
+    return GetTickCount64();
+#endif
 }
 
 int Bucket(int type) { return type >= 0 && type < kTypes - 1 ? type : kTypes - 1; }
@@ -503,12 +509,7 @@ rollback::RollbackOutcome PatchStarlightLoadSites(std::span<const rollback::Patc
     return rollback::ApplyPatchTransaction(sites, mem, {}, liveExposed, "starlight-load", ops);
 }
 
-void StubJump(uint8_t* at, const void* to)
-{
-    const uint8_t jmpAbs[6] = {0xFF, 0x25, 0, 0, 0, 0};
-    memcpy(at, jmpAbs, 6);
-    memcpy(at + 6, &to, 8);
-}
+void StubJump(uint8_t* at, const void* to) { x64::Emitter(at, 16).jmpAbs(to); }
 
 void ResetKinds()
 {
@@ -517,6 +518,7 @@ void ResetKinds()
 
 }  // namespace
 
+#ifdef OPF_SELFTEST
 bool StarlightLoadFixDiscover(const GameModule& game, StarlightLoadFixInfo* out, const char** why)
 {
     const char* w = "";
@@ -524,6 +526,7 @@ bool StarlightLoadFixDiscover(const GameModule& game, StarlightLoadFixInfo* out,
     if (why) *why = w;
     return ok;
 }
+#endif
 
 bool ApplyStarlightLoadFix()
 {
@@ -626,6 +629,7 @@ void LogStarlightLoadFixStats()
     g_shaderKeptLogged = sk;
 }
 
+#ifdef OPF_SELFTEST
 bool StarlightLoadFixState(StarlightLoadFixInfo* out, StarlightLoadFixCounters* counters)
 {
     if (!g_installed) return false;
@@ -690,5 +694,6 @@ rollback::RollbackOutcome StarlightLoadTestRollback(std::span<const rollback::Pa
     g_mem = prevMem;
     return out;
 }
+#endif  // OPF_SELFTEST
 
 }  // namespace opf

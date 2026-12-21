@@ -28,8 +28,7 @@
 //    camera's facing + 90 + look offset: what the game shows when its two samples agree, with one sample.
 // First person, on foot, interiors, menus and anything not recognised: the game's H, untouched. Off (live): the game's
 // values, bit for bit (the hooks then only call the game's setters with the arguments they came with).
-#include "common.h"
-#include "rollback_safe.h"
+#include "guard_common.h"
 
 #include <atomic>
 #include <cmath>
@@ -108,19 +107,12 @@ struct State {
     // counts
     std::atomic<uint64_t> replaced{0}, notes{0}, posted{0};
     uint64_t loggedReplaced = 0, loggedNotes = 0;
-    // the class verdicts (game thread): class -> 1 player character, 2 other
-    const void* vcls[8] = {};
-    uint8_t vval[8] = {};
-    int vnext = 0;
+    // the class verdicts (game thread): (class | verdict) 1 player character, 2 other
+    std::atomic<uintptr_t> vcls[8]{};
+    std::atomic<uint32_t> vnext{0};
 } s;
 
-
-int64_t Now()
-{
-    LARGE_INTEGER t;
-    QueryPerformanceCounter(&t);
-    return t.QuadPart;
-}
+int64_t Now() { return static_cast<int64_t>(util::NowTicks()); }
 
 bool Fail(const char* why)
 {
@@ -128,41 +120,11 @@ bool Fail(const char* why)
     return false;
 }
 
-// An object's own name, from the FName pool (as menus/menu_load_keep.cpp), or false.
-bool ObjectNameIs(const uint8_t* pool, const void* obj, const char* want)
-{
-    const uint32_t index = *reinterpret_cast<const uint32_t*>(static_cast<const uint8_t*>(obj) + 0x18);
-    const uint32_t number = *reinterpret_cast<const uint32_t*>(static_cast<const uint8_t*>(obj) + 0x1C);
-    const uint8_t* const block = *reinterpret_cast<const uint8_t* const*>(pool + 16 + (index >> 16) * 8);
-    if (!block || number != 0) return false;
-    const uint8_t* const e = block + (index & 0xFFFF) * 2;
-    const uint16_t hdr = *reinterpret_cast<const uint16_t*>(e);
-    const size_t n = hdr >> 6;
-    if (n != strlen(want) || (hdr & 1)) return false;
-    return memcmp(e + 2, want, n) == 0;
-}
-
 // 1 = the pawn is (a subclass of) VOblivionPlayerCharacter, 2 = not, 0 = not known (name pool not found yet)
 int PawnVerdict(const void* pawn)
 {
-    const uint8_t* const pool = s.pool.load(std::memory_order_acquire);
-    if (!pool) return 0;
-    const void* const cls = *reinterpret_cast<void* const*>(static_cast<const uint8_t*>(pawn) + 0x10);
-    for (int i = 0; i < 8; ++i)
-        if (s.vcls[i] == cls) return s.vval[i];
-    int v = 2;
-    const void* c = cls;
-    for (int depth = 0; c && depth < 24; ++depth) {
-        if (ObjectNameIs(pool, c, kPlayerClass)) {
-            v = 1;
-            break;
-        }
-        c = *reinterpret_cast<void* const*>(static_cast<const uint8_t*>(c) + 0x40);  // UStruct::SuperStruct
-    }
-    s.vcls[s.vnext] = cls;
-    s.vval[s.vnext] = static_cast<uint8_t>(v);
-    s.vnext = (s.vnext + 1) & 7;
-    return v;
+    return guard::PoolClassVerdictCached(s.pool.load(std::memory_order_acquire), ue::ClassOf(pawn), kPlayerClass, s.vcls, 7,
+                                         s.vnext, 24);
 }
 
 void* WeakGet(const uint8_t* pc, uint32_t off)
@@ -206,15 +168,6 @@ bool SampleAt(const uint8_t* pc, void* vm, CompassSample* out)
                std::isfinite(out->camYaw) && std::isfinite(out->look);
     } __except (EXCEPTION_EXECUTE_HANDLER) {
         return false;
-    }
-}
-
-float ReadFloat(const void* p, uint32_t off)
-{
-    __try {
-        return *reinterpret_cast<const float*>(static_cast<const uint8_t*>(p) + off);
-    } __except (EXCEPTION_EXECUTE_HANDLER) {
-        return std::nanf("");
     }
 }
 
@@ -262,27 +215,13 @@ void BridgeHook(void* vm, float h)
 }
 
 
-void Put32(uint8_t* p, int32_t v) { memcpy(p, &v, 4); }
-
-// mov r8,rdi (optional); jmp [rip+0]; dq target  -> 9 / 14 bytes
-size_t BuildJump(uint8_t* c, const void* target, bool passRdi)
+// mov r8,rdi (optional); jmp [rip+0]; dq target  -> 17 / 14 bytes
+void BuildJump(uint8_t* c, const void* target, bool passRdi)
 {
-    size_t n = 0;
-    if (passRdi) {
-        c[n++] = 0x49;
-        c[n++] = 0x89;
-        c[n++] = 0xF8;  // mov r8,rdi
-    }
-    c[n++] = 0xFF;
-    c[n++] = 0x25;
-    Put32(c + n, 0);
-    n += 4;
-    const uint64_t t = reinterpret_cast<uint64_t>(target);
-    memcpy(c + n, &t, 8);
-    return n + 8;
+    x64::Emitter em(c, 32);
+    if (passRdi) em.bytes({0x49, 0x89, 0xF8});  // mov r8,rdi
+    em.jmpAbs(target);
 }
-
-bool Rel32Fits(const uint8_t* from, const uint8_t* to) { return to - from == static_cast<int32_t>(to - from); }
 
 }  // namespace
 
@@ -396,7 +335,8 @@ bool InstallCompassMountedHeadingFix(bool beforeGameCode)
     if (!mem) return Fail("no free memory near the game's code");
     uint8_t* const offStub = mem;           // mov r8,rdi; jmp OffsetHook
     uint8_t* const bridgeStub = mem + 0x20; // jmp BridgeHook
-    if (!Rel32Fits(d.tailCall + 5, offStub) || !Rel32Fits(d.zeroCall + 5, offStub) || !Rel32Fits(d.bridgeJmp + 5, bridgeStub)) {
+    if (!util::FitsRel32(d.tailCall + 5, offStub) || !util::FitsRel32(d.zeroCall + 5, offStub) ||
+        !util::FitsRel32(d.bridgeJmp + 5, bridgeStub)) {
         FreeOwnCode(mem);
         return Fail("the stub is out of reach");
     }
@@ -406,9 +346,7 @@ bool InstallCompassMountedHeadingFix(bool beforeGameCode)
     if (!rollback::SealExecMemoryOrFree(mem, 0x1000, "compass")) {
         return Fail("stub");
     }
-    LARGE_INTEGER f;
-    QueryPerformanceFrequency(&f);
-    s.freq = f.QuadPart;
+    s.freq = static_cast<int64_t>(util::QpcFreq());
     s.d = d;
     s.setter = reinterpret_cast<SetterFn>(d.setter);
     s.offsetSetter = reinterpret_cast<SetterFn>(d.offsetSetter);
@@ -416,9 +354,9 @@ bool InstallCompassMountedHeadingFix(bool beforeGameCode)
     s.isValid = reinterpret_cast<ValidFn>(d.isValid);
     s.stub = mem;
     uint8_t r1[4], r2[4], r3[4];
-    Put32(r1, static_cast<int32_t>(offStub - (d.tailCall + 5)));
-    Put32(r2, static_cast<int32_t>(offStub - (d.zeroCall + 5)));
-    Put32(r3, static_cast<int32_t>(bridgeStub - (d.bridgeJmp + 5)));
+    util::WriteUnaligned<int32_t>(r1, static_cast<int32_t>(offStub - (d.tailCall + 5)));
+    util::WriteUnaligned<int32_t>(r2, static_cast<int32_t>(offStub - (d.zeroCall + 5)));
+    util::WriteUnaligned<int32_t>(r3, static_cast<int32_t>(bridgeStub - (d.bridgeJmp + 5)));
     const rollback::PatchSite sites[3] = {
         rollback::PatchSite::MakeCode(d.tailCall + 1, r1, 4),
         rollback::PatchSite::MakeCode(d.zeroCall + 1, r2, 4),
@@ -489,12 +427,14 @@ void LogCompassMountedHeadingStats()
         static_cast<unsigned long long>(r), static_cast<unsigned long long>(s.posted.load()), static_cast<unsigned long long>(n));
 }
 
+#ifdef OPF_SELFTEST
 bool CompassHeadingInstalledInfo(uint8_t** stub)
 {
     if (!s.installed) return false;
     *stub = s.stub;
     return true;
 }
+#endif
 
 
 }  // namespace opf

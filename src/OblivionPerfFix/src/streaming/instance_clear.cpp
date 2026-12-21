@@ -20,7 +20,10 @@
 // Any mismatch: the fix stays off with a log line. The call is redirected only before the game's code runs (four bytes
 // that are not one aligned write).
 #include "common.h"
-#include "../core/rollback_safe.h"
+#include "detour.h"
+#include "pattern.h"
+#include "rollback_safe.h"
+#include "util.h"
 
 #include <atomic>
 #include <cstring>
@@ -95,8 +98,6 @@ std::atomic<uint64_t> s_reserved{0}, s_commands{0}, s_maxCommands{0};
 std::atomic<uint64_t> s_doomedClears{0}, s_doomedBypassed{0}, s_doomedSkipped{0};
 thread_local uint8_t* t_doomedCmdBuf = nullptr;
 
-uint32_t Disp32(const uint8_t* p) { uint32_t v; memcpy(&v, p, 4); return v; }
-
 // The loop's bound in ClearInstances: min(render data's instance count, PerInstanceSMData.Num), 0 without render data.
 int32_t CommandsToCome(const uint8_t* component)
 {
@@ -161,9 +162,7 @@ void ResetHook(uint8_t* cmdBuffer)
     g_resize(cmdBuffer, num, count, g.elemSize, g.alignment);
     s_reserved.fetch_add(1, std::memory_order_relaxed);
     s_commands.fetch_add(static_cast<uint64_t>(count), std::memory_order_relaxed);
-    uint64_t cur = s_maxCommands.load(std::memory_order_relaxed);
-    while (static_cast<uint64_t>(count) > cur && !s_maxCommands.compare_exchange_weak(cur, static_cast<uint64_t>(count))) {
-    }
+    util::AtomicMax(s_maxCommands, static_cast<uint64_t>(count));
 }
 
 bool Fail(const char* why)
@@ -178,26 +177,25 @@ bool FindInstanceClearReserve()
 {
     if (g.site) return true;
     const GameModule& game = Game();
-    const auto hits = FindAll(game.text, ParsePattern(kClearSite));
-    if (hits.size() != 1) {
-        Log("[instances] ClearInstances' command reset found %zu times (expected 1): InstanceClearReserve unavailable", hits.size());
+    uint8_t* const site = pat::FindUnique(game.text, kClearSite);
+    if (!site) {
+        Log("[instances] ClearInstances' command reset not found uniquely: InstanceClearReserve unavailable");
         return false;
     }
-    uint8_t* const site = hits[0];
     Sites s;
     s.site = site;
-    s.cmdOff = Disp32(site + kSiteCmdOff);
-    s.renderOff = Disp32(site + kSiteRenderOff);
-    s.bufferOff = Disp32(site + kSiteBufferOff);
+    s.cmdOff = util::ReadUnaligned<uint32_t>(site + kSiteCmdOff);
+    s.renderOff = util::ReadUnaligned<uint32_t>(site + kSiteRenderOff);
+    s.bufferOff = util::ReadUnaligned<uint32_t>(site + kSiteBufferOff);
     s.countOff = site[kSiteCountOff];
-    s.numOff = Disp32(site + kSiteNumOff);
+    s.numOff = util::ReadUnaligned<uint32_t>(site + kSiteNumOff);
     s.reset = RipTarget(site + kSiteResetCall, 1, 5);
     uint8_t* const hide = RipTarget(site + kSiteHideCall, 1, 5);
-    if (Disp32(site + kSiteCmdOff2) != s.cmdOff) return Fail("the command buffer offsets disagree");
+    if (util::ReadUnaligned<uint32_t>(site + kSiteCmdOff2) != s.cmdOff) return Fail("the command buffer offsets disagree");
     if (!game.text.Contains(s.reset) || !game.text.Contains(hide) || !MatchesAt(hide, ParsePattern(kHide)))
         return Fail("HideInstance not recognised");
     s.hide = hide;
-    s.elemSize = Disp32(hide + kHideElemSize);
+    s.elemSize = util::ReadUnaligned<uint32_t>(hide + kHideElemSize);
     uint8_t* const grow = RipTarget(hide + kHideGrowCall, 1, 5);
     if (!game.text.Contains(grow)) return Fail("the list's grow function not found");
     const Pattern elem = ParsePattern(kGrowElem), resize = ParsePattern(kGrowResize);
@@ -206,7 +204,7 @@ bool FindInstanceClearReserve()
         if (!elemAt && MatchesAt(p, elem)) elemAt = p;
         if (!resizeAt && MatchesAt(p, resize)) resizeAt = p;
     }
-    if (!elemAt || !resizeAt || Disp32(elemAt + 3) != s.elemSize) return Fail("the grow function not recognised");
+    if (!elemAt || !resizeAt || util::ReadUnaligned<uint32_t>(elemAt + 3) != s.elemSize) return Fail("the grow function not recognised");
     s.alignment = elemAt[8];
     s.resize = RipTarget(resizeAt + 9, 1, 5);
     if (!game.text.Contains(s.resize) || s.elemSize == 0 || s.elemSize > 0x1000 || (s.alignment & (s.alignment - 1)))
@@ -233,8 +231,7 @@ bool InstallInstanceClearReserve(bool beforeGameCode)
     uint8_t* const region = AllocNearGame(128);
     if (!region) return Fail("no free memory near the game's code");
     uint8_t* const call = g.site + kSiteResetCall;
-    const int64_t rel = region - (call + 5);
-    if (rel != static_cast<int32_t>(rel)) {
+    if (!util::FitsRel32(call + 5, region)) {
         FreeOwnCode(region);
         return Fail("the hook is out of reach");
     }
@@ -242,22 +239,14 @@ bool InstallInstanceClearReserve(bool beforeGameCode)
     // +0x00: ResetHook (14 B)
     // +0x10: RenderDataStub: mov rcx,rdi (3 B) + jmp [rip+0] -> RenderDataHook (14 B)
     // +0x30: DoomedGrassClearHook (14 B)
-    const uint8_t jmpAbs[6] = {0xFF, 0x25, 0, 0, 0, 0};
-    void* const hReset = reinterpret_cast<void*>(&ResetHook);
-    void* const hRender = reinterpret_cast<void*>(&RenderDataHook);
-    void* const hDoomed = reinterpret_cast<void*>(&DoomedGrassClearHook);
-    memcpy(region + 0x00, jmpAbs, sizeof jmpAbs);
-    memcpy(region + 0x06, &hReset, sizeof hReset);
-    region[0x10] = 0x48; region[0x11] = 0x8B; region[0x12] = 0xCF;  // mov rcx, rdi
-    memcpy(region + 0x13, jmpAbs, sizeof jmpAbs);
-    memcpy(region + 0x19, &hRender, sizeof hRender);
-    memcpy(region + 0x30, jmpAbs, sizeof jmpAbs);
-    memcpy(region + 0x36, &hDoomed, sizeof hDoomed);
+    x64::Emitter(region + 0x00, 16).jmpAbs(reinterpret_cast<void*>(&ResetHook));
+    x64::Emitter(region + 0x10, 32).bytes({0x48, 0x8B, 0xCF}).jmpAbs(reinterpret_cast<void*>(&RenderDataHook));
+    x64::Emitter(region + 0x30, 16).jmpAbs(reinterpret_cast<void*>(&DoomedGrassClearHook));
     if (!rollback::SealExecMemoryOrFree(region, 128, "instances"))
         return Fail("could not make stubs executable");
     g_reset = reinterpret_cast<ResetFn>(g.reset);
     g_resize = reinterpret_cast<ResizeFn>(g.resize);
-    const int32_t rel32 = static_cast<int32_t>(rel);
+    const int32_t rel32 = static_cast<int32_t>(region - (call + 5));
     const rollback::PatchSite resetSite = rollback::PatchSite::MakeCode(call + 1, &rel32, 4);
     const rollback::RollbackOutcome resetOut = rollback::ApplyPatchTransaction(
         std::span<const rollback::PatchSite>(&resetSite, 1), region, {}, /*liveExposed=*/false, "instances");
@@ -274,20 +263,15 @@ bool InstallInstanceClearReserve(bool beforeGameCode)
     // region is already published via ResetHook above, so optional writes pass codeBase=nullptr (never free region).
     if (g.grassDiscard || g.grassDiscard2) {
         uint8_t* const renderLoad = g.site + kSiteRenderLoad;
-        const int64_t rendRel = (region + 0x10) - (renderLoad + 5);
-        if (rendRel == static_cast<int32_t>(rendRel)) {
+        if (util::FitsRel32(renderLoad + 5, region + 0x10)) {
             uint8_t rendPatch[7] = {0xE8, 0, 0, 0, 0, 0x90, 0x90};
-            const int32_t rendRel32 = static_cast<int32_t>(rendRel);
-            memcpy(rendPatch + 1, &rendRel32, 4);
+            util::WriteUnaligned<int32_t>(rendPatch + 1, static_cast<int32_t>((region + 0x10) - (renderLoad + 5)));
             const rollback::PatchSite rendSite = rollback::PatchSite::MakeCode(renderLoad, rendPatch, sizeof rendPatch);
             if (rollback::ApplyPatchTransaction(std::span<const rollback::PatchSite>(&rendSite, 1), nullptr, {}, /*liveExposed=*/false, "instances").applied) {
                 auto patchSite = [&](uint8_t* sitePtr) {
-                    if (!sitePtr) return;
-                    const int64_t discRel = (region + 0x30) - (sitePtr + 5);
-                    if (discRel != static_cast<int32_t>(discRel)) return;
+                    if (!sitePtr || !util::FitsRel32(sitePtr + 5, region + 0x30)) return;
                     uint8_t discPatch[6] = {0xE8, 0, 0, 0, 0, 0x90};
-                    const int32_t discRel32 = static_cast<int32_t>(discRel);
-                    memcpy(discPatch + 1, &discRel32, 4);
+                    util::WriteUnaligned<int32_t>(discPatch + 1, static_cast<int32_t>((region + 0x30) - (sitePtr + 5)));
                     const rollback::PatchSite discSite = rollback::PatchSite::MakeCode(sitePtr, discPatch, sizeof discPatch);
                     if (rollback::ApplyPatchTransaction(std::span<const rollback::PatchSite>(&discSite, 1), nullptr, {}, /*liveExposed=*/false, "instances").applied)
                         ++g_doomedSitesPatched;
@@ -320,6 +304,7 @@ void LogInstanceClearStats()
     }
 }
 
+#ifdef OPF_SELFTEST
 bool InstanceClearInfo(InstanceClearInfoOut* out)
 {
     if (!g.site) return false;
@@ -344,5 +329,6 @@ void InstanceClearTestSetup(void* fakeReset, void* fakeResize)
 }
 
 void InstanceClearTestCall(uint8_t* cmdBuffer) { ResetHook(cmdBuffer); }
+#endif
 
 }  // namespace opf

@@ -151,6 +151,7 @@ bool InstallBufferFloor(bool beforeGameCode, int instanceKey, bool gpuSceneKeep,
     return true;
 }
 
+#ifdef OPF_SELFTEST
 // ---- self-test only ----
 void BufferFloorTestKeys(int instanceKey, int sceneKey, double budgetMB, double usedMB)
 {
@@ -167,6 +168,6 @@ void BufferFloorTestVram(double budgetMB, double usedMB)
     g_testBudget = budgetMB;
     g_testUsed = usedMB;
 }
-
+#endif
 
 }  // namespace opf

@@ -214,6 +214,7 @@ void LogSeparableSkinAbove4KStats()
     Log("[skinsss] switches so far %ld; now %s", g_switches, g_ours ? "separable (render wider than 4K)" : "the game's value");
 }
 
+#ifdef OPF_SELFTEST
 void SeparableSkinTestSetup(int32_t* data, const float* percent, const int* windowWidth)
 {
     g_burley = data;
@@ -225,6 +226,7 @@ void SeparableSkinTestSetup(int32_t* data, const float* percent, const int* wind
     g_switches = 0;
     g_gaveUp = false;
 }
+#endif
 
 void** SeparableSkinConsoleManager() { return GameConsoleManager(); }
 

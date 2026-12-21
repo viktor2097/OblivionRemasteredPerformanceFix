@@ -63,7 +63,10 @@
 // t_batch also covers nested findPath calls from the stock loop's events: they may be served from the batch too (each call
 // checks the counter and the full key, so that is the same identity argument).
 #include "common.h"
+#include "npc_common.h"
+#include "pattern.h"
 #include "rollback_safe.h"
+#include "util.h"
 
 #include <algorithm>
 #include <atomic>
@@ -305,7 +308,6 @@ FreeNavFn g_freeNavBody = nullptr;          // dtFreeNavMesh after its null chec
 ReplaceAreaFn g_replaceArea = nullptr;      // ARecastNavMesh::ReplaceAreaInTileBounds (trampoline)
 const uint8_t* g_staticFind = nullptr;      // ARecastNavMesh::FindPath (the pointer at navdata +0x340)
 Targets g_t{};
-double g_qpcMs = 0;
 
 std::atomic<int> g_mode{0};       // live: 0 off, 1 on (lab: 2 proof)
 std::atomic<int> g_min{2};        // live: queued repaths needed for a batch
@@ -314,22 +316,13 @@ int g_threads = 4;                // helper threads (start-up)
 std::atomic<uint32_t> g_navEpoch{0};  // navmesh edits findPath could see
 std::atomic<int> g_writers{0};        // hooked navmesh writers running now, any thread (seq_cst: against an early publish, S3)
 
-double QpcMsNow()
-{
-    LARGE_INTEGER c;
-    QueryPerformanceCounter(&c);
-    return static_cast<double>(c.QuadPart) * g_qpcMs;
-}
+inline double QpcMsNow() noexcept { return util::NowMs(); }
 
 bool SafeCopy(void* out, const void* p, size_t off, size_t n)
 {
-    __try {
-        memcpy(out, static_cast<const uint8_t*>(p) + off, n);
-        return true;
-    } __except (EXCEPTION_EXECUTE_HANDLER) {
-        memset(out, 0, n);
-        return false;
-    }
+    if (util::SafeCopyRead(out, static_cast<const uint8_t*>(p) + off, n)) return true;
+    memset(out, 0, n);
+    return false;
 }
 // Fault-tolerant field read (a zero value on a fault): the hooks below hold C++ objects, so no __try there.
 template <class T> T Rd(const void* p, size_t off)
@@ -1981,25 +1974,19 @@ int32_t ReplaceAreaHook(void* self, const void* bounds, void* oldArea, void* new
 }
 
 // ---- discovery ----
-uint8_t* One(const GameModule& game, const char* pattern)
-{
-    const auto hits = FindAll(game.text, ParsePattern(pattern));
-    return hits.size() == 1 ? hits[0] : nullptr;
-}
+uint8_t* One(const GameModule& game, const char* pattern) { return pat::FindUnique(game.text, pattern); }
 uint8_t* CallAt(const GameModule& game, uint8_t* at)  // the target of an E8 call at `at` (in .text), else null
 {
-    if (!at || !game.text.Contains(at) || at[0] != 0xE8) return nullptr;
-    uint8_t* const t = RipTarget(at, 1, 5);
-    return game.text.Contains(t) ? t : nullptr;
+    if (!at || !game.text.Contains(at)) return nullptr;
+    uint8_t* const t = pat::FollowCall(at);
+    return t && game.text.Contains(t) ? t : nullptr;
 }
 // The one match of a pattern in [from, from + span) (also inside .text), else null.
 uint8_t* OneIn(const GameModule& game, uint8_t* from, size_t span, const char* pattern, int* count = nullptr)
 {
     if (!from || !game.text.Contains(from)) return nullptr;
-    uint8_t* const end = game.text.Contains(from + span) ? from + span : game.text.end;
-    const auto hits = FindAll(Section{from, end}, ParsePattern(pattern));
-    if (count) *count = static_cast<int>(hits.size());
-    return hits.size() == 1 ? hits[0] : nullptr;
+    const size_t avail = static_cast<size_t>(game.text.end - from);
+    return npc::FindNearPattern(from, span < avail ? span : avail, pattern, count);
 }
 bool At(const uint8_t* p, const char* pattern) { return p && MatchesAt(p, ParsePattern(pattern)); }
 int8_t Disp8(const uint8_t* p) { return static_cast<int8_t>(*p); }
@@ -2152,13 +2139,9 @@ bool BuildSlot(uint8_t* fn, const Pattern& expect, void* hook, uint8_t* slot)
 {
     const size_t n = expect.bytes.size();
     if (n < 5 || n > 24 || !MatchesAt(fn, expect)) return false;
-    const uint8_t jmpAbs[6] = {0xFF, 0x25, 0, 0, 0, 0};
-    uint8_t* const resume = fn + n;
     memcpy(slot, fn, n);
-    memcpy(slot + n, jmpAbs, 6);
-    memcpy(slot + n + 6, &resume, 8);
-    memcpy(slot + 64, jmpAbs, 6);
-    memcpy(slot + 64 + 6, &hook, 8);
+    npc::WriteJumpStub(slot + n, fn + n);
+    npc::WriteJumpStub(slot + 64, hook);
     return true;
 }
 // A detour whose hook never returns into the copied bytes (dtFreeNavMesh: its first instructions are a null check with a
@@ -2167,10 +2150,8 @@ bool BuildHookOnlySlot(uint8_t* fn, const Pattern& expect, void* hook, uint8_t* 
 {
     const size_t n = expect.bytes.size();
     if (n < 5 || n > 24 || !MatchesAt(fn, expect)) return false;
-    const uint8_t jmpAbs[6] = {0xFF, 0x25, 0, 0, 0, 0};
     memset(slot, 0xCC, 64);
-    memcpy(slot + 64, jmpAbs, 6);
-    memcpy(slot + 64 + 6, &hook, 8);
+    npc::WriteJumpStub(slot + 64, hook);
     return true;
 }
 
@@ -2300,9 +2281,6 @@ bool InstallRepathParallel(bool beforeGameCode, int key, int minQueued, int thre
         return false;
     }
     if (!beforeGameCode) { Log("[repath] RepathParallel: start-up only (loaded late here), not installed"); return false; }
-    LARGE_INTEGER fq;
-    QueryPerformanceFrequency(&fq);
-    g_qpcMs = fq.QuadPart ? 1000.0 / static_cast<double>(fq.QuadPart) : 0.0;
     const GameModule& game = Game();
     Targets t{};
     const char* why = "";
@@ -2354,18 +2332,11 @@ bool InstallRepathParallel(bool beforeGameCode, int key, int minQueued, int thre
             Log("[repath] RepathParallel: %s's entry does not match: not installed", sites[i].name);
             return false;
         }
-        const int64_t rel = (region + i * kSlot + 64) - (sites[i].fn + 5);
-        if (rel != static_cast<int32_t>(rel)) {
+        if (!npc::MakeRel5Patch(sites[i].fn, 0xE9, region + i * kSlot + 64, &patchSites[i], pro.bytes.size())) {
             FreeOwnCode(region);
             Log("[repath] RepathParallel: %s's trampoline is out of jump range: not installed", sites[i].name);
             return false;
         }
-        uint8_t code[24];
-        memset(code, 0x90, sizeof code);
-        code[0] = 0xE9;
-        const int32_t rel32 = static_cast<int32_t>(rel);
-        memcpy(code + 1, &rel32, 4);
-        patchSites[i] = rollback::PatchSite::MakeCode(sites[i].fn, code, pro.bytes.size());
     }
     if (early) {
         g_freeNavBody = reinterpret_cast<FreeNavFn>(et.freeNav + kFreeNavSkip);
@@ -2443,7 +2414,44 @@ bool InstallRepathParallel(bool beforeGameCode, int key, int minQueued, int thre
 }
 
 
+#ifdef OPF_SELFTEST
 // ---- self-test ----
+namespace {
+// RAII fixture for fake dtNavMeshQuery / node pool / link filter / query filter used across key & serve tests.
+struct FakeQueryEnv {
+    alignas(16) uint8_t q[0xC0]{};
+    alignas(16) uint8_t pool[0x30]{};
+    alignas(16) uint8_t lf[0x20]{};
+    alignas(16) uint8_t filter[kFilterBytes]{};
+    const void* fakeLfVt[4]{};
+    const void* fakeRqf[4]{};
+    const void* savedLf = nullptr;
+    const void* savedRqf = nullptr;
+
+    FakeQueryEnv() : savedLf(g_lfVtbl), savedRqf(g_rqfVtbl)
+    {
+        g_lfVtbl = fakeLfVt;
+        g_rqfVtbl = fakeRqf;
+        const void* nav = q;
+        const void* lfp = lf;
+        const void* pp = pool;
+        const void* lv = fakeLfVt;
+        const void* rv = fakeRqf;
+        memcpy(q, &nav, 8);
+        memcpy(q + 8, &lfp, 8);
+        memcpy(q + 0x88, &pp, 8);
+        memcpy(lf, &lv, 8);
+        *reinterpret_cast<int*>(pool + 0x20) = 2048;
+        memcpy(filter, &rv, 8);
+    }
+    ~FakeQueryEnv()
+    {
+        g_lfVtbl = savedLf;
+        g_rqfVtbl = savedRqf;
+    }
+};
+}  // namespace
+
 int RepathParallelTestDiscover(const GameModule& game, uint32_t* rvas, const char** why)
 {
     Targets t{};
@@ -2459,53 +2467,34 @@ int RepathParallelTestDiscover(const GameModule& game, uint32_t* rvas, const cha
 // Self-test: the key on fake queries (every input compared; a virtual filter and the helpers' wrapped vtable).
 bool RepathParallelTestKey()
 {
-    alignas(16) uint8_t q[0xC0] = {}, pool[0x30] = {}, lf[0x20] = {}, filter[kFilterBytes] = {};
-    const void* nav = &q;
-    uint8_t* lfp = lf;
-    uint8_t* pp = pool;
-    memcpy(q, &nav, 8);
-    memcpy(q + 8, &lfp, 8);
-    memcpy(q + 0x88, &pp, 8);
-    q[0x78] = 1;
-    *reinterpret_cast<int*>(pool + 0x20) = 2048;
-    filter[0x408] = 7;
+    FakeQueryEnv env;
+    env.q[0x78] = 1;
+    env.filter[0x408] = 7;
     const double sp[3] = {1, 2, 3}, ep[3] = {4, 5, 6};
-    static const void* const fakeVt[4] = {};
-    const void* const savedVt = g_lfVtbl;
-    const void* const savedRqf = g_rqfVtbl;
-    static const void* const fakeRqf[4] = {};
-    g_rqfVtbl = fakeRqf;
-    const void* const rq = fakeRqf;
-    memcpy(filter, &rq, 8);
-    g_lfVtbl = fakeVt;
-    const void* v = fakeVt;
-    memcpy(lf, &v, 8);
     Key a, b;
-    bool ok = MakeKey(&a, q, 11, 22, sp, ep, 1e30, filter) && MakeKey(&b, q, 11, 22, sp, ep, 1e30, filter) && !memcmp(&a, &b, sizeof a);
-    filter[0x20] = 1;  // one area cost byte
-    ok = ok && MakeKey(&b, q, 11, 22, sp, ep, 1e30, filter) && memcmp(&a, &b, sizeof a) != 0;
-    filter[0x20] = 0;
+    bool ok = MakeKey(&a, env.q, 11, 22, sp, ep, 1e30, env.filter) &&
+              MakeKey(&b, env.q, 11, 22, sp, ep, 1e30, env.filter) && !memcmp(&a, &b, sizeof a);
+    env.filter[0x20] = 1;  // one area cost byte
+    ok = ok && MakeKey(&b, env.q, 11, 22, sp, ep, 1e30, env.filter) && memcmp(&a, &b, sizeof a) != 0;
+    env.filter[0x20] = 0;
     const double ep2[3] = {4, 5, 6.0000001};
-    ok = ok && MakeKey(&b, q, 11, 23, sp, ep2, 1e30, filter) && memcmp(&a, &b, sizeof a) != 0;
-    *reinterpret_cast<int*>(pool + 0x20) = 1024;  // node budget
-    ok = ok && MakeKey(&b, q, 11, 22, sp, ep, 1e30, filter) && memcmp(&a, &b, sizeof a) != 0;
-    *reinterpret_cast<int*>(pool + 0x20) = 2048;
-    q[0x78] = 0;  // require bit
-    ok = ok && MakeKey(&b, q, 11, 22, sp, ep, 1e30, filter) && memcmp(&a, &b, sizeof a) != 0;
-    q[0x78] = 1;
+    ok = ok && MakeKey(&b, env.q, 11, 23, sp, ep2, 1e30, env.filter) && memcmp(&a, &b, sizeof a) != 0;
+    *reinterpret_cast<int*>(env.pool + 0x20) = 1024;  // node budget
+    ok = ok && MakeKey(&b, env.q, 11, 22, sp, ep, 1e30, env.filter) && memcmp(&a, &b, sizeof a) != 0;
+    *reinterpret_cast<int*>(env.pool + 0x20) = 2048;
+    env.q[0x78] = 0;  // require bit
+    ok = ok && MakeKey(&b, env.q, 11, 22, sp, ep, 1e30, env.filter) && memcmp(&a, &b, sizeof a) != 0;
+    env.q[0x78] = 1;
     // the helpers' wrapped vtable keys as the stock one
-    v = g_ourVtbl;
-    memcpy(lf, &v, 8);
-    ok = ok && MakeKey(&b, q, 11, 22, sp, ep, 1e30, filter) && !memcmp(&a, &b, sizeof a);
+    const void* v = g_ourVtbl;
+    memcpy(env.lf, &v, 8);
+    ok = ok && MakeKey(&b, env.q, 11, 22, sp, ep, 1e30, env.filter) && !memcmp(&a, &b, sizeof a);
     // a filter of another class is never keyed (isVirtual set or not)
-    filter[kFilterVirtual] = 1;
-    ok = ok && MakeKey(&b, q, 11, 22, sp, ep, 1e30, filter);
-    const void* const other = fakeVt;
-    memcpy(filter, &other, 8);
-    ok = ok && !MakeKey(&b, q, 11, 22, sp, ep, 1e30, filter);
-    memcpy(filter, &rq, 8);
-    g_lfVtbl = savedVt;
-    g_rqfVtbl = savedRqf;
+    env.filter[kFilterVirtual] = 1;
+    ok = ok && MakeKey(&b, env.q, 11, 22, sp, ep, 1e30, env.filter);
+    const void* const other = env.fakeLfVt;
+    memcpy(env.filter, &other, 8);
+    ok = ok && !MakeKey(&b, env.q, 11, 22, sp, ep, 1e30, env.filter);
     return ok;
 }
 
@@ -2561,37 +2550,15 @@ bool RepathParallelTestHooks()
 // 4 the nav counter moved -> declined. Returns 1 when the outcome is the expected one.
 int RepathParallelTestLinkServe(int which)
 {
-    alignas(16) static uint8_t q[0xC0], pool[0x30], lf[0x20], filter[kFilterBytes];
-    memset(q, 0, sizeof q);
-    memset(pool, 0, sizeof pool);
-    memset(lf, 0, sizeof lf);
-    memset(filter, 0, sizeof filter);
-    static const void* const fakeLfVt[4] = {};
-    static const void* const fakeRqf[4] = {};
-    const void* const savedLf = g_lfVtbl, *const savedRqf = g_rqfVtbl;
+    FakeQueryEnv env;
     const LinkAllowedFn savedAllowed = g_linkAllowed;
     const DtFindFn savedFind = g_dtFind;
     const int savedMode = g_mode.load(), savedCount = g_jobCount;
     const uint32_t savedEpoch = g_batchEpoch;
-    g_lfVtbl = fakeLfVt;
-    g_rqfVtbl = fakeRqf;
     g_linkAllowed = &FakeLinkState;
     g_dtFind = &FakeStockFind;
     g_mode = 1;
-    // the game thread's query: nav, its link filter {vtable, NavSys, owner, cached owner}, node pool and budget
-    const void* nav = q;
-    const void* lfp = lf;
-    const void* pp = pool;
-    memcpy(q, &nav, 8);
-    memcpy(q + 8, &lfp, 8);
-    memcpy(q + 0x88, &pp, 8);
-    const void* lv = fakeLfVt;
-    memcpy(lf, &lv, 8);
-    *reinterpret_cast<int*>(pool + 0x20) = 2048;
-    const void* rv = fakeRqf;
-    memcpy(filter, &rv, 8);
     const double sp[3] = {1, 2, 3}, ep[3] = {4, 5, 6};
-    // the precomputed search: same key, asked links 1 (allowed) and 2 (not allowed); link 3 exists but it never asked it
     for (int i = 0; i < 8; ++i) g_fakeLinkState[i] = false;
     g_fakeLinkState[1] = true;
     g_fakeLinkState[3] = true;
@@ -2600,8 +2567,7 @@ int RepathParallelTestLinkServe(int which)
     j.valid = j.searched = true;
     j.used = false;
     j.status = 0x40000000u;
-    j.size = 1;
-    j.cap = 1;
+    j.size = j.cap = 1;
     j.data = resultItems;
     j.queryNodes = 17;
     LinkRecClear(&j.links);
@@ -2609,21 +2575,20 @@ int RepathParallelTestLinkServe(int which)
         LinkRecAdd(&j.links, 1, true);
         LinkRecAdd(&j.links, 2, false);
     }
-    bool ok = MakeKey(&j.key, q, 11, 22, sp, ep, 1e30, filter);
+    bool ok = MakeKey(&j.key, env.q, 11, 22, sp, ep, 1e30, env.filter);
     g_jobCount = 1;
     g_batchEpoch = g_navEpoch.load();
-    // between precompute and serve
     if (which == 1) g_fakeLinkState[2] = true;
     if (which == 2 || which == 3) g_fakeLinkState[3] = false;
     if (which == 4) g_navEpoch.fetch_add(1);
     uint8_t result[16] = {};
     const int served0 = g_par.served.load(), changed0 = g_par.linkChanged.load();
     t_batch = true;
-    const uint32_t st = DtFindHook(q, 11, 22, sp, ep, 1e30, filter, result, nullptr);
+    const uint32_t st = DtFindHook(env.q, 11, 22, sp, ep, 1e30, env.filter, result, nullptr);
     t_batch = false;
     uint8_t* got = nullptr;
     memcpy(&got, result, 8);
-    const bool served = st == 0x40000000u && got == resultItems && Rd<int>(result, 8) == 1 && Rd<int>(q, 0x98) == 17 &&
+    const bool served = st == 0x40000000u && got == resultItems && Rd<int>(result, 8) == 1 && Rd<int>(env.q, 0x98) == 17 &&
                         g_par.served.load() == served0 + 1;
     const bool declined = st == kFakeStockStatus && got == nullptr && g_par.served.load() == served0;
     switch (which) {
@@ -2637,8 +2602,6 @@ int RepathParallelTestLinkServe(int which)
     g_mode = savedMode;
     g_dtFind = savedFind;
     g_linkAllowed = savedAllowed;
-    g_lfVtbl = savedLf;
-    g_rqfVtbl = savedRqf;
     return ok ? 1 : 0;
 }
 
@@ -2688,42 +2651,21 @@ bool RepathEarlyTestCopies()
     other.stop.store(0);
     g_passVirtual = savedPass;
     // keys: the early link filter / filter copy against the stock ones
-    alignas(16) static uint8_t q[0xC0], pool[0x30], lf[0x20], filter[kFilterBytes], copy[kFilterBytes];
-    memset(q, 0, sizeof q);
-    memset(pool, 0, sizeof pool);
-    memset(lf, 0, sizeof lf);
-    memset(filter, 0, sizeof filter);
-    static const void* const fakeLfVt[4] = {};
-    static const void* const fakeRqf[4] = {};
-    const void* const savedLf = g_lfVtbl, *const savedRqf = g_rqfVtbl;
-    g_lfVtbl = fakeLfVt;
-    g_rqfVtbl = fakeRqf;
-    const void* nav = q;
-    const void* lfp = lf;
-    const void* pp = pool;
-    memcpy(q, &nav, 8);
-    memcpy(q + 8, &lfp, 8);
-    memcpy(q + 0x88, &pp, 8);
-    *reinterpret_cast<int*>(pool + 0x20) = 2048;
-    const void* rv = fakeRqf;
-    memcpy(filter, &rv, 8);
-    filter[0x30] = 3;
-    filter[kFilterVirtual] = 1;
+    FakeQueryEnv env;
+    alignas(16) uint8_t copy[kFilterBytes]{};
+    env.filter[0x30] = 3;
+    env.filter[kFilterVirtual] = 1;
     const double sp[3] = {1, 2, 3}, ep[3] = {4, 5, 6};
-    const void* lv = fakeLfVt;
-    memcpy(lf, &lv, 8);
     Key a, b;
-    ok = ok && MakeKey(&a, q, 11, 22, sp, ep, 1e30, filter);
-    memcpy(copy, filter, kFilterBytes);
+    ok = ok && MakeKey(&a, env.q, 11, 22, sp, ep, 1e30, env.filter);
+    memcpy(copy, env.filter, kFilterBytes);
     const void* ev = g_earlyFVt;
     memcpy(copy, &ev, 8);
-    lv = g_earlyLVt;
-    memcpy(lf, &lv, 8);
-    ok = ok && MakeKey(&b, q, 11, 22, sp, ep, 1e30, copy, filter) && !memcmp(&a, &b, sizeof a);
+    const void* lv = g_earlyLVt;
+    memcpy(env.lf, &lv, 8);
+    ok = ok && MakeKey(&b, env.q, 11, 22, sp, ep, 1e30, copy, env.filter) && !memcmp(&a, &b, sizeof a);
     copy[0x30] = 4;  // a filter byte differs: another key
-    ok = ok && MakeKey(&b, q, 11, 22, sp, ep, 1e30, copy, filter) && memcmp(&a, &b, sizeof a) != 0;
-    g_lfVtbl = savedLf;
-    g_rqfVtbl = savedRqf;
+    ok = ok && MakeKey(&b, env.q, 11, 22, sp, ep, 1e30, copy, env.filter) && memcmp(&a, &b, sizeof a) != 0;
     return ok;
 }
 
@@ -2732,33 +2674,13 @@ bool RepathEarlyTestCopies()
 // (not searched) -> declined; 4 the TickActor was not offered the early batch -> declined. 1 = the expected outcome.
 int RepathEarlyTestServe(int which)
 {
-    alignas(16) static uint8_t q[0xC0], pool[0x30], lf[0x20], filter[kFilterBytes];
-    memset(q, 0, sizeof q);
-    memset(pool, 0, sizeof pool);
-    memset(lf, 0, sizeof lf);
-    memset(filter, 0, sizeof filter);
-    static const void* const fakeLfVt[4] = {};
-    static const void* const fakeRqf[4] = {};
-    const void* const savedLf = g_lfVtbl, *const savedRqf = g_rqfVtbl;
+    FakeQueryEnv env;
     const DtFindFn savedFind = g_dtFind;
     const int savedMode = g_mode.load(), savedJobs = g_jobCount, savedEarly = g_earlyCount;
     const uint32_t savedEpoch = g_earlyEpoch;
-    g_lfVtbl = fakeLfVt;
-    g_rqfVtbl = fakeRqf;
     g_dtFind = &FakeStockFind;
     g_mode = 1;
     g_jobCount = 0;
-    const void* nav = q;
-    const void* lfp = lf;
-    const void* pp = pool;
-    memcpy(q, &nav, 8);
-    memcpy(q + 8, &lfp, 8);
-    memcpy(q + 0x88, &pp, 8);
-    const void* lv = fakeLfVt;
-    memcpy(lf, &lv, 8);
-    *reinterpret_cast<int*>(pool + 0x20) = 2048;
-    const void* rv = fakeRqf;
-    memcpy(filter, &rv, 8);
     const double sp[3] = {1, 2, 3}, ep[3] = {4, 5, 6}, ep2[3] = {4, 5, 7};
     static uint8_t resultItems[48] = {};
     Job& j = g_early[0];
@@ -2770,7 +2692,7 @@ int RepathEarlyTestServe(int which)
     j.data = resultItems;
     j.queryNodes = 23;
     LinkRecClear(&j.links);
-    bool ok = MakeKey(&j.key, q, 11, 22, sp, ep, 1e30, filter);
+    bool ok = MakeKey(&j.key, env.q, 11, 22, sp, ep, 1e30, env.filter);
     g_earlyCount = 1;
     g_earlyEpoch = g_navEpoch.load();
     if (which == 1) g_navEpoch.fetch_add(1);
@@ -2778,12 +2700,12 @@ int RepathEarlyTestServe(int which)
     const int served0 = g_par.served.load(), early0 = g_par.eServed.load();
     g_earlyServe = which != 4;
     t_batch = true;
-    const uint32_t st = DtFindHook(q, 11, 22, sp, which == 2 ? ep2 : ep, 1e30, filter, result, nullptr);
+    const uint32_t st = DtFindHook(env.q, 11, 22, sp, which == 2 ? ep2 : ep, 1e30, env.filter, result, nullptr);
     t_batch = false;
     g_earlyServe = false;
     uint8_t* got = nullptr;
     memcpy(&got, result, 8);
-    const bool served = st == 0x40000000u && got == resultItems && Rd<int>(result, 8) == 1 && Rd<int>(q, 0x98) == 23 &&
+    const bool served = st == 0x40000000u && got == resultItems && Rd<int>(result, 8) == 1 && Rd<int>(env.q, 0x98) == 23 &&
                         g_par.served.load() == served0 + 1 && g_par.eServed.load() == early0 + 1;
     const bool declined = st == kFakeStockStatus && got == nullptr && g_par.served.load() == served0 && g_par.eServed.load() == early0;
     ok = ok && (which == 0 ? served : declined);
@@ -2794,8 +2716,6 @@ int RepathEarlyTestServe(int which)
     g_jobCount = savedJobs;
     g_mode = savedMode;
     g_dtFind = savedFind;
-    g_lfVtbl = savedLf;
-    g_rqfVtbl = savedRqf;
     return ok ? 1 : 0;
 }
 
@@ -3055,28 +2975,8 @@ int RepathDeferTestDiscover(const GameModule& game, uint32_t* rva, const char** 
 // 3 another start poly (points the same) -> not; 4 a filter byte differs -> not; 5 identical -> near, moved 0. 1 = as expected.
 int RepathDeferTestKey(int which)
 {
-    alignas(16) static uint8_t q[0xC0], pool[0x30], lf[0x20], filter[kFilterBytes];
-    memset(q, 0, sizeof q);
-    memset(pool, 0, sizeof pool);
-    memset(lf, 0, sizeof lf);
-    memset(filter, 0, sizeof filter);
-    static const void* const fakeLfVt[4] = {};
-    static const void* const fakeRqf[4] = {};
-    const void* const savedLf = g_lfVtbl, *const savedRqf = g_rqfVtbl;
-    g_lfVtbl = fakeLfVt;
-    g_rqfVtbl = fakeRqf;
-    const void* nav = q;
-    const void* lfp = lf;
-    const void* pp = pool;
-    memcpy(q, &nav, 8);
-    memcpy(q + 8, &lfp, 8);
-    memcpy(q + 0x88, &pp, 8);
-    const void* lv = fakeLfVt;
-    memcpy(lf, &lv, 8);
-    *reinterpret_cast<int*>(pool + 0x20) = 2048;
-    const void* rv = fakeRqf;
-    memcpy(filter, &rv, 8);
-    filter[0x40] = 5;
+    FakeQueryEnv env;
+    env.filter[0x40] = 5;
     const double sp[3] = {100, 200, 30}, ep[3] = {9000, 4000, 50};
     double sp2[3] = {100, 200, 30}, ep2[3] = {9000, 4000, 50};
     uint64_t s2 = 11;
@@ -3085,13 +2985,11 @@ int RepathDeferTestKey(int which)
     if (which == 2) ep2[2] += 40;
     if (which == 3) s2 = 12;
     Key a, b;
-    bool ok = MakeKey(&a, q, 11, 22, sp, ep, 1e30, filter);
-    if (which == 4) filter[0x40] = 6;
-    ok = ok && MakeKey(&b, q, s2, 22, sp2, ep2, 1e30, filter);
+    bool ok = MakeKey(&a, env.q, 11, 22, sp, ep, 1e30, env.filter);
+    if (which == 4) env.filter[0x40] = 6;
+    ok = ok && MakeKey(&b, env.q, s2, 22, sp2, ep2, 1e30, env.filter);
     double moved = -1;
     const bool isNear = KeyNear(a, b, 50, &moved);
-    g_lfVtbl = savedLf;
-    g_rqfVtbl = savedRqf;
     if (!ok) return 0;
     switch (which) {
     case 0: return isNear && std::fabs(moved - 30) < 1e-9 ? 1 : 0;
@@ -3431,12 +3329,6 @@ int RepathDeferTestBurst(int which)
 {
     const bool savedInst = g_deferInstalled;
     const int savedGrace = g_deferGraceUs.load(), savedMin = g_min.load();
-    const double savedQpc = g_qpcMs;
-    if (g_qpcMs == 0) {  // set at install; the grace needs the clock
-        LARGE_INTEGER fq;
-        QueryPerformanceFrequency(&fq);
-        g_qpcMs = 1000.0 / static_cast<double>(fq.QuadPart);
-    }
     g_deferInstalled = true;
     g_deferGraceUs = 500;
     g_min = 2;
@@ -3531,7 +3423,6 @@ int RepathDeferTestBurst(int which)
     SetFakeQueue(0, 4, g_fakeElems[0]);
     g_deferGraceUs = savedGrace;
     g_min = savedMin;
-    g_qpcMs = savedQpc;
     g_deferInstalled = savedInst;
     return ok ? 1 : 0;
 }
@@ -3635,5 +3526,6 @@ int RepathDeferTestBeside()
     g_deferInstalled = savedInst;
     return ok ? 1 : 0;
 }
+#endif  // OPF_SELFTEST
 
 }  // namespace opf

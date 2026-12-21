@@ -1,120 +1,57 @@
-// FarPawnMoveHalfRate / FarPawnMoveHz / FarHorseMove (lab farmove + fartick 2026-11-01, played by the maintainer since; public since
-// 1.3.0, worker port130j 2026-11-08 after review rev130e; [Fixes] FarPawnMoveHalfRate, default 1; FarPawnMoveHz, default 30;
-// FarHorseMove, default 2 (user 2026-11-08: on by default at 30 Hz, switchable off). Installed at start-up when either key is
-// not 0 (version.dll route; needs NpcCreationPacing for the player's position), then live.
-//
-// NOT identical: far calm NPCs and horses move in small steps. The character movement tick of a calm pawn at least 100 m
-// from the player (FarPawnMoveMinDistance, UE units, not in the shipped ini) runs at FarPawnMoveHz (30 = every second frame
-// at 60 fps) with the skipped frames' time steps summed into the next tick: what every pawn gets on a PC running at that
-// frame rate. Positions and arrivals of those pawns are quantised to the 30 Hz step; nothing else about them changes.
-// 1 = calm far pawns at walking speed or slower (horizontal speed <= 300 units/s), 2 = at any speed; 0 = off.
-// FarHorseMove: 0 off, 1 far riderless horses, 2 also far horses with an NPC rider sitting on them (walking pace unless
-// FarPawnMoveHalfRate=2).
-//
-// Calm = the pawn's AI procedure (Altar's GetCurrentProcedureType, called as the game calls it: the controller's class is
-// checked) is TRAVEL 1, WANDER 2, SLEEP 5, EAT 6, WAIT 14 or DO_NOTHING 26 (enum values from the exe's UEnum table, rev130e).
-// Follow, escort, combat, dialogue, flee, pursue, accompany, mount procedures etc. tick every frame; so do swimming pawns
-// (MovementMode MOVE_Swimming), attached pawns (a mounted rider), a horse whose rider is not on it (mounting, dismounting)
-// or whose rider or own controller is not calm, and pawns without an AI controller (the player).
-//
-// Root motion (rev130e F-M1): a pawn playing root motion (ACharacter::IsPlayingRootMotion, the game's own function, found
-// as the call in CMC TickComponent) is never throttled and ticks with its own frame's time only: on a skipped frame the
-// mesh's own tick advances the pose (it runs after the movement tick by prerequisite, and the movement tick did not tick
-// the pose that frame), so a tick with the summed step would advance a montage twice (1.5x speed and root-motion distance
-// at 30 Hz / 60 fps). Carried time is kept for the first tick after the root motion ends (it is movement time).
-// Input (rev130e F-S1): inputs added on skipped frames (APawn::ControlInputVector, path following's acceleration) sum up
-// until the movement tick consumes them; before a tick that follows k-1 skipped frames the sum is divided by k, so the
-// tick sees the frames' mean input: the velocity integral (mean x summed step) equals the per-frame one.
-// Cadence: a qualifying pawn ticks once its carried time reaches the period minus half a frame (30 Hz at 60 fps = exactly
-// every second frame; 45-60 fps every second frame, steps 34-44 ms; below 45 fps every frame; 90 fps every third). A pawn
-// that starts qualifying gets its first tick at a phase from its address (F-S2: compared without the half frame, so pawns
-// that start in the same frame split 50/50 over the two frames at 30 Hz / 60 fps). FarPawnMoveMaxStepMs (400 = UE's
-// MaxSimulationIterations 8 x MaxSimulationTimeStep 50 ms; not in the shipped ini) bounds every carried step. A pawn that
-// stops qualifying ticks at once with all carried time added. An entry stays the same component while its CharacterOwner
-// matches; carried time is never dropped for time (F-S5): a long pause keeps it (a slot of a component unseen for 60 s
-// may be reused; one unseen for 10 s only when it carries nothing).
-// Not changed by the cadence (F-S6, named in docs): forces a pawn applies per movement tick (standing on / pushing a
-// simulated physics object: ApplyDownwardForce / ApplyRepulsionForce) are applied on half the frames at 30 Hz, so a far
-// calm pawn pushes such an object with about half the impulse; RVO avoidance (unused by Altar's NPCs as far as seen)
-// would update at 30 Hz.
-//
-// How: VPairedPawnMovementComponent's own vtable and VHorseMovementComponent's (found from their constructors: the
-// paired constructor by pattern, the horse constructor as the one of four pattern hits that calls it) have slot 127 =
-// UCharacterMovementComponent::TickComponent (pattern, checked in both); that slot is redirected in both vtables. Field
-// offsets are pinned by the game's code (CMC TickComponent's reads of CharacterOwner / Mesh / UpdatedComponent; the
-// vtable's IsSwimming = MovementMode and MOVE_Swimming; UpdateComponentVelocity = Velocity; GetCurrentProcedureType =
-// Controller and the procedure byte; AttachParent = USceneComponent's execGetAttachParent, the one native thunk of that
-// name, reached through its {name, thunk} table entry) or by the exe's generated property tables (Rider,
-// ControlInputVector, RootComponent; NpcCreationPacing's pattern-found actor location). Any mismatch: not installed,
-// one log line (horses alone: the horse part only). rev130m FP-S1: AttachParent used to be pinned by the property
-// tables alone, where three declarations have that name (0xC8, 0x0, 0x98) and any one at 0xC8 passed.
+// FarPawnMoveHalfRate / FarPawnMoveHz / FarHorseMove ([Fixes] FarPawnMoveHalfRate=1, FarPawnMoveHz=30, FarHorseMove=2):
+// Runs far (>100 m), calm, non-swimming, non-root-motion NPC and horse CharacterMovementComponent ticks on a hitch-immune
+// load-balanced K-slot cadence (default 30 Hz), accumulating skipped dt and averaging accumulated ControlInputVector.
 #include "common.h"
+#include "npc_common.h"
+#include "pattern.h"
 #include "rollback_safe.h"
+#include "util.h"
 
 #include <algorithm>
 #include <atomic>
 #include <cmath>
-#include <cstdio>
 #include <cstring>
 #include <vector>
 
 namespace opf {
 namespace {
 
-// VPairedPawnMovementComponent's constructor (exe+0x47EF250 on 19115871): vtable store = lea rax,[vtable] at +0x29.
 constexpr char kPairedCtor[] = "48 89 5C 24 08 48 89 74 24 10 57 48 83 EC 20 48 8B F9 E8 ?? ?? ?? ?? 33 F6 66 C7 87 ?? ?? ?? ?? 01 00 "
                                "C6 87 ?? ?? ?? ?? 01 48 8D 05 ?? ?? ?? ?? 48 89 07";
 constexpr size_t kPairedVtLea = 0x29;
-// VHorseMovementComponent's constructor (exe+0x47EDFF0): calls the paired one at +0x14, vtable lea at +0x19 (4 hits; the
-// one calling the paired constructor is it).
 constexpr char kHorseCtor[] = "40 53 48 83 EC 20 48 8B D9 E8 ?? ?? ?? ?? 48 8B D0 48 8B CB E8 ?? ?? ?? ?? 48 8D 05 ?? ?? ?? ?? "
                               "C6 83 ?? ?? ?? ?? 00 48 89 03";
 constexpr size_t kHorseCtorCall = 0x14, kHorseVtLea = 0x19;
-// UCharacterMovementComponent::TickComponent (exe+0x3004340), slot 127 of both vtables.
 constexpr char kTick[] = "4C 8B DC 55 56 49 8D 6B C8 48 81 EC 28 01 00 00 48 8B 05 ?? ?? ?? ?? 48 33 C4 48 89 45 E0 48 8B 81 A8 00 00 00";
 constexpr int kSlot = 127;
-// In TickComponent's async-tick branch: CharacterOwner (+0x180) -> Mesh (+0x320) -> ShouldTickPose, then
-// CharacterOwner->IsPlayingRootMotion() (call at +0x29).
 constexpr char kTickRootMotion[] = "48 8B 83 80 01 00 00 48 8B B8 20 03 00 00 48 8B CF 48 8B 07 FF 90 ?? ?? ?? ?? 84 C0 0F 84 ?? ?? ?? ?? "
                                    "48 8B 8B 80 01 00 00 E8";
 constexpr size_t kTickRootMotionCall = 0x29;
-// ACharacter::IsPlayingRootMotion: Mesh (+0x320) ? Mesh->IsPlayingRootMotion() : false.
 constexpr char kIsRootMotion[] = "48 8B 89 20 03 00 00 48 85 C9 74 ?? 48 8B 01 48 FF A0 ?? ?? ?? ?? 32 C0 C3";
-// In TickComponent: UpdatedComponent (+0xB8)->IsSimulatingPhysics(), then CharacterOwner (+0x180).
 constexpr char kTickUpdated[] = "48 8B 8B B8 00 00 00 49 8B D4 4C 89 64 24 20 48 8B 01 FF 90 ?? ?? ?? ?? 48 8B 8B 80 01 00 00";
-constexpr size_t kTickBodySpan = 0x800;  // both must lie in TickComponent
-// The CMC vtable's IsSwimming: MovementMode (+0x221) == MOVE_Swimming (4) && UpdatedComponent (+0xB8).
+constexpr size_t kTickBodySpan = 0x800;
 constexpr char kIsSwimming[] = "80 B9 21 02 00 00 04 75 0D 48 83 B9 B8 00 00 00 00 74 03 B0 01 C3 32 C0";
-// The CMC vtable's UpdateComponentVelocity: UpdatedComponent (+0xB8)->ComponentVelocity = Velocity (+0xD0).
 constexpr char kUpdateVelocity[] = "48 8B 81 B8 00 00 00 48 85 C0 74 1E 0F 10 89 D0 00 00 00 F2 0F 10 81 E0 00 00 00 0F 11 88 ?? ?? ?? ?? "
                                    "F2 0F 11 80 ?? ?? ?? ?? C3";
-constexpr int kVtScan = 400;  // vtable slots searched for the two getters
-// Altar's GetCurrentProcedureType(pawn) (exe+0x4856F60), from +6: Controller (+0x2D0), IsA(VPairedPawnAIController) and
-// the flags check, then the procedure byte (+0x448).
+constexpr int kVtScan = 400;
 constexpr char kGetProc[] = "48 8B 99 D0 02 00 00 48 85 DB 74 ?? E8 ?? ?? ?? ?? 48 8B 4B 10 48 83 C0 30 48 63 50 08 3B 51 38 7F ?? 48 8B "
                             "49 30 48 39 04 D1 75 ?? 8B 4B 08 F7 C1 00 00 00 60 75 ?? 0F B6 83 48 04 00 00";
 constexpr size_t kGetProcBody = 6;
 constexpr uint8_t kGetProcPrologue[] = {0x40, 0x53, 0x48, 0x83, 0xEC, 0x20};
-// USceneComponent's execGetAttachParent (exe+0x2D90D00): P_FINISH (Stack.Code += !!Stack.Code), then
-// *(USceneComponent**)Result = Context->AttachParent: mov rax,[rcx+0C8h]; mov [r8],rax; ret. Its disp32 (at +0x18) is
-// the offset the fix reads.
 constexpr char kExecGetAttachParent[] = "48 8B 42 20 45 33 C9 48 85 C0 41 0F 95 C1 4C 03 C8 4C 89 4A 20 48 8B 81 ?? ?? ?? ?? 49 89 00 C3";
 constexpr size_t kExecAttachDisp = 0x18;
 
-constexpr uint32_t kOwner = 0x180, kUpdated = 0xB8, kVelocity = 0xD0, kMoveMode = 0x221, kController = 0x2D0, kMesh = 0x320;
+constexpr uint32_t kOwner = 0x180, kUpdated = 0xB8, kVelocity = 0xD0, kMoveMode = 0x221, kController = 0x2D0;
 constexpr uint32_t kAttachParent = 0xC8, kRider = 0xE30, kInput = 0x2E8;
 constexpr uint8_t kMoveSwimming = 4;
 constexpr uint64_t kCalmMask = (1ull << 1) | (1ull << 2) | (1ull << 5) | (1ull << 6) | (1ull << 14) | (1ull << 26);
-constexpr double kRiderOnHorse = 300.0;  // an NPC rider within 3 m of its horse sits on it
+constexpr double kRiderOnHorse = 300.0;
 
 using TickFn = void (*)(void*, float, int, void*);
 using ProcFn = uint8_t (*)(const void* pawn);
 using BoolFn = bool (*)(const void* character);
 
-struct Offsets {
-    uint32_t root = 0, location = 0;  // NpcCreationPacing's (pattern-found): AActor::RootComponent, the component location
-};
-Offsets g_off;
+struct Offsets { uint32_t root = 0, location = 0; } g_off;
 void* g_orig = nullptr;
 void* g_origHorse = nullptr;
 ProcFn g_proc = nullptr;
@@ -123,7 +60,7 @@ bool g_installed = false, g_horseInstalled = false;
 std::atomic<int> g_mode{0}, g_hz{30}, g_horseMode{0};
 double g_minDist = 10000.0;
 float g_maxStep = 0.4f;
-bool (*g_playerPos)(double*, double*, double*) = &NpcPacingPlayerPos;  // self-test: a fake
+bool (*g_playerPos)(double*, double*, double*) = &NpcPacingPlayerPos;
 
 std::atomic<uint64_t> g_calls{0}, g_qualified{0}, g_skipped{0}, g_overMax{0}, g_rootKept{0}, g_inputs{0};
 std::atomic<uint64_t> g_hCalls{0}, g_hQualified{0}, g_hSkipped{0}, g_hRidden{0}, g_swimKept{0};
@@ -132,34 +69,27 @@ struct Entry {
     void* comp;
     const void* owner;
     FarPawnStep s;
-    int64_t lastQpc;
+    uint64_t lastQpc;
     uint64_t lastFrame;
-    uint32_t emaUs;  // smoothed single-tick cost (us) for load-balanced slot assignment
+    uint32_t emaUs;
     uint8_t slot;
     uint8_t slotK;
 };
-constexpr int kEntries = 2048;
+constexpr int kEntries = 2048, kMaxSlots = 8, kDtWindow = 15;
 Entry g_tab[kEntries] = {};
-int64_t g_qpcFreq = 1;
 
-// Hitch-immune K-slot cadence state (game thread only):
-// Prevents single hitch frames (dt >= period / 1.5) from collapsing every far pawn's accumulator into the same
-// phase, and balances slots by actual measured EMA tick cost (us) rather than raw pawn count so walking pawns
-// and sleeping pawns equalize across frames.
-constexpr int kMaxSlots = 8;
-constexpr int kDtWindow = 15;
-uint64_t g_lastFrameStartUs = 0;
-uint64_t g_gtFrame = 0;
-float g_dtRing[kDtWindow] = {};
-int g_dtCount = 0;
-int g_dtPos = 0;
-float g_medianDt = 1.f / 60.f;
-int g_curK = 1;
-uint32_t g_slotEmaUs[kMaxSlots] = {};      // smoothed per-frame us cost of each slot
-uint32_t g_frameSlotUs = 0;                // accumulated us spent in the current frame's active slot
+uint64_t g_lastFrameStartUs = 0, g_gtFrame = 0;
+float g_dtRing[kDtWindow] = {}, g_medianDt = 1.f / 60.f;
+int g_dtCount = 0, g_dtPos = 0, g_curK = 1, g_rebalancedThisFrame = 0;
+uint32_t g_slotEmaUs[kMaxSlots] = {}, g_frameSlotUs = 0;
 uint8_t g_activeSlot = 0;
 bool g_activeSlotValid = false;
-int g_rebalancedThisFrame = 0;
+
+template <class T>
+T Field(const void* p, uint32_t off)
+{
+    return util::ReadUnaligned<T>(static_cast<const uint8_t*>(p) + off);
+}
 
 void AdvanceSlotFrame(float dt, float period, uint64_t startUs, bool forceAdvance)
 {
@@ -191,12 +121,10 @@ void AdvanceSlotFrame(float dt, float period, uint64_t startUs, bool forceAdvanc
         if (g_dtCount <= 3) {
             nextK = std::clamp(static_cast<int>(std::floor(ratio + 0.5f)), 1, kMaxSlots);
         } else {
-            // Hysteresis band (+/-0.60) keeps K rock-steady near 45 / 75 FPS boundaries.
             while (nextK < kMaxSlots && ratio >= static_cast<float>(nextK) + 0.60f) ++nextK;
             while (nextK > 1 && ratio <= static_cast<float>(nextK) - 0.60f) --nextK;
         }
     }
-
     if (nextK != g_curK) {
         g_curK = nextK;
         memset(g_slotEmaUs, 0, sizeof g_slotEmaUs);
@@ -210,48 +138,37 @@ uint8_t PickLightestSlot(int k, uint32_t estUs)
 {
     int best = 0;
     uint32_t bestLoad = g_slotEmaUs[0];
-    for (int s = 1; s < k; ++s) {
-        if (g_slotEmaUs[s] < bestLoad) {
-            bestLoad = g_slotEmaUs[s];
-            best = s;
-        }
-    }
+    for (int s = 1; s < k; ++s)
+        if (g_slotEmaUs[s] < bestLoad) { bestLoad = g_slotEmaUs[s]; best = s; }
     g_slotEmaUs[best] += estUs ? estUs : 25u;
     return static_cast<uint8_t>(best);
 }
 
-float Phase(const void* comp)  // 0..1 from the address: spreads the first ticks of new entries over one period
+float Phase(const void* comp)
 {
     const uint64_t h = (reinterpret_cast<uintptr_t>(comp) >> 4) * 0x9E3779B97F4A7C15ull;
     return static_cast<float>((h >> 40) & 0xFFFF) / 65536.f;
 }
 
-// Game thread only (the caller checked NpcPacingPlayerPos, which answers only there).
-Entry* Find(void* comp, const void* owner, int64_t now)
+Entry* Find(void* comp, const void* owner, uint64_t now)
 {
     const uint64_t h = (reinterpret_cast<uintptr_t>(comp) >> 4) * 0x9E3779B97F4A7C15ull;
     const int start = static_cast<int>(h >> 53) & (kEntries - 1);
+    const uint64_t freq = util::QpcFreq();
     Entry* free = nullptr;
     for (int i = 0; i < 16; ++i) {
         Entry& e = g_tab[(start + i) & (kEntries - 1)];
         if (e.comp == comp) {
-            if (e.owner != owner) { e.owner = owner; e.s = FarPawnStep{}; e.lastFrame = 0; e.emaUs = 0; e.slot = 0xFF; e.slotK = 0; }  // the address now holds another component
+            if (e.owner != owner) { e.owner = owner; e.s = FarPawnStep{}; e.lastFrame = 0; e.emaUs = 0; e.slot = 0xFF; e.slotK = 0; }
             return &e;
         }
         if (!free) {
-            const int64_t idle = now - e.lastQpc;
-            if (!e.comp || (idle > 10 * g_qpcFreq && e.s.acc == 0.f) || idle > 60 * g_qpcFreq) free = &e;
+            const uint64_t idle = now >= e.lastQpc ? (now - e.lastQpc) : 0;
+            if (!e.comp || (idle > 10 * freq && e.s.acc == 0.f) || idle > 60 * freq) free = &e;
         }
     }
     if (!free) return nullptr;
-    free->comp = comp;
-    free->owner = owner;
-    free->s = FarPawnStep{};
-    free->lastQpc = now;
-    free->lastFrame = 0;
-    free->emaUs = 0;
-    free->slot = 0xFF;
-    free->slotK = 0;
+    *free = {comp, owner, FarPawnStep{}, now, 0, 0, 0xFF, 0};
     return free;
 }
 
@@ -265,26 +182,15 @@ double Dist2(const double* a, double x, double y, double z)
     return dx * dx + dy * dy + dz * dz;
 }
 
-template <class T>
-T Field(const void* p, uint32_t off)
-{
-    T v;
-    memcpy(&v, static_cast<const uint8_t*>(p) + off, sizeof v);
-    return v;
-}
-
-// Horses: with a rider only at FarHorseMove 2 and only an NPC rider sitting on it (within 3 m) whose procedure is calm (the
-// player's own horse is near him, so never here); the horse's own controller, if any, calm too; no controller and no rider:
-// not throttled.
 bool HorseQualifies(const uint8_t* horse, const double* hl, int hmode)
 {
-    const uint8_t* rider = Field<const uint8_t*>(horse, kRider);
+    const auto* rider = Field<const uint8_t*>(horse, kRider);
     if (rider) {
         if (hmode < 2) return false;
-        const uint8_t* rroot = Field<const uint8_t*>(rider, g_off.root);
+        const auto* rroot = Field<const uint8_t*>(rider, g_off.root);
         if (!rroot) return false;
-        const double* rl = reinterpret_cast<const double*>(rroot + g_off.location);
-        if (Dist2(rl, hl[0], hl[1], hl[2]) > kRiderOnHorse * kRiderOnHorse) return false;  // mounting / dismounting
+        const auto* rl = reinterpret_cast<const double*>(rroot + g_off.location);
+        if (Dist2(rl, hl[0], hl[1], hl[2]) > kRiderOnHorse * kRiderOnHorse) return false;
         if (!Calm(Procedure(rider))) return false;
     }
     if (Field<const void*>(horse, kController)) {
@@ -301,47 +207,40 @@ enum Verdict { kNo, kYes, kRootMotion };
 Verdict Qualifies(const uint8_t* c, int mode, double px, double py, double pz, bool horseComp, bool carrying)
 {
     __try {
-        const uint8_t* pawn = Field<const uint8_t*>(c, kOwner);
-        const uint8_t* upd = Field<const uint8_t*>(c, kUpdated);
+        const auto* pawn = Field<const uint8_t*>(c, kOwner);
+        const auto* upd = Field<const uint8_t*>(c, kUpdated);
         if (!pawn || !upd) return kNo;
-        // A pawn carrying time from skipped frames asks about root motion first: it then keeps the time (see the top).
         if (carrying && g_rootMotion(pawn)) return kRootMotion;
         if (c[kMoveMode] == kMoveSwimming) { g_swimKept.fetch_add(1, std::memory_order_relaxed); return kNo; }
-        const double* l = reinterpret_cast<const double*>(upd + g_off.location);
+        const auto* l = reinterpret_cast<const double*>(upd + g_off.location);
         if (Dist2(l, px, py, pz) < g_minDist * g_minDist) return kNo;
         if (horseComp) {
             const int hmode = g_horseMode.load(std::memory_order_relaxed);
             if (hmode == 0 || !HorseQualifies(pawn, l, hmode)) return kNo;
         } else {
-            if (Field<const void*>(upd, kAttachParent)) return kNo;  // attached (a mounted rider): every frame
+            if (Field<const void*>(upd, kAttachParent)) return kNo;
             if (!Calm(Procedure(pawn))) return kNo;
         }
-        if (mode != 2) {  // FarPawnMoveHalfRate 2 = any speed; otherwise (also for horses) walking pace or slower
-            const double* v = reinterpret_cast<const double*>(c + kVelocity);
+        if (mode != 2) {
+            const auto* v = reinterpret_cast<const double*>(c + kVelocity);
             if (v[0] * v[0] + v[1] * v[1] > 300.0 * 300.0) return kNo;
         }
         if (!carrying && g_rootMotion(pawn)) return kRootMotion;
         return kYes;
-    } __except (EXCEPTION_EXECUTE_HANDLER) {
-        return kNo;
-    }
+    } __except (EXCEPTION_EXECUTE_HANDLER) { return kNo; }
 }
 
-// Before a tick that follows k-1 skipped frames: the pawn's summed input becomes the frames' mean (see the top).
 void MeanInput(const uint8_t* comp, int k)
 {
     __try {
-        uint8_t* pawn = Field<uint8_t*>(comp, kOwner);
+        auto* pawn = Field<uint8_t*>(comp, kOwner);
         if (!pawn) return;
-        double* in = reinterpret_cast<double*>(pawn + kInput);
+        auto* in = reinterpret_cast<double*>(pawn + kInput);
         if (in[0] == 0.0 && in[1] == 0.0 && in[2] == 0.0) return;
         const double f = 1.0 / k;
-        in[0] *= f;
-        in[1] *= f;
-        in[2] *= f;
+        in[0] *= f; in[1] *= f; in[2] *= f;
         g_inputs.fetch_add(1, std::memory_order_relaxed);
-    } __except (EXCEPTION_EXECUTE_HANDLER) {
-    }
+    } __except (EXCEPTION_EXECUTE_HANDLER) {}
 }
 
 void TickCommon(void* self, float dt, int tickType, void* tf, bool horseComp)
@@ -350,16 +249,15 @@ void TickCommon(void* self, float dt, int tickType, void* tf, bool horseComp)
     (horseComp ? g_hCalls : g_calls).fetch_add(1, std::memory_order_relaxed);
     const int mode = g_mode.load(std::memory_order_relaxed);
     const bool on = horseComp ? g_horseMode.load(std::memory_order_relaxed) != 0 : mode != 0;
-    double px, py, pz;  // false off the game thread or without NpcCreationPacing's player position: stock tick
+    double px, py, pz;
     if (!g_playerPos(&px, &py, &pz)) { orig(self, dt, tickType, tf); return; }
-    LARGE_INTEGER q;
-    QueryPerformanceCounter(&q);
-    const uint8_t* c = static_cast<const uint8_t*>(self);
+    const uint64_t q = util::NowTicks();
+    const auto* c = static_cast<const uint8_t*>(self);
     const void* owner = nullptr;
-    __try { owner = Field<const void*>(c, kOwner); } __except (EXCEPTION_EXECUTE_HANDLER) { owner = nullptr; }
-    Entry* e = Find(self, owner, q.QuadPart);
+    util::SafeReadAt(c, static_cast<ptrdiff_t>(kOwner), owner);
+    Entry* e = Find(self, owner, q);
     if (!e) { orig(self, dt, tickType, tf); return; }
-    e->lastQpc = q.QuadPart;
+    e->lastQpc = q;
     double p = on ? PeriodOf(g_hz.load(std::memory_order_relaxed)) : 0.0;
     if (p > g_maxStep) p = g_maxStep;
     const float period = static_cast<float>(p);
@@ -399,7 +297,7 @@ void TickCommon(void* self, float dt, int tickType, void* tf, bool horseComp)
             e->s.n = 0;
             slottedQual = true;
         } else if (v == kRootMotion) {
-            step = dt;  // carried time stays for the first tick after root motion
+            step = dt;
             e->s.n = 0;
         } else {
             step = dt + e->s.acc;
@@ -410,18 +308,12 @@ void TickCommon(void* self, float dt, int tickType, void* tf, bool horseComp)
         (horseComp ? g_hSkipped : g_skipped).fetch_add(1, std::memory_order_relaxed);
         return;
     }
-    // Also on a root-motion tick (step = dt, carried time kept; rev130m FP-N1): the mean is one frame's share of the summed
-    // input, which is what a dt step gets in the stock game; the skipped frames' share is consumed with it (the stock game
-    // consumes each frame's input in its own tick), and root motion sets the velocity itself, so input barely acts there.
     if (frames > 1) MeanInput(c, frames);
     if (step > g_maxStep + 0.0005f && step > dt + 0.0005f) g_overMax.fetch_add(1, std::memory_order_relaxed);
     if (slottedQual) {
-        LARGE_INTEGER t0, t1;
-        QueryPerformanceCounter(&t0);
+        const uint64_t t0 = util::NowTicks();
         orig(self, step, tickType, tf);
-        QueryPerformanceCounter(&t1);
-        const uint32_t us = static_cast<uint32_t>(std::min<uint64_t>(
-            QpcToMicroseconds(static_cast<uint64_t>(t1.QuadPart - t0.QuadPart), static_cast<uint64_t>(g_qpcFreq)), 20000u));
+        const uint32_t us = static_cast<uint32_t>(std::min<double>(util::TicksToUs(util::NowTicks() - t0), 20000.0));
         e->emaUs = e->emaUs ? ((e->emaUs * 3u + us + 2u) >> 2) : us;
         g_frameSlotUs += us;
         if (e->slotK != static_cast<uint8_t>(slottedK)) {
@@ -431,9 +323,8 @@ void TickCommon(void* self, float dt, int tickType, void* tf, bool horseComp)
             const uint32_t myLoad = g_slotEmaUs[e->slot];
             int minS = 0;
             uint32_t minL = g_slotEmaUs[0];
-            for (int s = 1; s < slottedK; ++s) {
+            for (int s = 1; s < slottedK; ++s)
                 if (g_slotEmaUs[s] < minL) { minL = g_slotEmaUs[s]; minS = s; }
-            }
             if (minS != static_cast<int>(e->slot) && minL + e->emaUs + 60u < myLoad) {
                 g_slotEmaUs[e->slot] = myLoad > e->emaUs ? (myLoad - e->emaUs) : 0u;
                 g_slotEmaUs[minS] += e->emaUs;
@@ -449,8 +340,6 @@ void TickCommon(void* self, float dt, int tickType, void* tf, bool horseComp)
 void HookTick(void* self, float dt, int tickType, void* tf) { TickCommon(self, dt, tickType, tf, false); }
 void HookTickHorse(void* self, float dt, int tickType, void* tf) { TickCommon(self, dt, tickType, tf, true); }
 
-// The offsets the exe's generated property tables give a property name (FGenericPropertyParams: the name pointer first,
-// ArrayDim and Offset as uint16 at +0x30 / +0x32; one entry per class that declares the name).
 std::vector<uint32_t> ReflectedOffsets(const GameModule& game, const char* name)
 {
     std::vector<const uint8_t*> strs;
@@ -467,10 +356,8 @@ std::vector<uint32_t> ReflectedOffsets(const GameModule& game, const char* name)
         for (const uint8_t* str : strs)
             if (*s == str) {
                 const auto* params = reinterpret_cast<const uint8_t*>(s);
-                uint16_t dim, off;
-                memcpy(&dim, params + 0x30, 2);
-                memcpy(&off, params + 0x32, 2);
-                if (dim == 1) out.push_back(off);
+                if (util::ReadUnaligned<uint16_t>(params + 0x30) == 1)
+                    out.push_back(util::ReadUnaligned<uint16_t>(params + 0x32));
             }
     return out;
 }
@@ -481,8 +368,6 @@ bool Reflected(const GameModule& game, const char* name, uint32_t off)
     return std::find(offs.begin(), offs.end(), off) != offs.end();
 }
 
-// The exec thunk of the native function `name`: the code pointer after a pointer to the name string in .rdata / .data
-// (the {name, thunk} entries of the classes' native tables) whose code matches `pattern`. nullptr unless exactly one.
 uint8_t* NativeThunk(const GameModule& game, const char* name, const char* pattern)
 {
     const size_t n = strlen(name) + 1;
@@ -498,9 +383,9 @@ uint8_t* NativeThunk(const GameModule& game, const char* name, const char* patte
     int hits = 0;
     for (const Section* sec : {&game.rdata, &game.data})
         for (uint8_t* q = sec->begin; q + 16 <= sec->end; q += 8) {
-            const uint8_t* const s = *reinterpret_cast<const uint8_t* const*>(q);
+            const auto* const s = *reinterpret_cast<const uint8_t* const*>(q);
             if (std::find(strs.begin(), strs.end(), s) == strs.end()) continue;
-            uint8_t* const code = *reinterpret_cast<uint8_t* const*>(q + 8);
+            auto* const code = *reinterpret_cast<uint8_t* const*>(q + 8);
             if (!game.text.Contains(code) || !game.text.Contains(code + 32) || !MatchesAt(code, pat)) continue;
             if (code != found) ++hits;
             found = code;
@@ -508,13 +393,6 @@ uint8_t* NativeThunk(const GameModule& game, const char* name, const char* patte
     return hits == 1 ? found : nullptr;
 }
 
-uint8_t* One(const GameModule& game, const char* pattern)
-{
-    const auto hits = FindAll(game.text, ParsePattern(pattern));
-    return hits.size() == 1 ? hits[0] : nullptr;
-}
-
-// Exactly one of the vtable's first kVtScan slots holds fn.
 bool InVtable(const GameModule& game, void* const* vt, const uint8_t* fn)
 {
     int found = 0;
@@ -528,8 +406,7 @@ bool CommitFarPawnSlot(void** slot, bool liveExposed, const rollback::RollbackOp
     if (!slot) return false;
     void* const orig = *slot;
     g_orig = orig;
-    const rollback::PatchSite site = rollback::PatchSite::MakePointerWithOrig(
-        slot, orig, reinterpret_cast<void*>(&HookTick));
+    const rollback::PatchSite site = rollback::PatchSite::MakePointerWithOrig(slot, orig, reinterpret_cast<void*>(&HookTick));
     const rollback::RollbackOutcome ro = rollback::ApplyPatchTransaction(
         std::span<const rollback::PatchSite>(&site, 1), nullptr, {}, liveExposed, "farmove", ops);
     if (outOutcome) *outOutcome = ro;
@@ -547,8 +424,7 @@ bool CommitFarHorseSlot(void** slot, bool liveExposed, const rollback::RollbackO
     if (!slot) return false;
     void* const orig = *slot;
     g_origHorse = orig;
-    const rollback::PatchSite site = rollback::PatchSite::MakePointerWithOrig(
-        slot, orig, reinterpret_cast<void*>(&HookTickHorse));
+    const rollback::PatchSite site = rollback::PatchSite::MakePointerWithOrig(slot, orig, reinterpret_cast<void*>(&HookTickHorse));
     const rollback::RollbackOutcome ro = rollback::ApplyPatchTransaction(
         std::span<const rollback::PatchSite>(&site, 1), nullptr, {}, liveExposed, "farmove-horse", ops);
     if (outOutcome) *outOutcome = ro;
@@ -566,23 +442,16 @@ bool FarPawnDecide(FarPawnStep& s, float dt, float period, float maxStep, bool q
 {
     if (qualifies) {
         bool first = false;
-        if (s.thr < 0.f) {  // newly qualifying: first tick at a spread phase
-            s.thr = s.acc + period * phase;
-            first = true;
-        }
+        if (s.thr < 0.f) { s.thr = s.acc + period * phase; first = true; }
         const float have = s.acc + dt;
         const float thr = std::min(s.thr, period);
-        if (have < (first ? thr : thr - 0.5f * dt) && have + dt <= maxStep) {  // skip this frame, keep its time step
-            s.acc = have;
-            ++s.n;
-            return false;
-        }
+        if (have < (first ? thr : thr - 0.5f * dt) && have + dt <= maxStep) { s.acc = have; ++s.n; return false; }
         s.thr = period;
         *step = have;
         s.acc = 0.f;
     } else if (rootMotion) {
         s.thr = -1.f;
-        *step = dt;  // carried time stays for the first tick after the root motion
+        *step = dt;
     } else {
         s.thr = -1.f;
         *step = dt + s.acc;
@@ -596,38 +465,36 @@ bool FarPawnMoveDiscover(const GameModule& game, uint32_t rootOffset, FarPawnMov
 {
     *out = FarPawnMoveDiscovery{};
     const auto fail = [&](const char* what) { out->missing = what; return false; };
-    uint8_t* const pairedCtor = One(game, kPairedCtor);
+    uint8_t* const pairedCtor = pat::FindUnique(game.text, kPairedCtor);
     if (!pairedCtor) return fail("the paired movement component's constructor");
     out->pawnVtable = reinterpret_cast<void**>(RipTarget(pairedCtor + kPairedVtLea, 3, 7));
     if (!game.rdata.Contains(out->pawnVtable)) return fail("the paired movement component's vtable");
-    uint8_t* const tick = One(game, kTick);
+    uint8_t* const tick = pat::FindUnique(game.text, kTick);
     if (!tick || out->pawnVtable[kSlot] != tick) return fail("CMC TickComponent in slot 127");
     out->tick = tick;
-    uint8_t* const rm = One(game, kTickRootMotion);
-    uint8_t* const upd = One(game, kTickUpdated);
+    uint8_t* const rm = pat::FindUnique(game.text, kTickRootMotion);
+    uint8_t* const upd = pat::FindUnique(game.text, kTickUpdated);
     if (!rm || rm < tick || rm >= tick + kTickBodySpan || !upd || upd < tick || upd >= tick + kTickBodySpan)
         return fail("TickComponent's CharacterOwner / Mesh / UpdatedComponent reads");
-    out->isRootMotion = RipTarget(rm + kTickRootMotionCall, 1, 5);
-    if (!game.text.Contains(out->isRootMotion) || !MatchesAt(out->isRootMotion, ParsePattern(kIsRootMotion)))
+    out->isRootMotion = pat::FollowCall(rm + kTickRootMotionCall);
+    if (!out->isRootMotion || !game.text.Contains(out->isRootMotion) || !MatchesAt(out->isRootMotion, ParsePattern(kIsRootMotion)))
         return fail("ACharacter::IsPlayingRootMotion");
-    uint8_t* const swim = One(game, kIsSwimming);
-    uint8_t* const vel = One(game, kUpdateVelocity);
+    uint8_t* const swim = pat::FindUnique(game.text, kIsSwimming);
+    uint8_t* const vel = pat::FindUnique(game.text, kUpdateVelocity);
     if (!swim || !InVtable(game, out->pawnVtable, swim) || !vel || !InVtable(game, out->pawnVtable, vel))
         return fail("the vtable's IsSwimming / UpdateComponentVelocity (MovementMode, Velocity)");
-    uint8_t* const proc = One(game, kGetProc);
+    uint8_t* const proc = pat::FindUnique(game.text, kGetProc);
     if (!proc || memcmp(proc - kGetProcBody, kGetProcPrologue, sizeof kGetProcPrologue) != 0)
         return fail("GetCurrentProcedureType");
     out->getProc = proc - kGetProcBody;
     uint8_t* const getAttach = NativeThunk(game, "GetAttachParent", kExecGetAttachParent);
-    uint32_t attachOff = 0;
-    if (getAttach) memcpy(&attachOff, getAttach + kExecAttachDisp, 4);
-    if (!getAttach || attachOff != kAttachParent) return fail("USceneComponent's execGetAttachParent (AttachParent)");
+    if (!getAttach || util::ReadUnaligned<uint32_t>(getAttach + kExecAttachDisp) != kAttachParent)
+        return fail("USceneComponent's execGetAttachParent (AttachParent)");
     out->getAttachParent = getAttach;
     if (!Reflected(game, "ControlInputVector", kInput) || (rootOffset && !Reflected(game, "RootComponent", rootOffset)))
         return fail("the property tables' ControlInputVector / RootComponent");
-    // Horses (optional): the constructor that calls the paired one, its vtable's slot 127, the Rider property.
     for (uint8_t* h : FindAll(game.text, ParsePattern(kHorseCtor)))
-        if (RipTarget(h + kHorseCtorCall, 1, 5) == pairedCtor) {
+        if (pat::FollowCall(h + kHorseCtorCall) == pairedCtor) {
             if (out->horseVtable) { out->horseVtable = nullptr; break; }
             out->horseVtable = reinterpret_cast<void**>(RipTarget(h + kHorseVtLea, 3, 7));
         }
@@ -651,26 +518,20 @@ bool InstallFarPawnMove(bool beforeGameCode, int mode, int hz, int horseMode, in
         Log("[farmove] FarPawnMoveHalfRate: %s not recognised, not installed", d.missing);
         return false;
     }
-    g_off.root = pi.rootOffset;
-    g_off.location = pi.locationOffset;
+    g_off = {pi.rootOffset, pi.locationOffset};
     g_proc = reinterpret_cast<ProcFn>(d.getProc);
     g_rootMotion = reinterpret_cast<BoolFn>(d.isRootMotion);
     g_minDist = std::max(1000, minDistance);
     g_maxStep = static_cast<float>(std::clamp(maxStepMs, 20, 1000)) / 1000.f;
-    LARGE_INTEGER f;
-    QueryPerformanceFrequency(&f);
-    g_qpcFreq = f.QuadPart;
     SetFarPawnMove(mode, hz, horseMode);
     if (!CommitFarPawnSlot(&d.pawnVtable[kSlot], /*liveExposed=*/!beforeGameCode)) {
         Log("[farmove] FarPawnMoveHalfRate: vtable slot not writable, not installed");
         return false;
     }
-    if (d.horseVtable) {
-        (void)CommitFarHorseSlot(&d.horseVtable[kSlot], /*liveExposed=*/!beforeGameCode);
-    }
+    if (d.horseVtable) (void)CommitFarHorseSlot(&d.horseVtable[kSlot], /*liveExposed=*/!beforeGameCode);
     Log("[farmove] FarPawnMoveHalfRate installed (VPairedPawnMovementComponent exe+0x%llX slot %d%s): FarPawnMoveHalfRate=%d, "
         "FarPawnMoveHz=%d, FarHorseMove=%d, min distance %.0f, max step %.0f ms",
-        static_cast<unsigned long long>(reinterpret_cast<uint8_t*>(d.pawnVtable) - Game().base), kSlot,
+        static_cast<unsigned long long>(npc::RvaOf(Game(), d.pawnVtable)), kSlot,
         g_horseInstalled ? ", horses too" : "; horses not covered (their constructor, vtable or Rider not recognised)",
         g_mode.load(), g_hz.load(), g_horseMode.load(), g_minDist, g_maxStep * 1000.f);
     return true;
@@ -690,7 +551,7 @@ void LogFarPawnMoveStats()
     const uint64_t now[11] = {g_calls.load(), g_qualified.load(), g_skipped.load(), g_rootKept.load(), g_inputs.load(),
                               g_overMax.load(), g_swimKept.load(), g_hCalls.load(), g_hQualified.load(), g_hRidden.load(),
                               g_hSkipped.load()};
-    if (now[1] == last[1] && now[8] == last[8] && now[3] == last[3]) return;  // nothing qualified: no line
+    if (now[1] == last[1] && now[8] == last[8] && now[3] == last[3]) return;
     uint64_t d[11];
     for (int i = 0; i < 11; ++i) d[i] = now[i] - last[i];
     memcpy(last, now, sizeof last);
@@ -702,71 +563,44 @@ void LogFarPawnMoveStats()
         static_cast<unsigned long long>(d[8]), static_cast<unsigned long long>(d[9]), static_cast<unsigned long long>(d[10]));
 }
 
-// Self-test: the qualification and tick path on fakes (the game's procedure getter and IsPlayingRootMotion replaced).
+#ifdef OPF_SELFTEST
 void FarPawnMoveTestSetup(const FarPawnMoveTestFakes& f)
 {
-    g_off.root = f.rootOffset;
-    g_off.location = f.locationOffset;
+    g_off = {f.rootOffset, f.locationOffset};
     g_proc = reinterpret_cast<ProcFn>(f.getProc);
     g_rootMotion = reinterpret_cast<BoolFn>(f.isRootMotion);
     g_playerPos = f.playerPos ? f.playerPos : &NpcPacingPlayerPos;
-    g_orig = f.origTick;
-    g_origHorse = f.origTick;
+    g_orig = g_origHorse = f.origTick;
     g_minDist = 10000.0;
     g_maxStep = 0.4f;
-    LARGE_INTEGER q;
-    QueryPerformanceFrequency(&q);
-    g_qpcFreq = q.QuadPart;
     memset(g_tab, 0, sizeof g_tab);
-    g_lastFrameStartUs = 0;
-    g_gtFrame = 0;
-    g_dtCount = 0;
-    g_dtPos = 0;
+    g_lastFrameStartUs = g_gtFrame = 0;
+    g_dtCount = g_dtPos = g_rebalancedThisFrame = 0;
     g_medianDt = 1.f / 60.f;
     g_curK = 1;
     memset(g_slotEmaUs, 0, sizeof g_slotEmaUs);
     g_frameSlotUs = 0;
     g_activeSlot = 0;
     g_activeSlotValid = false;
-    g_rebalancedThisFrame = 0;
 }
 
 void FarPawnMoveTestTick(void* comp, float dt, bool horse) { TickCommon(comp, dt, 0, nullptr, horse); }
 
 const char* FarPawnMoveTestRollback()
 {
-    void* const savedOrig = g_orig;
-    void* const savedOrigHorse = g_origHorse;
-    const bool savedInstalled = g_installed;
-    const bool savedHorseInstalled = g_horseInstalled;
-    const int savedMode = g_mode.load();
-    const int savedHz = g_hz.load();
-    const int savedHorseMode = g_horseMode.load();
-    bool (*const savedPlayerPos)(double*, double*, double*) = g_playerPos;
-    const uint64_t savedCalls = g_calls.load();
-    const uint64_t savedHCalls = g_hCalls.load();
+    void* const savedOrig = g_orig, *const savedOrigHorse = g_origHorse;
+    const bool savedInstalled = g_installed, savedHorseInstalled = g_horseInstalled;
+    const int savedMode = g_mode.load(), savedHz = g_hz.load(), savedHorseMode = g_horseMode.load();
+    auto* const savedPlayerPos = g_playerPos;
+    const uint64_t savedCalls = g_calls.load(), savedHCalls = g_hCalls.load();
 
-    struct Mock {
-        bool failRestore = false;
-        int writeCalls = 0;
-        int tickCalls = 0;
-        float lastDt = 0.f;
-    };
+    struct Mock { bool failRestore = false; int writeCalls = 0, tickCalls = 0; float lastDt = 0.f; };
     static Mock* s_m = nullptr;
-    auto fakeOrigTick = +[](void*, float dt, int, void*) {
-        if (s_m) {
-            ++s_m->tickCalls;
-            s_m->lastDt = dt;
-        }
-    };
+    auto fakeOrigTick = +[](void*, float dt, int, void*) { if (s_m) { ++s_m->tickCalls; s_m->lastDt = dt; } };
     auto noPlayerPos = +[](double*, double*, double*) -> bool { return false; };
     auto writePtr = +[](void** slot, void* value) -> bool {
         const int n = s_m ? ++s_m->writeCalls : 0;
-        if (n == 1) {
-            // Simulate completed pointer exchange followed by failed reprotection.
-            *slot = value;
-            return false;
-        }
+        if (n == 1) { *slot = value; return false; }
         if (s_m && s_m->failRestore) return false;
         *slot = value;
         return true;
@@ -774,86 +608,63 @@ const char* FarPawnMoveTestRollback()
 
     const char* fail = nullptr;
     g_playerPos = noPlayerPos;
+    rollback::RollbackOps ops{};
+    ops.writePointer = writePtr;
 
-    // 1. Horse vtable pointer exchange + failed reprotection + failed restore -> retains g_origHorse non-null and callable.
+    // 1. Horse slot failed restore -> retains g_origHorse non-null and callable.
     {
         void* horseSlot = reinterpret_cast<void*>(fakeOrigTick);
-        g_origHorse = nullptr;
-        g_horseInstalled = false;
-        Mock m{};
-        m.failRestore = true;
-        s_m = &m;
-        rollback::RollbackOps ops{};
-        ops.writePointer = writePtr;
+        g_origHorse = nullptr; g_horseInstalled = false;
+        Mock m{true, 0, 0, 0.f}; s_m = &m;
         rollback::RollbackOutcome ro{};
-        const bool ok = CommitFarHorseSlot(&horseSlot, /*liveExposed=*/false, ops, &ro);
+        const bool ok = CommitFarHorseSlot(&horseSlot, false, ops, &ro);
         if (ok || ro.allRestored || ro.canClearOriginals || g_horseInstalled || m.writeCalls != 2 ||
-            horseSlot != reinterpret_cast<void*>(&HookTickHorse) ||
-            g_origHorse != reinterpret_cast<void*>(fakeOrigTick)) {
+            horseSlot != reinterpret_cast<void*>(&HookTickHorse) || g_origHorse != reinterpret_cast<void*>(fakeOrigTick)) {
             fail = "farmove rollback horse retained: expected g_origHorse preserved after failed restore";
         } else {
             reinterpret_cast<TickFn>(horseSlot)(nullptr, 0.025f, 0, nullptr);
-            if (m.tickCalls != 1 || m.lastDt != 0.025f) {
+            if (m.tickCalls != 1 || m.lastDt != 0.025f)
                 fail = "farmove rollback horse retained: surviving horse hook did not forward to g_origHorse";
-            }
         }
         s_m = nullptr;
     }
-
-    // 2. Horse vtable pointer exchange + failed reprotection + clean restore -> restores slot and clears g_origHorse.
+    // 2. Horse slot clean restore -> restores slot and clears g_origHorse.
     if (!fail) {
         void* horseSlot = reinterpret_cast<void*>(fakeOrigTick);
-        g_origHorse = nullptr;
-        g_horseInstalled = false;
-        Mock m{};
-        m.failRestore = false;
-        s_m = &m;
-        rollback::RollbackOps ops{};
-        ops.writePointer = writePtr;
+        g_origHorse = nullptr; g_horseInstalled = false;
+        Mock m{false, 0, 0, 0.f}; s_m = &m;
         rollback::RollbackOutcome ro{};
-        const bool ok = CommitFarHorseSlot(&horseSlot, /*liveExposed=*/false, ops, &ro);
+        const bool ok = CommitFarHorseSlot(&horseSlot, false, ops, &ro);
         s_m = nullptr;
         if (ok || !ro.allRestored || !ro.canClearOriginals || g_horseInstalled || m.writeCalls != 2 ||
-            horseSlot != reinterpret_cast<void*>(fakeOrigTick) || g_origHorse != nullptr) {
+            horseSlot != reinterpret_cast<void*>(fakeOrigTick) || g_origHorse != nullptr)
             fail = "farmove rollback horse clean: expected restored slot and cleared g_origHorse";
-        }
     }
-
-    // 3. Pawn vtable pointer exchange + failed restore -> retains g_orig non-null and callable.
+    // 3. Pawn slot failed restore -> retains g_orig non-null and callable.
     if (!fail) {
         void* pawnSlot = reinterpret_cast<void*>(fakeOrigTick);
-        g_orig = nullptr;
-        g_installed = false;
-        Mock m{};
-        m.failRestore = true;
-        s_m = &m;
-        rollback::RollbackOps ops{};
-        ops.writePointer = writePtr;
+        g_orig = nullptr; g_installed = false;
+        Mock m{true, 0, 0, 0.f}; s_m = &m;
         rollback::RollbackOutcome ro{};
-        const bool ok = CommitFarPawnSlot(&pawnSlot, /*liveExposed=*/false, ops, &ro);
+        const bool ok = CommitFarPawnSlot(&pawnSlot, false, ops, &ro);
         if (ok || ro.allRestored || ro.canClearOriginals || g_installed || m.writeCalls != 2 ||
             pawnSlot != reinterpret_cast<void*>(&HookTick) || g_orig != reinterpret_cast<void*>(fakeOrigTick)) {
             fail = "farmove rollback pawn retained: expected g_orig preserved after failed restore";
         } else {
             reinterpret_cast<TickFn>(pawnSlot)(nullptr, 0.033f, 0, nullptr);
-            if (m.tickCalls != 1 || m.lastDt != 0.033f) {
+            if (m.tickCalls != 1 || m.lastDt != 0.033f)
                 fail = "farmove rollback pawn retained: surviving pawn hook did not forward to g_orig";
-            }
         }
         s_m = nullptr;
     }
 
-    g_orig = savedOrig;
-    g_origHorse = savedOrigHorse;
-    g_installed = savedInstalled;
-    g_horseInstalled = savedHorseInstalled;
-    g_mode.store(savedMode);
-    g_hz.store(savedHz);
-    g_horseMode.store(savedHorseMode);
+    g_orig = savedOrig; g_origHorse = savedOrigHorse;
+    g_installed = savedInstalled; g_horseInstalled = savedHorseInstalled;
+    g_mode.store(savedMode); g_hz.store(savedHz); g_horseMode.store(savedHorseMode);
     g_playerPos = savedPlayerPos;
-    g_calls.store(savedCalls);
-    g_hCalls.store(savedHCalls);
+    g_calls.store(savedCalls); g_hCalls.store(savedHCalls);
     return fail;
 }
+#endif
 
 }  // namespace opf

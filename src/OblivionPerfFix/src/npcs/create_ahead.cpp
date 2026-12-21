@@ -115,7 +115,10 @@
 // UWorld::SpawnActor's two broadcast calls (one target; the delegates' offsets in UWorld), the pawn index's read of a pawn's
 // place (root +0x1A0 as FinishSpawning's, the root's ComponentToWorld translation). Any mismatch: not installed, one log line.
 #include "common.h"
-#include "../core/rollback_safe.h"
+#include "npc_common.h"
+#include "pattern.h"
+#include "rollback_safe.h"
+#include "util.h"
 
 #include <algorithm>
 #include <atomic>
@@ -369,14 +372,7 @@ struct State {
 double NowS()
 {
     if (g.test && g.fakes.clockS) return *g.fakes.clockS;
-    static LARGE_INTEGER freq = [] {
-        LARGE_INTEGER f;
-        QueryPerformanceFrequency(&f);
-        return f;
-    }();
-    LARGE_INTEGER v;
-    QueryPerformanceCounter(&v);
-    return static_cast<double>(v.QuadPart) / static_cast<double>(freq.QuadPart);
+    return static_cast<double>(util::NowTicks()) / static_cast<double>(util::QpcFreq());
 }
 bool OnGt() { return g.test || NpcPacingOnGameThread(); }
 bool PurgePending()
@@ -509,8 +505,7 @@ void Release(Entry& en, const char* why, std::atomic<uint64_t>* counter)
 
 void ReleaseAll(const char* why, std::atomic<uint64_t>* counter)
 {
-    LARGE_INTEGER a, b, f;
-    QueryPerformanceCounter(&a);
+    const uint64_t a = util::NowUs();
     int n = 0;
     for (Entry& en : g.e)
         if (en.state != kFree) {
@@ -518,9 +513,7 @@ void ReleaseAll(const char* why, std::atomic<uint64_t>* counter)
             Release(en, why, counter);
         }
     if (n) {
-        QueryPerformanceCounter(&b);
-        QueryPerformanceFrequency(&f);
-        const uint64_t us = static_cast<uint64_t>((b.QuadPart - a.QuadPart) * 1000000 / (f.QuadPart ? f.QuadPart : 1));
+        const uint64_t us = util::NowUs() - a;
         if (us > g.dropAllMaxUs.load(std::memory_order_relaxed)) {
             g.dropAllMaxUs.store(us, std::memory_order_relaxed);
             g.dropAllMaxN.store(n, std::memory_order_relaxed);
@@ -913,11 +906,7 @@ int WalkCell(const uint8_t* cell, Seen* found, bool runtime, int* nRuntime)
     return n;
 }
 
-uint8_t* One(const GameModule& game, const char* pattern)
-{
-    const auto hits = FindAll(game.text, ParsePattern(pattern));
-    return hits.size() == 1 ? hits[0] : nullptr;
-}
+uint8_t* One(const GameModule& game, const char* pattern) { return pat::FindUnique(game.text, pattern); }
 bool Within(const uint8_t* at, const uint8_t* from, size_t span) { return at && from && at >= from && at < from + span; }
 
 void Build(Entry* pick, uint64_t sleepUs, double now)
@@ -1711,34 +1700,19 @@ bool InstallCreateAhead(bool beforeGameCode)
     uint8_t* const bsites[4] = {f.preSpawnCall, f.spawnedCall, f.destroyedCall, f.removedCall};
     rollback::PatchSite patchSites[5]{};
     for (int i = 0; i < 4; ++i) {
-        const int64_t brel = (stub + 32) - (bsites[i] + 5);
-        if (brel != static_cast<int32_t>(brel) || bsites[i][0] != 0xE8) {
+        if (bsites[i][0] != 0xE8 || !npc::MakeRel5Patch(bsites[i], 0xE8, stub + 32, &patchSites[i])) {
             FreeOwnCode(stub);
             Log("[createahead] CreateAhead: could not redirect UWorld::SpawnActor's / DestroyActor's broadcasts, not installed");
             return false;
         }
-        uint8_t bcode[5] = {0xE8};
-        const int32_t b32 = static_cast<int32_t>(brel);
-        memcpy(bcode + 1, &b32, 4);
-        patchSites[i] = rollback::PatchSite::MakeCode(bsites[i], bcode, sizeof bcode);
     }
-    const int64_t rel = stub - (f.spawnCall + 5);
-    if (rel != static_cast<int32_t>(rel)) {
+    if (!npc::MakeRel5Patch(f.spawnCall, 0xE8, stub, &patchSites[4])) {
         FreeOwnCode(stub);
         Log("[createahead] CreateAhead: could not redirect the spawner's SpawnActor call, not installed");
         return false;
     }
-    uint8_t code[5] = {0xE8};
-    const int32_t r32 = static_cast<int32_t>(rel);
-    memcpy(code + 1, &r32, 4);
-    patchSites[4] = rollback::PatchSite::MakeCode(f.spawnCall, code, sizeof code);
-    const uint8_t jmpAbs[6] = {0xFF, 0x25, 0, 0, 0, 0};
-    void* const hook = reinterpret_cast<void*>(&SpawnCallHook);
-    void* const bhook = reinterpret_cast<void*>(&BroadcastHook);
-    memcpy(stub, jmpAbs, 6);
-    memcpy(stub + 6, &hook, 8);
-    memcpy(stub + 32, jmpAbs, 6);
-    memcpy(stub + 38, &bhook, 8);
+    npc::WriteJumpStub(stub, reinterpret_cast<const void*>(&SpawnCallHook));
+    npc::WriteJumpStub(stub + 32, reinterpret_cast<const void*>(&BroadcastHook));
     if (!rollback::SealExecMemoryOrFree(stub, 64, "createahead")) {
         Log("[createahead] CreateAhead: could not make its call stub executable, not installed");
         return false;
@@ -1935,6 +1909,7 @@ void LogCreateAheadStats()
             static_cast<unsigned long long>(g.dropKeptLate.load()));
 }
 
+#ifdef OPF_SELFTEST
 // ---- self-test ----
 void CreateAheadTestSetup(const CreateAheadFakes* f)
 {
@@ -2057,5 +2032,6 @@ CreateAheadTestCounts CreateAheadTestRead()
     c.dueHeld = g.dueHeld.load();
     return c;
 }
+#endif  // OPF_SELFTEST
 
 }  // namespace opf

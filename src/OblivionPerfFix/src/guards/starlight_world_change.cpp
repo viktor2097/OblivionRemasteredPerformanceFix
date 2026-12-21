@@ -58,13 +58,11 @@
 // player; no such case was found (review fix58rev2 S1), so it is only logged. The player's path is unchanged.
 // Lab tools (not in the public source): the StreamZones timer times the same slot-1 entry and StarlightProbe hooks the creator by its
 // first bytes; whichever installs second does not install there (logged). They cannot share these entries.
-#include "common.h"
-#include "rollback_safe.h"
+#include "guard_common.h"
 
 #include <atomic>
 #include <cstdio>
 #include <cstring>
-#include <string>
 
 namespace opf {
 namespace {
@@ -214,8 +212,9 @@ std::atomic<bool> g_enabled{true};
 std::atomic<uint64_t> g_arrivals{0}, g_resent{0}, g_unpaired{0}, g_offOt{0}, g_withLight{0}, g_repeats{0};
 std::atomic<uint64_t> g_lastSendMs{0};  // GetTickCount64 of the last arrival that sent (0 = none)
 uint64_t g_arrivalsLogged = 0, g_resentLogged = 0, g_unpairedLogged = 0, g_offOtLogged = 0, g_repeatsLogged = 0;
+#ifdef OPF_SELFTEST
 std::atomic<int> g_testOt{0};  // self-test: 1 = the calling thread counts as the OblivionThread, 2 = it does not
-thread_local int t_ot = -1;    // -1 not checked yet, 1 = the thread the game names "OblivionThread", 0 = any other
+#endif
 
 // Other characters.
 using PairFn = void (*)(void* pairing);
@@ -242,60 +241,36 @@ Held g_held[kMaxHeld] = {};  // OblivionThread only
 std::atomic<int> g_heldCount{0};
 uint64_t g_lastSweep = 0;  // under g_heldLock
 std::atomic<int> g_eventLines{0};
+#ifdef OPF_SELFTEST
 std::atomic<uint64_t> g_testClockAdd{0};  // self-test: added to the clock
+#endif
 std::atomic<uint64_t> g_pairs{0}, g_pairsLit{0}, g_pairOffOt{0}, g_handedNow{0}, g_held_total{0}, g_createHeld{0}, g_createPaired{0};
 std::atomic<uint64_t> g_heldHanded{0}, g_heldStale{0}, g_heldExpired{0}, g_heldDropped{0}, g_guardRan{0}, g_guardSkipped{0};
 std::atomic<uint64_t> g_npcArrivals{0};
 uint64_t g_othersLogged[6] = {};
 
-uint64_t NowMs() { return GetTickCount64() + g_testClockAdd.load(std::memory_order_relaxed); }
+uint64_t NowMs()
+{
+#ifdef OPF_SELFTEST
+    return GetTickCount64() + g_testClockAdd.load(std::memory_order_relaxed);
+#else
+    return GetTickCount64();
+#endif
+}
 
 template <class F> F Slot(void* object, size_t slot) { return reinterpret_cast<F>((*static_cast<void* const* const*>(object))[slot]); }
 
 // The thread the game names "OblivionThread" (SetThreadDescription), as RiderBindGuard / HorseFadeCrashGuard tell it apart.
 bool OnOblivionThread()
 {
+#ifdef OPF_SELFTEST
     if (const int t = g_testOt.load(std::memory_order_relaxed)) return t == 1;
-    if (t_ot >= 0) return t_ot == 1;
-    using DescFn = HRESULT(WINAPI*)(HANDLE, PWSTR*);
-    static const auto desc = reinterpret_cast<DescFn>(GetProcAddress(GetModuleHandleW(L"kernel32.dll"), "GetThreadDescription"));
-    PWSTR name = nullptr;
-    int ot = 0;
-    if (desc && SUCCEEDED(desc(GetCurrentThread(), &name)) && name) {
-        ot = wcscmp(name, L"OblivionThread") == 0 ? 1 : 0;
-        LocalFree(name);
-    }
-    t_ot = ot;
-    return ot == 1;
+#endif
+    return guard::IsOblivionThread();
 }
 
-// ---- RTTI (MSVC x64: image-relative 32-bit offsets) ----
-struct Col {  // _RTTICompleteObjectLocator, at vtable[-1]
-    uint32_t signature, offset, cdOffset, typeDescriptor, hierarchy, self;
-};
-
-const uint8_t* TypeOf(const GameModule& game, const void* const* vtable)
-{
-    if (!game.rdata.Contains(vtable - 1) || !game.rdata.Contains(vtable)) return nullptr;
-    const auto* col = static_cast<const Col*>(vtable[-1]);
-    if (!game.rdata.Contains(col) || !game.rdata.Contains(reinterpret_cast<const uint8_t*>(col) + sizeof(Col) - 1)) return nullptr;
-    if (col->signature != 1 || col->offset != 0 || game.base + col->self != reinterpret_cast<const uint8_t*>(col)) return nullptr;
-    return game.base + col->typeDescriptor;
-}
-
-// The type descriptor whose name is `mangled` (".?AVLightEffect@@"): name at +0x10, in .data.
-const uint8_t* FindTypeDescriptor(const GameModule& game, const char* mangled)
-{
-    std::string pattern;
-    for (const char* c = mangled;; ++c) {
-        char hex[4];
-        sprintf_s(hex, "%02X ", static_cast<unsigned char>(*c));
-        pattern += hex;
-        if (!*c) break;
-    }
-    const auto hits = FindAll(game.data, ParsePattern(pattern));
-    return hits.size() == 1 ? hits[0] - 0x10 : nullptr;
-}
+const uint8_t* TypeOf(const GameModule& game, const void* const* vtable) { return guard::RttiTypeOf(game, vtable); }
+const uint8_t* FindTypeDescriptor(const GameModule& game, const char* mangled) { return guard::FindRttiTypeDescriptor(game, mangled); }
 
 // The 8-byte-aligned slots of .rdata that hold `value`.
 std::vector<const void* const*> PointersTo(const GameModule& game, const void* value)
@@ -662,8 +637,8 @@ const void* const* OwnTable(const GameModule& game, const char* mangled)
     const uint32_t tdRva = static_cast<uint32_t>(td - game.base);
     const void* const* found = nullptr;
     auto* p = reinterpret_cast<const uint8_t*>((reinterpret_cast<uintptr_t>(game.rdata.begin) + 3) & ~uintptr_t(3));
-    for (; p + sizeof(Col) <= game.rdata.end; p += 4) {
-        const auto* col = reinterpret_cast<const Col*>(p);
+    for (; p + sizeof(guard::RttiCol) <= game.rdata.end; p += 4) {
+        const auto* col = reinterpret_cast<const guard::RttiCol*>(p);
         if (col->typeDescriptor != tdRva || col->signature != 1 || col->offset != 0 || game.base + col->self != p) continue;
         const auto slots = PointersTo(game, col);
         if (slots.size() != 1 || found) return nullptr;
@@ -680,8 +655,8 @@ bool IsPairSlotOf(const GameModule& game, const std::vector<const void* const*>&
     for (const void* const* slot : slots) {
         const void* const* vt = slot - 1;
         if (!game.rdata.Contains(vt - 1)) continue;
-        const auto* col = static_cast<const Col*>(vt[-1]);
-        if (!game.rdata.Contains(col) || !game.rdata.Contains(reinterpret_cast<const uint8_t*>(col) + sizeof(Col) - 1)) continue;
+        const auto* col = static_cast<const guard::RttiCol*>(vt[-1]);
+        if (!game.rdata.Contains(col) || !game.rdata.Contains(reinterpret_cast<const uint8_t*>(col) + sizeof(guard::RttiCol) - 1)) continue;
         if (col->signature == 1 && col->offset == kPairingAt && game.base + col->self == reinterpret_cast<const uint8_t*>(col) &&
             game.base + col->typeDescriptor == td)
             return true;
@@ -822,6 +797,7 @@ bool Discover(const GameModule& game, StarlightFixInfo* d, const char** why)
 
 }  // namespace
 
+#ifdef OPF_SELFTEST
 bool StarlightFixDiscover(const GameModule& game, StarlightFixInfo* out, const char** othersWhy)
 {
     const char* why = "";
@@ -833,6 +809,7 @@ bool StarlightFixDiscover(const GameModule& game, StarlightFixInfo* out, const c
     }
     return true;
 }
+#endif
 
 namespace {
 // One 64-byte stub near the game's code: +0 trampoline (the entry's first `len` bytes, jmp back), +32 jmp to `hook`.
@@ -840,20 +817,15 @@ uint8_t* MakeStub(uint8_t* entry, size_t len, const void* hook, const char** why
 {
     uint8_t* const mem = AllocNearGame(64);
     if (!mem) { *why = "no memory near the game's code"; return nullptr; }
-    const int64_t rel = (mem + 32) - (entry + 5);
-    if (rel != static_cast<int32_t>(rel)) {
+    if (!util::FitsRel32(entry + 5, mem + 32)) {
         FreeOwnCode(mem);
         *why = "a stub could not be made";
         return nullptr;
     }
-    const uint8_t jmpAbs[6] = {0xFF, 0x25, 0, 0, 0, 0};
-    uint8_t* const resume = entry + len;
-    memcpy(mem, entry, len);
-    memcpy(mem + len, jmpAbs, 6);
-    memcpy(mem + len + 6, &resume, 8);
-    memcpy(mem + 32, jmpAbs, 6);
-    memcpy(mem + 32 + 6, &hook, 8);
-    if (!rollback::SealExecMemoryOrFree(mem, 64, "starlight")) {
+    x64::Emitter tramp(mem, 32), relay(mem + 32, 32);
+    tramp.bytes(entry, len).jmpAbs(entry + len);
+    relay.jmpAbs(hook);
+    if (!tramp.ok() || !relay.ok() || !rollback::SealExecMemoryOrFree(mem, 64, "starlight")) {
         *why = "a stub could not be made";
         return nullptr;
     }
@@ -863,8 +835,7 @@ uint8_t* MakeStub(uint8_t* entry, size_t len, const void* hook, const char** why
 rollback::PatchSite MakeJumpSite(uint8_t* entry, size_t len, uint8_t* stub)
 {
     uint8_t jmp[8] = {0xE9, 0, 0, 0, 0, 0x90, 0x90, 0x90};
-    const int32_t r32 = static_cast<int32_t>((stub + 32) - (entry + 5));
-    memcpy(jmp + 1, &r32, 4);
+    util::WriteUnaligned<int32_t>(jmp + 1, static_cast<int32_t>((stub + 32) - (entry + 5)));
     return rollback::PatchSite::MakeCode(entry, jmp, len);
 }
 
@@ -940,23 +911,9 @@ bool ApplyStarlightWorldChangeFix()
     // fails the search: then only the player's part is installed.
     const bool others = DiscoverOthers(game, &d, &whyOthers);
     if (!others) d.pair = nullptr;
-    uint8_t* const mem = AllocNearGame(64);
-    if (!mem) { Log("[starlight] no memory near the game's code: fix not installed"); return false; }
-    const int64_t rel = (mem + 32) - (d.handler + 5);
-    if (rel != static_cast<int32_t>(rel)) { FreeOwnCode(mem); Log("[starlight] stub out of reach: fix not installed"); return false; }
-    // mem+0: trampoline (the handler's first 5 bytes, jmp [rip] back); +32: jmp [rip] to HandlerHook
-    const uint8_t jmpAbs[6] = {0xFF, 0x25, 0, 0, 0, 0};
-    uint8_t* const resume = d.handler + kHandlerEntry;
-    const void* const hook = reinterpret_cast<void*>(&HandlerHook);
-    memcpy(mem, d.handler, kHandlerEntry);
-    memcpy(mem + kHandlerEntry, jmpAbs, 6);
-    memcpy(mem + kHandlerEntry + 6, &resume, 8);
-    memcpy(mem + 32, jmpAbs, 6);
-    memcpy(mem + 32 + 6, &hook, 8);
-    if (!rollback::SealExecMemoryOrFree(mem, 64, "starlight")) {
-        Log("[starlight] could not make the stub executable: fix not installed");
-        return false;
-    }
+    const char* stubWhy = "";
+    uint8_t* const mem = MakeStub(d.handler, kHandlerEntry, reinterpret_cast<void*>(&HandlerHook), &stubWhy);
+    if (!mem) { Log("[starlight] %s: fix not installed", stubWhy); return false; }
     g_player = d.player;
     g_vtable = d.vtable;
     g_sendStart = reinterpret_cast<StartFn>(d.sendStart);
@@ -966,10 +923,7 @@ bool ApplyStarlightWorldChangeFix()
     g_name = d.name;
     g_tramp = reinterpret_cast<HandlerFn>(mem);
     g_mem = mem;
-    uint8_t jmp[kHandlerEntry] = {0xE9};
-    const int32_t r32 = static_cast<int32_t>(rel);
-    memcpy(jmp + 1, &r32, 4);
-    const rollback::PatchSite site = rollback::PatchSite::MakeCode(d.handler, jmp, kHandlerEntry);
+    const rollback::PatchSite site = MakeJumpSite(d.handler, kHandlerEntry, mem);
     const rollback::RollbackOutcome outcome = rollback::ApplyPatchTransaction(
         std::span<const rollback::PatchSite>(&site, 1), mem, {}, CurrentLoadStage() == LoadStage::Late, "starlight");
     if (!outcome.applied) {
@@ -1049,6 +1003,7 @@ void LogStarlightOthersStats()
     memcpy(g_othersLogged, now, sizeof now);
 }
 
+#ifdef OPF_SELFTEST
 bool StarlightWorldChangeFixState(StarlightFixInfo* out, StarlightFixCounters* counters)
 {
     if (!g_handler) return false;
@@ -1110,5 +1065,6 @@ void StarlightFixTestRedirectOthers(void* fakePairTramp, void* fakeStartHandler,
     if (fakeStartHandler) g_startHandler = fakeStartHandler;
     if (fakePawnClass) g_pawnClass = reinterpret_cast<ClassFn>(fakePawnClass);
 }
+#endif  // OPF_SELFTEST
 
 }  // namespace opf

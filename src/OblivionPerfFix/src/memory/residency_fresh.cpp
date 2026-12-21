@@ -41,7 +41,10 @@
 //
 // [Fixes] ResidencyFreshNew = 0: not installed (start-up); 1: installed, then live (0 = the game's own insert at the head).
 #include "common.h"
-#include "../core/rollback_safe.h"
+#include "detour.h"
+#include "pattern.h"
+#include "rollback_safe.h"
+#include "util.h"
 
 #include <windows.h>
 #include <dxgi1_4.h>
@@ -97,7 +100,9 @@ SRWLOCK g_vlock = SRWLOCK_INIT;  // a leaf lock (never held while the residency 
 Vram g_v;
 bool g_vOk = false;
 ULONGLONG g_vAt = 0;
+#ifdef OPF_SELFTEST
 std::atomic<int> g_testRoom{-1};  // self-test: -1 the real sample, 0 no room, 1 room
+#endif
 
 // True when `size` more bytes leave TrimAgedAllocations as the library's evictor (not the over-budget loop): the object fits
 // under the local budget, and local + non-local room exceeds it by kTotalRoom (MakeResident's AvailableSpace test).
@@ -109,8 +114,10 @@ bool RoomFor(const Vram& v, uint64_t size)
 // Called outside the residency manager's lock: a DXGI query at most every 100 ms (the library queries the same per submission).
 bool Roomy(uint64_t size)
 {
+#ifdef OPF_SELFTEST
     const int t = g_testRoom.load(std::memory_order_relaxed);
     if (t >= 0) return t == 1;
+#endif
     const ULONGLONG now = GetTickCount64();
     AcquireSRWLockShared(&g_vlock);
     const ULONGLONG at = g_vAt;
@@ -149,11 +156,8 @@ template <class T> T& F(void* p, uint32_t off) { return *reinterpret_cast<T*>(st
 // would then wrap and count the object as aged. 10 ms earlier keeps the difference positive (grace periods are 1-60 s).
 uint64_t Stamp()
 {
-    LARGE_INTEGER t, f;
-    QueryPerformanceCounter(&t);
-    QueryPerformanceFrequency(&f);
-    const uint64_t back = static_cast<uint64_t>(f.QuadPart) / 100;
-    const uint64_t now = static_cast<uint64_t>(t.QuadPart);
+    const uint64_t back = util::QpcFreq() / 100;
+    const uint64_t now = util::NowTicks();
     return now > back ? now - back : 1;
 }
 void InsertHead(LIST_ENTRY* head, LIST_ENTRY* e)
@@ -261,20 +265,20 @@ struct Found {
 
 bool Find(const GameModule& game, Found* f, bool checkImports, const char** why)
 {
-    const auto t = FindAll(game.text, ParsePattern(kTrack));
-    if (t.size() != 1) { *why = t.empty() ? "BeginTrackingObject not found" : "BeginTrackingObject found more than once"; return false; }
-    if (checkImports && !LockCallsOk(t[0], why)) return false;  // the running game: its import slots hold the two functions
-    const auto h = FindAll(game.text, ParsePattern(kHeapTrack));
-    if (h.size() != 1 || RipTarget(h[0] + kHeapTrackJmp, 1, 5) != t[0]) {
+    uint8_t* const t = pat::FindUnique(game.text, kTrack);
+    if (!t) { *why = "BeginTrackingObject not found uniquely"; return false; }
+    if (checkImports && !LockCallsOk(t, why)) return false;  // the running game: its import slots hold the two functions
+    uint8_t* const h = pat::FindUnique(game.text, kHeapTrack);
+    if (!h || RipTarget(h + kHeapTrackJmp, 1, 5) != t) {
         *why = "FD3D12Heap::BeginTrackingResidency (its jump to BeginTrackingObject) not found";
         return false;
     }
     bool poolCall = false;  // FD3D12MemoryPool::Init tracks its BackingHeap (+0D0h)
     for (uint8_t* p : FindAll(game.text, ParsePattern(kPoolHeapTrack)))
-        if (RipTarget(p + kPoolHeapTrackCall, 1, 5) == h[0]) poolCall = true;
+        if (RipTarget(p + kPoolHeapTrackCall, 1, 5) == h) poolCall = true;
     if (!poolCall) { *why = "FD3D12MemoryPool::Init's BeginTrackingResidency call (BackingHeap) not found"; return false; }
-    f->track = t[0];
-    f->heapTrack = h[0];
+    f->track = t;
+    f->heapTrack = h;
     return true;
 }
 
@@ -282,16 +286,11 @@ bool Patch(uint8_t* at, const char** why)
 {
     uint8_t* const stub = AllocNearGame(16);
     if (!stub) { *why = "no memory near the game's code"; return false; }
-    const int64_t d = stub - (at + 5);
-    if (d != static_cast<int32_t>(d)) { FreeOwnCode(stub); *why = "out of reach"; return false; }
-    const uint8_t jmpAbs[6] = {0xFF, 0x25, 0, 0, 0, 0};  // jmp [rip+0]; dq TrackHook
-    void* const target = reinterpret_cast<void*>(&TrackHook);
-    memcpy(stub, jmpAbs, sizeof jmpAbs);
-    memcpy(stub + sizeof jmpAbs, &target, sizeof target);
+    if (!util::FitsRel32(at + 5, stub)) { FreeOwnCode(stub); *why = "out of reach"; return false; }
+    x64::Emitter(stub, 16).jmpAbs(reinterpret_cast<void*>(&TrackHook));
     if (!rollback::SealExecMemoryOrFree(stub, 16, "resfresh")) { *why = "stub protection"; return false; }
     uint8_t jmp[5] = {0xE9};
-    const int32_t d32 = static_cast<int32_t>(d);
-    memcpy(jmp + 1, &d32, 4);
+    util::WriteUnaligned<int32_t>(jmp + 1, static_cast<int32_t>(stub - (at + 5)));
     const rollback::PatchSite site = rollback::PatchSite::MakeCode(at, jmp, sizeof jmp);
     const rollback::RollbackOutcome ro = rollback::ApplyPatchTransaction(
         std::span<const rollback::PatchSite>(&site, 1), stub, {}, /*liveExposed=*/false, "resfresh");
@@ -380,6 +379,7 @@ void LogResidencyFreshStats()
         static_cast<unsigned long long>(busy));
 }
 
+#ifdef OPF_SELFTEST
 // ---- self-test ----
 bool ResidencyFreshTestFind(const GameModule& game, uint32_t rva[2])
 {
@@ -421,5 +421,6 @@ void ResidencyFreshTestSetOn(bool on)
     g_installed = on;
     g_on.store(on, std::memory_order_relaxed);
 }
+#endif
 
 }  // namespace opf

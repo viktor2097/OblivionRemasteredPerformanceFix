@@ -1,71 +1,27 @@
-// CellBufferPacedEvict (lab prototype 2026-10-17, off by default): the outgoing cells of a cell-row crossing are
-// torn down in the OblivionThread frames after the crossing, one per frame, instead of inside the crossing frame.
-//
-// Why (sessions 41 cellrow/cellstall, 47): every ~4,100 units of travel the OblivionThread (OT) changes its loaded cell
-// grid (0x66B2000) and the game thread waits for that OT frame in the pairing session: 17-48 ms OT frames, 13-44 ms GT
-// waits. About half of the grid change is the teardown of the outgoing cells (0x662E360: references' 3D, NPC animation,
-// scene graph, model release, OS frees; 6 cells at Kvatch's worst crossing). Those cells are not the row that leaves
-// the grid: they are the oldest *buffered* (detached) cells. The exterior cell buffer (TES+0x60, `uExterior Cell
-// Buffer` slots, 36 for uGridsToLoad 5) is an LRU: the grid's cells at the front, detached cells behind. The insert
-// 0x66A9AB0 shifts the entries back until it finds the cell's old slot; when it runs off the end, the entry that fell off
-// is torn down (0x662E360(DataHandler, cell); TES+0xA1 = 1). At a crossing the 5 (row) or 9 (diagonal) new cells push the
-// 5-9 oldest buffered cells off the end, so their teardown runs inside the crossing frame.
-//
-// What the fix does:
-//  1. Headroom (start-up): the TES constructor clamps `uExterior Cell Buffer` to at least g*(g+2)+1 (g = uGridsToLoad)
-//     and allocates exactly that many slots; every user of the buffer reads the setting as its bound. The clamp is
-//     redirected to a stub that does the same clamp, remembers the result as `base` and adds H = 2g-1 (9 for g = 5, the
-//     most new cells one grid shift can bring) before the allocation: the buffer is base + H slots, as for a player who
-//     set a bigger uExterior Cell Buffer in Oblivion.ini (a stock setting, clamped from below only).
-//  2. Paced eviction (live, on the OT): after the per-frame grid change call in the OT's TES frame (the two call sites
-//     at 0x65D3F20 / 0x65D3F86) returns without a shift, if a slot at index >= base holds a cell, the LAST such cell is
-//     evicted exactly as the insert evicts: slot = null, 0x662E360(DataHandler, cell), TES+0xA1 = 1. One cell per OT
-//     frame, only in the exterior (TES+0x50 null) and while the load flags the grid change itself checks are clear
-//     ([0x9482E80]+0x30 bits 0 and 11). Evicting from the back keeps the game's own order (oldest first).
-//     Any other caller of the grid change (door / coc / fast travel / load: 0x66AC810 etc.), and a per-frame call that
-//     moved the grid by more than one cell, gets the overflow evicted right after its call returns (same frame as the
-//     game).
-//  3. Off (ini 0, live, once installed): the overflow is evicted right after every grid-change call returns, so the
-//     crossing frame does the teardown again (the game's frame; only its position in the frame differs: after the grid
-//     change instead of inside its cell-grid work). The capacity stays base + H; the tail is kept empty.
-//  4. The ini file: the game writes Oblivion.ini back as it quits (INISettingCollection::WriteSetting 0x66E0340, from
-//     the in-memory values). That function is detoured for this one setting only and given a copy holding `base`, so
-//     the player's Oblivion.ini keeps the value it had (otherwise every start would add H again).
-//
-// Equivalence (fixes-explained ## 50): the game is at every moment in a state the stock game reaches with
-// uExterior Cell Buffer = base + H; slots 0..base-1 hold the same cells in the same order as the stock game with `base`
-// (an insert rotates the same prefix; only what falls off the prefix goes to the tail instead of being torn down), and
-// the cells that stock would tear down are torn down a few OT frames later in the same order, on the same thread, at a
-// point of the OT frame where the game tears cells down itself. A cell that comes back before it was trimmed is found
-// in the tail (as with a bigger buffer) instead of being torn down and loaded again. Every reader of the buffer loops
-// to the setting's value with null checks; no thread, lock or GT/OT hand-off changes.
-//
-// Found by shape (build 19115871 RVAs in comments); any mismatch: not installed, logged.
+// CellBufferPacedEvict ([Fixes] CellBufferPacedEvict, CellBufferEvictDelayMs):
+// Adds spare headroom to uExterior Cell Buffer at TES construction, tears down overflow cells one per OblivionThread
+// frame after a crossing (respecting CellBufferEvictDelayMs and CellEvictSplit), and preserves the player's
+// Oblivion.ini value during INISettingCollection::WriteSetting.
 #include "common.h"
-#include "../core/rollback_safe.h"
+#include "detour.h"
+#include "npc_common.h"
+#include "pattern.h"
+#include "rollback_safe.h"
+#include "util.h"
 
 #include <intrin.h>
 
 #include <atomic>
-#include <cstdio>
 #include <cstring>
 
 namespace opf {
 namespace {
 
-// ---- shapes ----
-// TES constructor 0x66A8FCA: mov ecx,[uGridsToLoad]; lea eax,[rcx+2]; imul eax,ecx; inc eax; cmp [uExteriorCellBuffer],eax;
-// jae +0E; (same) mov [uExteriorCellBuffer],eax; mov eax,[uInteriorCellBuffer]; cmp eax,1
 constexpr char kClamp[] =
     "8B 0D ?? ?? ?? ?? 8D 41 02 0F AF C1 FF C0 39 05 ?? ?? ?? ?? 73 0E 8D 41 02 0F AF C1 FF C0 89 05 ?? ?? ?? ?? "
     "8B 05 ?? ?? ?? ?? 83 F8 01";
-constexpr size_t kClampLen = 0x24;  // up to the mov eax,[uInteriorCellBuffer]
-// The setting's static initialiser 0xCB4696: mov eax,[uGridsToLoad]; lea ecx,[rax+2]; imul ecx,eax; inc ecx; mov [buf],ecx
+constexpr size_t kClampLen = 0x24;
 constexpr char kDefault[] = "8B 05 ?? ?? ?? ?? 8D 48 02 0F AF C8 FF C1 89 0D ?? ?? ?? ??";
-// The buffer insert 0x66A9AB0 (whole): start index (g*g when the grid part is full and the cell is not attached), the
-// shift loop bounded by uExterior Cell Buffer, and the eviction of the entry that fell off:
-// mov rcx,[DataHandler]; mov rdx,rbx; call teardown; mov byte [rdi+0A1h],1. Its first 5 bytes (mov [rsp+8],rbx) may be
-// a jmp of the lab's CellRowDiag: the pattern starts after them (at +5; the pattern search needs a fixed first byte).
 constexpr char kInsert[] =
     "57 48 83 EC 20 0F B6 42 7B 4C 8B CA 44 8B 05 ?? ?? ?? ?? 2C 05 3C 01 48 8B F9 8B 05 ?? ?? ?? ?? 49 8B "
     "D9 48 8B 49 60 41 0F 96 C2 0F AF C0 8D 50 FF 48 83 3C D1 00 74 0A 45 84 D2 75 05 41 3B C0 72 0E 33 C0 0F 1F 80 00 00 "
@@ -73,33 +29,23 @@ constexpr char kInsert[] =
     "85 DB 74 2D 48 8B CB E8 ?? ?? ?? ?? 48 85 C0 74 0A 48 8B CB E8 ?? ?? ?? ?? 66 90 48 8B 0D ?? ?? ?? ?? 48 8B D3 E8 ?? "
     "?? ?? ?? C6 87 A1 00 00 00 01";
 constexpr size_t kInsBound1 = 0x11, kInsGrids = 0x1F, kInsBound2 = 0x6B, kInsDh = 0x90, kInsTear = 0x9A;
-// The OT TES frame's two per-frame grid-change calls (0x65D3F20, 0x65D3F86):
-//   cmp al,6; je; mov r8b,1; lea rdx,[rsp+30h]; mov rcx,[TES]; call grid
 constexpr char kSite1[] = "3C 06 74 ?? 41 B0 01 48 8D 54 24 30 48 8B 0D ?? ?? ?? ?? E8";
 constexpr size_t kSite1Tes = 0x0C, kSite1Call = 0x13;
-//   mov rdx,[player]; cmp [rdx+X],r15b; jne; add rdx,64h; mov r8b,1; mov rcx,[TES]; call grid
 constexpr char kSite2[] = "48 8B 15 ?? ?? ?? ?? 44 38 BA ?? ?? 00 00 0F 85 ?? ?? ?? ?? 48 83 C2 64 41 B0 01 48 8B 0D ?? ?? ?? ?? E8";
 constexpr size_t kSite2Tes = 0x1B, kSite2Call = 0x22;
-// The grid change 0x66B2000's prologue (5 bytes: mov [rsp+18h],r8b; CellRowDiag / HitchLedger may have put a jmp there)
-// and the rest of its first instructions.
 constexpr char kGridEntry[] =
     "44 88 44 24 18 53 56 57 41 56 48 83 EC 58 48 8B F9 45 0F B6 F0 48 8B 89 ?? ?? 00 00 48 8B F2 48 85 C9 74";
 constexpr char kGridRest[] = "53 56 57 41 56 48 83 EC 58 48 8B F9 45 0F B6 F0 48 8B 89 ?? ?? 00 00 48 8B F2 48 85 C9 74";
-// ... its no-shift branch: mov rcx,[flags object]; mov eax,[rcx+30h]; shr eax,0Bh; test al,1; jne; cmp byte
-// [bBackgroundCellLoads],0; je; call; test al,al; jne; cmp qword [rdi+50h],0 (the interior cell)
 constexpr char kGridFlags[] =
     "48 8B 0D ?? ?? ?? ?? 8B 41 30 C1 E8 0B A8 01 0F 85 ?? ?? ?? ?? 80 3D ?? ?? ?? ?? 00 0F 84 ?? ?? ?? ?? E8 ?? ?? ?? ?? "
     "84 C0 0F 85 ?? ?? ?? ?? 48 83 7F 50 00";
-// INISettingCollection::WriteSetting(collection, setting) 0x66E0340 (virtual; reads the value at [setting] and the
-// name at [setting+8]): push rbp; push rbx; push rdi; push r14 (6 bytes, position-independent); ...
 constexpr char kWriteSetting[] =
     "40 55 53 57 41 56 48 8D AC 24 38 FF FF FF 48 81 EC C8 01 00 00 48 8B 05 ?? ?? ?? ?? 48 33 C4 48 89 85 B0 00 00 00 "
     "32 DB 4C 8B F2 48 83 7A 08 00 48 8B F9 0F 84";
 constexpr size_t kWriteSettingPrologue = 6;
 
 constexpr uint32_t kTesInterior = 0x50, kTesBuffer = 0x60, kTesFlag = 0xA1, kTesGridX = 0x38, kTesGridY = 0x3C;
-constexpr uint32_t kCellState = 0x7B;
-constexpr uint32_t kFlagsOff = 0x30, kFlagsBusy = 0x801;  // bit 0 and bit 11 (the grid change skips its preload for both)
+constexpr uint32_t kCellState = 0x7B, kFlagsOff = 0x30, kFlagsBusy = 0x801;
 
 using GridFn = uint64_t (*)(uint64_t, uint64_t, uint64_t, uint64_t);
 using TearFn = uint64_t (*)(uint64_t, uint64_t);
@@ -108,8 +54,8 @@ using WriteFn = uint64_t (*)(uint64_t, uint64_t, uint64_t, uint64_t);
 struct State {
     bool found = false, installed = false;
     uint8_t* clamp = nullptr;
-    uint32_t* grids = nullptr;   // uGridsToLoad's value
-    uint32_t* bound = nullptr;   // uExterior Cell Buffer's value (the {value, name*} pair's first field)
+    uint32_t* grids = nullptr;
+    uint32_t* bound = nullptr;
     uint8_t* insert = nullptr;
     uint64_t* dataHandler = nullptr;
     TearFn teardown = nullptr;
@@ -121,57 +67,27 @@ struct State {
     uint64_t* flagsSlot = nullptr;
     uint8_t* writeSetting = nullptr;
     WriteFn writeOrig = nullptr;
-    // the stub's data (written by the TES constructor's clamp)
     volatile uint32_t* base = nullptr;
     volatile uint32_t* cap = nullptr;
     volatile uint8_t* done = nullptr;
     std::atomic<int> mode{0};
 } s;
 
-// OT-only counters (the OT is the only thread that runs the hooks' trims) + atomics for the monitor's log
 std::atomic<uint64_t> g_trimmed{0}, g_paced{0}, g_immediate{0}, g_blocked{0}, g_crossings{0}, g_full{0}, g_trimUs{0},
     g_maxTrimUs{0}, g_maxOverflow{0}, g_returned{0}, g_iniWrites{0};
 uint64_t g_logged = ~0ull;
-bool g_site1Shift = false;
-bool g_yieldTrimToPreload = false;  // OT: alternates Trim / RowPreload 1:1 when ample spare tail room remains
+bool g_site1Shift = false, g_yieldTrimToPreload = false;
 struct Drain { uint32_t cells, frames, overflow; uint64_t us, maxUs; } g_drain{};
-// CellBufferEvictDelayMs (2026-11-07, worker otunload; public since 1.3.0, port130k; review rev130f; default 1500): the paced
-// drain starts this long after the crossing instead of in the OT frame right after it, so the tail's teardown leaves the
-// crossing package's frames (the new row's NPC units and pre-placed actor adoptions run on the GT in the first ~0.5-1 s; the
-// GT's busy time drops to its median after ~1-1.5 s, plays play1107 / play1107b). Same cells, same order, same thread, same
-// point of the OT frame: only later OT frames, i.e. a state the stock game reaches with a bigger uExterior Cell Buffer (as
-// the paced drain itself). No delay for a drain whose crossing found cells of the previous drain still in the tail.
-// Its cost (rev130f C-S1): the tail stays full longer, so a second crossing within the delay (a diagonal move near a cell
-// corner) can push tail cells off the buffer's end; the game's own insert then tears them down inside that crossing frame,
-// as the stock game does at every crossing. Counted below (g_crossTail, g_insertTorn), never worse than stock. Only the
-// per-frame crossings with the key on are counted (rev130n CB-N1): a door, fast travel or coc jump (or another caller)
-// empties the tail in its own call whatever the delay, as stock.
 std::atomic<uint32_t> g_delayUs{0};
-uint64_t g_crossUs = 0;     // OT: when the last crossing's grid change returned
-bool g_noDelay = false;     // OT: the last crossing found tail cells left from the drain before
-uint64_t g_drainStartUs = 0;  // OT: when this drain's first paced cell was torn down (0 = not started)
-std::atomic<uint64_t> g_delayFrames{0};  // OT frames a pending drain waited for the delay
-// C-S1: crossings that found tail cells left, and the tail cells the game's insert tore down inside such a crossing frame
-// (a tail cell before the grid change that is nowhere in the buffer after it); drains finished, and their first cell's
-// delay after the crossing (sum / max, for the stats line instead of a line per drain).
-std::atomic<uint64_t> g_crossTail{0}, g_insertTorn{0}, g_drains{0}, g_drainDelayUs{0}, g_drainDelayMaxUs{0};
-
-uint64_t Us()
-{
-    static LARGE_INTEGER f{};
-    if (!f.QuadPart) QueryPerformanceFrequency(&f);
-    LARGE_INTEGER t;
-    QueryPerformanceCounter(&t);
-    return QpcToMicroseconds(static_cast<uint64_t>(t.QuadPart), static_cast<uint64_t>(f.QuadPart));
-}
+uint64_t g_crossUs = 0, g_drainStartUs = 0;
+bool g_noDelay = false;
+std::atomic<uint64_t> g_delayFrames{0}, g_crossTail{0}, g_insertTorn{0}, g_drains{0}, g_drainDelayUs{0}, g_drainDelayMaxUs{0};
 
 bool Fail(const char* why)
 {
     Log("[cellbuf] CellBufferPacedEvict not available: %s", why);
     return false;
 }
-
-uint8_t* CallTarget(const uint8_t* at) { return RipTarget(at, 1, 5); }
 
 uint32_t Bound()
 {
@@ -188,21 +104,13 @@ uint32_t Overflow(uint8_t* tes)
     return n;
 }
 
-void Max(std::atomic<uint64_t>& m, uint64_t v)
-{
-    if (v > m.load(std::memory_order_relaxed)) m.store(v, std::memory_order_relaxed);
-}
-
-
-// Evict up to maxCells cells from the tail (index >= base), last one first, as the insert evicts the entry that fell
-// off. A cell that is attached (state 5/6: never seen in the tail) stops it.
 uint32_t Trim(uint8_t* tes, uint32_t maxCells, bool paced)
 {
     uint8_t** const buf = *reinterpret_cast<uint8_t***>(tes + kTesBuffer);
     if (!buf) return 0;
     const uint32_t base = *s.base;
     uint32_t n = 0;
-    if (!paced) CellEvictSplitForget();  // CellEvictSplit (fix102 N1): the tail goes at once, no split budget carries over
+    if (!paced) CellEvictSplitForget();
     for (uint32_t i = Bound(); i-- > base && n < maxCells;) {
         uint8_t* const cell = buf[i];
         if (!cell) continue;
@@ -213,17 +121,17 @@ uint32_t Trim(uint8_t* tes, uint32_t maxCells, bool paced)
         }
         const uint64_t dh = *s.dataHandler;
         if (!dh) break;
-        if (paced && CellEvictSplitStep(cell)) break;  // CellEvictSplit: the actors' 3D first, the cell in a later frame
+        if (paced && CellEvictSplitStep(cell)) break;
         buf[i] = nullptr;
-        const uint64_t t0 = Us();
+        const uint64_t t0 = util::NowUs();
         s.teardown(dh, reinterpret_cast<uint64_t>(cell));
-        const uint64_t us = Us() - t0;
+        const uint64_t us = util::NowUs() - t0;
         tes[kTesFlag] = 1;
         ++n;
         g_trimmed.fetch_add(1, std::memory_order_relaxed);
         (paced ? g_paced : g_immediate).fetch_add(1, std::memory_order_relaxed);
         g_trimUs.fetch_add(us, std::memory_order_relaxed);
-        Max(g_maxTrimUs, us);
+        util::AtomicMax(g_maxTrimUs, us);
         if (paced) {
             ++g_drain.cells;
             ++g_drain.frames;
@@ -238,8 +146,7 @@ bool SafeForPaced(uint8_t* tes)
 {
     if (*reinterpret_cast<uint64_t*>(tes + kTesInterior)) return false;
     const uint64_t flags = *s.flagsSlot;
-    if (!flags || (*reinterpret_cast<uint32_t*>(flags + kFlagsOff) & kFlagsBusy)) return false;
-    return true;
+    return flags && !(*reinterpret_cast<uint32_t*>(flags + kFlagsOff) & kFlagsBusy);
 }
 
 uint64_t GridHookAt(const uint8_t* ret, uint64_t tesArg, uint64_t pos, uint64_t flag, uint64_t r9)
@@ -248,7 +155,6 @@ uint64_t GridHookAt(const uint8_t* ret, uint64_t tesArg, uint64_t pos, uint64_t 
     if (!tes || !*s.done) return s.gridOrig(tesArg, pos, flag, r9);
     const int32_t x0 = *reinterpret_cast<int32_t*>(tes + kTesGridX), y0 = *reinterpret_cast<int32_t*>(tes + kTesGridY);
     const uint32_t before = Overflow(tes);
-    // C-S1: the tail's cells before the call (at most the spare slots; only while the tail holds cells)
     uint8_t* tailBefore[256];
     uint32_t nTail = 0;
     const bool perFrame = ret == s.site1Ret || ret == s.site2Ret;
@@ -262,8 +168,8 @@ uint64_t GridHookAt(const uint8_t* ret, uint64_t tesArg, uint64_t pos, uint64_t 
     const int32_t x1 = *reinterpret_cast<int32_t*>(tes + kTesGridX), y1 = *reinterpret_cast<int32_t*>(tes + kTesGridY);
     const bool shifted = static_cast<uint8_t>(r) != 0;
     const bool jump = x0 == 0x7FFFFFFF || y0 == 0x7FFFFFFF || x1 - x0 > 1 || x0 - x1 > 1 || y1 - y0 > 1 || y0 - y1 > 1;
-    RowPreloadGridCall(tes, shifted);  // RowPreload (streaming/row_preload.cpp): no-op unless installed
-    if (shifted && nTail && !jump) {  // C-S1: which of those cells the insert tore down in this call (gone from the whole buffer)
+    RowPreloadGridCall(tes, shifted);
+    if (shifted && nTail && !jump) {
         g_crossTail.fetch_add(1, std::memory_order_relaxed);
         uint8_t** const buf = *reinterpret_cast<uint8_t***>(tes + kTesBuffer);
         const uint32_t end = Bound();
@@ -276,10 +182,7 @@ uint64_t GridHookAt(const uint8_t* ret, uint64_t tesArg, uint64_t pos, uint64_t 
         if (gone) g_insertTorn.fetch_add(gone, std::memory_order_relaxed);
     }
     if (mode == 0 || !perFrame || (shifted && jump)) {
-        if (Trim(tes, 0xFFFFFFFF, false)) {
-            g_drain = {};
-            g_drainStartUs = 0;
-        }
+        if (Trim(tes, 0xFFFFFFFF, false)) { g_drain = {}; g_drainStartUs = 0; }
         g_yieldTrimToPreload = false;
         if (ret == s.site1Ret) g_site1Shift = false;
         return r;
@@ -287,13 +190,13 @@ uint64_t GridHookAt(const uint8_t* ret, uint64_t tesArg, uint64_t pos, uint64_t 
     if (shifted) {
         const uint32_t ov = Overflow(tes);
         g_crossings.fetch_add(1, std::memory_order_relaxed);
-        Max(g_maxOverflow, ov);
+        util::AtomicMax(g_maxOverflow, static_cast<uint64_t>(ov));
         if (ov >= *s.cap - *s.base) g_full.fetch_add(1, std::memory_order_relaxed);
-        if (ov < before) g_returned.fetch_add(before - ov, std::memory_order_relaxed);  // found again in the tail
+        if (ov < before) g_returned.fetch_add(before - ov, std::memory_order_relaxed);
         if (!g_drain.overflow) g_drain = {0, 0, ov, 0, 0};
         else g_drain.overflow = ov;
         if (ret == s.site1Ret) g_site1Shift = true;
-        g_crossUs = Us();
+        g_crossUs = util::NowUs();
         g_noDelay = before > 0;
         g_drainStartUs = 0;
         g_yieldTrimToPreload = false;
@@ -305,13 +208,10 @@ uint64_t GridHookAt(const uint8_t* ret, uint64_t tesArg, uint64_t pos, uint64_t 
         bool trimmed = false;
         g_site1Shift = false;
         const uint64_t delayUs = g_delayUs.load(std::memory_order_relaxed);
-        if (!skip && delayUs && !g_noDelay && g_crossUs && Us() - g_crossUs < delayUs && Overflow(tes)) {
+        if (!skip && delayUs && !g_noDelay && g_crossUs && util::NowUs() - g_crossUs < delayUs && Overflow(tes)) {
             skip = true;
             g_delayFrames.fetch_add(1, std::memory_order_relaxed);
         }
-        // When ample spare tail room remains (>= 2*g free slots, enough to absorb a full diagonal crossing
-        // without overflowing) and RowPreload has a ready next-row cell to load, alternate Trim and RowPreload 1:1
-        // instead of letting a multi-frame Trim/CellEvictSplit drain starve RowPreload until the next crossing.
         bool yieldedToPreload = false;
         if (!skip && SafeForPaced(tes)) {
             const uint32_t spare = (*s.cap > *s.base) ? (*s.cap - *s.base) : 0;
@@ -324,29 +224,24 @@ uint64_t GridHookAt(const uint8_t* ret, uint64_t tesArg, uint64_t pos, uint64_t 
             }
         }
         if (!skip && !yieldedToPreload && SafeForPaced(tes)) {
-            const uint64_t t0 = Us();
+            const uint64_t t0 = util::NowUs();
             if (Trim(tes, 1, true)) {
                 trimmed = true;
                 g_yieldTrimToPreload = true;
                 if (!g_drainStartUs) g_drainStartUs = t0;
                 if (!Overflow(tes) && g_drain.cells) {
-                    // rev130f nit: no line per drain (~6 a minute riding); the stats line has their count and delay
                     g_drains.fetch_add(1, std::memory_order_relaxed);
                     if (g_crossUs && g_drainStartUs >= g_crossUs) {
                         const uint64_t d = g_drainStartUs - g_crossUs;
                         g_drainDelayUs.fetch_add(d, std::memory_order_relaxed);
-                        Max(g_drainDelayMaxUs, d);
+                        util::AtomicMax(g_drainDelayMaxUs, d);
                     }
                     g_drain = {};
                     g_drainStartUs = 0;
                 }
             }
         }
-        // RowPreload: one cell of the next row in this frame, unless this frame shifted the grid or unloaded a cell
-        if (CellEvictSplitTookFrame()) {
-            trimmed = true;  // CellEvictSplit: a split step counts as this frame's unload
-            g_yieldTrimToPreload = true;
-        }
+        if (CellEvictSplitTookFrame()) { trimmed = true; g_yieldTrimToPreload = true; }
         RowPreloadOtStep(tes, shiftedHere || trimmed, CellBufferTailFree(tes));
     }
     return r;
@@ -357,27 +252,6 @@ uint64_t GridHook(uint64_t tes, uint64_t pos, uint64_t flag, uint64_t r9)
     return GridHookAt(static_cast<const uint8_t*>(_ReturnAddress()), tes, pos, flag, r9);
 }
 
-}  // namespace
-
-// RowPreload: contiguous trailing vacancies at the back of the buffer (cells that may be inserted without the
-// game's shift-and-insert at exe+0x66A9B05..24 immediately displacing and tearing down a non-null tail cell).
-uint32_t CellBufferTailFree(const uint8_t* tes)
-{
-    if (!s.installed || !tes || !*s.done) return 0;
-    uint8_t* const* const buf = *reinterpret_cast<uint8_t* const* const*>(tes + kTesBuffer);
-    const uint32_t bound = Bound();
-    if (!buf || !bound) return 0;
-    const uint32_t spare = *s.cap > *s.base ? (*s.cap - *s.base) : 0;
-    uint32_t trailing = 0;
-    while (trailing < bound && trailing < spare && buf[bound - 1 - trailing] == nullptr) ++trailing;
-    return trailing;
-}
-
-bool CellBufferPacedEvictInstalled() { return s.installed; }
-
-namespace {
-
-// The setting is written with the value the player's ini gave (base), not with the headroom.
 uint64_t WriteSettingHook(uint64_t coll, uint64_t setting, uint64_t r8, uint64_t r9)
 {
     if (setting == reinterpret_cast<uint64_t>(s.bound) && s.done && *s.done) {
@@ -392,67 +266,66 @@ uint64_t WriteSettingHook(uint64_t coll, uint64_t setting, uint64_t r8, uint64_t
     return s.writeOrig(coll, setting, r8, r9);
 }
 
-// ---- the clamp stub ----
-struct Emit {
-    uint8_t* p;
-    void B(std::initializer_list<uint8_t> b) { for (uint8_t x : b) *p++ = x; }
-    // a RIP-relative instruction: prefix bytes, disp32 to target, then imm bytes (the disp counts from the end)
-    bool Rip(std::initializer_list<uint8_t> pre, const void* target, std::initializer_list<uint8_t> imm = {})
-    {
-        B(pre);
-        const int64_t d = static_cast<const uint8_t*>(target) - (p + 4 + imm.size());
-        if (d != static_cast<int32_t>(d)) return false;
-        const int32_t d32 = static_cast<int32_t>(d);
-        memcpy(p, &d32, 4);
-        p += 4;
-        B(imm);
-        return true;
-    }
-};
-
 }  // namespace
+
+uint32_t CellBufferTailFree(const uint8_t* tes)
+{
+    if (!s.installed || !tes || !*s.done) return 0;
+    uint8_t* const* const buf = *reinterpret_cast<uint8_t* const* const*>(tes + kTesBuffer);
+    const uint32_t bound = Bound();
+    if (!buf || !bound) return 0;
+    const uint32_t spare = *s.cap > *s.base ? (*s.cap - *s.base) : 0;
+    uint32_t trailing = 0;
+    while (trailing < bound && trailing < spare && buf[bound - 1 - trailing] == nullptr) ++trailing;
+    return trailing;
+}
+
+bool CellBufferPacedEvictInstalled() { return s.installed; }
 
 uint32_t CellBufferSpareMultiplier(uint64_t totalRamMB)
 {
-    if (totalRamMB >= 24576) return 4;  // >= 24 GiB RAM -> 4*(2g-1) = +36 spare slots for g=5
-    if (totalRamMB >= 16384) return 3;  // >= 16 GiB RAM -> 3*(2g-1) = +27 spare slots for g=5
-    return 2;                           // <  16 GiB RAM -> 2*(2g-1) = +18 spare slots for g=5
+    if (totalRamMB >= 24576) return 4;
+    if (totalRamMB >= 16384) return 3;
+    return 2;
 }
 
-// mem: two pages near the globals (code in the first, data in the second: base +0, cap +4, done +8).
 bool BuildCellBufferClampStub(uint8_t* mem, const void* grids, const void* bound, const void* back, uint32_t spareMultiplier)
 {
     const uint32_t mult = spareMultiplier < 1 ? 1u : (spareMultiplier > 4 ? 4u : spareMultiplier);
     uint8_t* const data = mem + 4096;
-    Emit e{mem};
-    bool ok = e.Rip({0x8B, 0x0D}, grids);                       // mov ecx,[g]
-    e.B({0x8D, 0x41, 0x02, 0x0F, 0xAF, 0xC1, 0xFF, 0xC0});     // lea eax,[rcx+2]; imul eax,ecx; inc eax
-    ok &= e.Rip({0x39, 0x05}, bound);                           // cmp [buf],eax
-    e.B({0x73, 0x06});                                          // jae +6
-    ok &= e.Rip({0x89, 0x05}, bound);                           // mov [buf],eax
-    ok &= e.Rip({0x80, 0x3D}, data + 8, {0x00});                // cmp byte [done],0
-    uint8_t* const j1 = e.p;
-    e.B({0x75, 0x00});                                          // jne end
-    e.B({0x83, 0xF9, 0x01});                                    // cmp ecx,1
-    uint8_t* const j2 = e.p;
-    e.B({0x72, 0x00});                                          // jb end
-    e.B({0x83, 0xF9, 0x0F});                                    // cmp ecx,15
-    uint8_t* const j3 = e.p;
-    e.B({0x77, 0x00});                                          // ja end
-    ok &= e.Rip({0x8B, 0x05}, bound);                           // mov eax,[buf]
-    ok &= e.Rip({0x89, 0x05}, data + 0);                        // mov [base],eax
-    e.B({0x8D, 0x4C, 0x09, 0xFF});                              // lea ecx,[rcx+rcx-1]
-    if (mult > 1) e.B({0x6B, 0xC9, static_cast<uint8_t>(mult)});  // imul ecx,ecx,mult
-    e.B({0x01, 0xC8});                                          // add eax,ecx
-    ok &= e.Rip({0x89, 0x05}, bound);                           // mov [buf],eax
-    ok &= e.Rip({0x89, 0x05}, data + 4);                        // mov [cap],eax
-    ok &= e.Rip({0xC6, 0x05}, data + 8, {0x01});                // mov byte [done],1
-    uint8_t* const end = e.p;
-    e.B({0xFF, 0x25, 0, 0, 0, 0});                              // jmp [rip]
-    memcpy(e.p, &back, 8);
-    e.p += 8;
+    x64::Emitter em(mem, 4096);
+    bool ok = true;
+    auto rip = [&](std::initializer_list<uint8_t> pre, const void* target, std::initializer_list<uint8_t> imm = {}) {
+        em.bytes(pre);
+        const auto* const next = em.cursor() + 4 + imm.size();
+        const int64_t d = static_cast<const uint8_t*>(target) - next;
+        if (d != static_cast<int32_t>(d)) { ok = false; return; }
+        em.i32(static_cast<int32_t>(d)).bytes(imm);
+    };
+    rip({0x8B, 0x0D}, grids);
+    em.bytes({0x8D, 0x41, 0x02, 0x0F, 0xAF, 0xC1, 0xFF, 0xC0});
+    rip({0x39, 0x05}, bound);
+    em.bytes({0x73, 0x06});
+    rip({0x89, 0x05}, bound);
+    rip({0x80, 0x3D}, data + 8, {0x00});
+    uint8_t* const j1 = em.cursor();
+    em.bytes({0x75, 0x00, 0x83, 0xF9, 0x01});
+    uint8_t* const j2 = em.cursor();
+    em.bytes({0x72, 0x00, 0x83, 0xF9, 0x0F});
+    uint8_t* const j3 = em.cursor();
+    em.bytes({0x77, 0x00});
+    rip({0x8B, 0x05}, bound);
+    rip({0x89, 0x05}, data + 0);
+    em.bytes({0x8D, 0x4C, 0x09, 0xFF});
+    if (mult > 1) em.bytes({0x6B, 0xC9, static_cast<uint8_t>(mult)});
+    em.bytes({0x01, 0xC8});
+    rip({0x89, 0x05}, bound);
+    rip({0x89, 0x05}, data + 4);
+    rip({0xC6, 0x05}, data + 8, {0x01});
+    uint8_t* const end = em.cursor();
+    em.jmpAbs(back);
     for (uint8_t* j : {j1, j2, j3}) j[1] = static_cast<uint8_t>(end - (j + 2));
-    return ok;
+    return ok && em.ok();
 }
 
 bool FindCellBufferPacedEvict()
@@ -484,22 +357,21 @@ bool FindCellBufferPacedEvict()
         RipTarget(ins + kInsBound2, 3, 7) != reinterpret_cast<uint8_t*>(bound) ||
         RipTarget(ins + kInsGrids, 2, 6) != reinterpret_cast<uint8_t*>(grids) || !game.data.Contains(bound) || !game.data.Contains(grids))
         return Fail("the constructor, the default and the insert do not use the same settings");
-    uint8_t* const grid = CallTarget(site2 + kSite2Call);
-    if (CallTarget(site1 + kSite1Call) != grid || RipTarget(site1 + kSite1Tes, 3, 7) != RipTarget(site2 + kSite2Tes, 3, 7))
+    uint8_t* const grid = pat::FollowCall(site2 + kSite2Call);
+    if (!grid || pat::FollowCall(site1 + kSite1Call) != grid ||
+        RipTarget(site1 + kSite1Tes, 3, 7) != RipTarget(site2 + kSite2Tes, 3, 7))
         return Fail("the two OT frame calls differ");
     const bool stockEntry = MatchesAt(grid, ParsePattern(kGridEntry));
     const bool chained = grid[0] == 0xE9 && MatchesAt(grid + 5, ParsePattern(kGridRest));
     if (!stockEntry && !chained) return Fail("the grid change's entry is not as expected");
-    uint8_t* flags = nullptr;
-    for (uint8_t* p = grid; p < grid + 0x400 && !flags; ++p)
-        if (MatchesAt(p, ParsePattern(kGridFlags))) flags = p;
+    uint8_t* const flags = npc::FindFirstNearPattern(grid, 0x400, kGridFlags);
     if (!flags) return Fail("the grid change's no-shift branch is not as expected");
     s.clamp = clamp;
     s.grids = grids;
     s.bound = bound;
     s.insert = ins;
     s.dataHandler = reinterpret_cast<uint64_t*>(RipTarget(ins + kInsDh, 3, 7));
-    s.teardown = reinterpret_cast<TearFn>(CallTarget(ins + kInsTear));
+    s.teardown = reinterpret_cast<TearFn>(pat::FollowCall(ins + kInsTear));
     s.grid = grid;
     s.site1Ret = site1 + kSite1Call + 5;
     s.site2Ret = site2 + kSite2Call + 5;
@@ -510,14 +382,13 @@ bool FindCellBufferPacedEvict()
     Log("[cellbuf] found: clamp exe+0x%X (uGridsToLoad exe+0x%X, uExterior Cell Buffer exe+0x%X), insert exe+0x%X "
         "(teardown exe+0x%X, DataHandler exe+0x%X), grid change exe+0x%X%s (calls exe+0x%X / exe+0x%X), TES exe+0x%X, "
         "flags exe+0x%X, WriteSetting exe+0x%X",
-        static_cast<unsigned>(clamp - game.base), static_cast<unsigned>(reinterpret_cast<uint8_t*>(grids) - game.base),
-        static_cast<unsigned>(reinterpret_cast<uint8_t*>(bound) - game.base), static_cast<unsigned>(ins - game.base),
-        static_cast<unsigned>(reinterpret_cast<uint8_t*>(s.teardown) - game.base),
-        static_cast<unsigned>(reinterpret_cast<uint8_t*>(s.dataHandler) - game.base), static_cast<unsigned>(grid - game.base),
-        chained ? " (after another detour)" : "", static_cast<unsigned>(site1 + kSite1Call - game.base),
-        static_cast<unsigned>(site2 + kSite2Call - game.base),
-        static_cast<unsigned>(reinterpret_cast<uint8_t*>(s.tesSlot) - game.base),
-        static_cast<unsigned>(reinterpret_cast<uint8_t*>(s.flagsSlot) - game.base), static_cast<unsigned>(ws - game.base));
+        static_cast<unsigned>(npc::RvaOf(game, clamp)), static_cast<unsigned>(npc::RvaOf(game, grids)),
+        static_cast<unsigned>(npc::RvaOf(game, bound)), static_cast<unsigned>(npc::RvaOf(game, ins)),
+        static_cast<unsigned>(npc::RvaOf(game, reinterpret_cast<void*>(s.teardown))),
+        static_cast<unsigned>(npc::RvaOf(game, s.dataHandler)), static_cast<unsigned>(npc::RvaOf(game, grid)),
+        chained ? " (after another detour)" : "", static_cast<unsigned>(npc::RvaOf(game, site1 + kSite1Call)),
+        static_cast<unsigned>(npc::RvaOf(game, site2 + kSite2Call)), static_cast<unsigned>(npc::RvaOf(game, s.tesSlot)),
+        static_cast<unsigned>(npc::RvaOf(game, s.flagsSlot)), static_cast<unsigned>(npc::RvaOf(game, ws)));
     return true;
 }
 
@@ -527,7 +398,6 @@ bool InstallCellBufferPacedEvict(bool beforeGameCode)
     if (!beforeGameCode) return Fail("only installed while the game starts (before its cell buffer is made)");
     if (!FindCellBufferPacedEvict()) return false;
     if (*s.tesSlot) return Fail("the cell buffer already exists");
-    // [0, 4096): clamp stub; [4096, 8192): its data; then the grid change's and WriteSetting's stubs and trampolines
     uint8_t* const mem = AllocNearGame(3 * 4096);
     if (!mem) return Fail("no free memory near the game's code");
     MEMORYSTATUSEX ms{};
@@ -539,49 +409,33 @@ bool InstallCellBufferPacedEvict(bool beforeGameCode)
         return Fail("the clamp stub is out of reach");
     }
     uint8_t* const t = mem + 2 * 4096;
-    const uint8_t jmpAbs[6] = {0xFF, 0x25, 0, 0, 0, 0};
-    // grid change: trampoline at t (its 5-byte prologue + jmp back, or the earlier detour's target), stub at t + 64
+    x64::Emitter em(t, 4096);
+    uint8_t* const gridTramp = em.cursor();
     if (s.grid[0] == 0xE9) {
-        uint8_t* const prev = CallTarget(s.grid);
-        memcpy(t, jmpAbs, 6);
-        memcpy(t + 6, &prev, 8);
+        em.jmpAbs(pat::FollowRelJmp(s.grid));
     } else {
-        uint8_t* const resume = s.grid + 5;
-        memcpy(t, s.grid, 5);
-        memcpy(t + 5, jmpAbs, 6);
-        memcpy(t + 11, &resume, 8);
+        em.bytes(s.grid, 5).jmpAbs(s.grid + 5);
     }
-    void* const gh = reinterpret_cast<void*>(&GridHook);
-    memcpy(t + 64, jmpAbs, 6);
-    memcpy(t + 70, &gh, 8);
-    // WriteSetting: trampoline at t + 128 (6-byte prologue + jmp back), stub at t + 192
-    {
-        uint8_t* const resume = s.writeSetting + kWriteSettingPrologue;
-        memcpy(t + 128, s.writeSetting, kWriteSettingPrologue);
-        memcpy(t + 128 + kWriteSettingPrologue, jmpAbs, 6);
-        memcpy(t + 128 + kWriteSettingPrologue + 6, &resume, 8);
-        void* const wh = reinterpret_cast<void*>(&WriteSettingHook);
-        memcpy(t + 192, jmpAbs, 6);
-        memcpy(t + 198, &wh, 8);
-    }
-    auto encodeJmp = [](const uint8_t* at, size_t n, const uint8_t* to, uint8_t out[64]) {
-        const int64_t rel = to - (at + 5);
-        if (rel != static_cast<int32_t>(rel) || n < 5 || n > 64) return false;
-        memset(out, 0x90, 64);
-        out[0] = 0xE9;
-        const int32_t r32 = static_cast<int32_t>(rel);
-        memcpy(out + 1, &r32, 4);
-        return true;
-    };
-    uint8_t wsCode[64], gridCode[64], clampCode[64];
-    if (!encodeJmp(s.writeSetting, kWriteSettingPrologue, t + 192, wsCode) ||
-        !encodeJmp(s.grid, 5, t + 64, gridCode) ||
-        !encodeJmp(s.clamp, kClampLen, mem, clampCode)) {
+    em.alignCC(16);
+    uint8_t* const gridRelay = em.cursor();
+    em.jmpAbs(reinterpret_cast<void*>(&GridHook));
+    uint8_t* wsTramp = nullptr;
+    uint8_t* const wsRelay = npc::EmitDetourSlot(em, reinterpret_cast<void*>(&WriteSettingHook), s.writeSetting, kWriteSettingPrologue, &wsTramp);
+
+    // Note: kClampLen (0x24 = 36) > PatchSite::kMaxBytes (32), so build clamp patch directly.
+    uint8_t clampCode[kClampLen];
+    memset(clampCode, 0x90, sizeof clampCode);
+    clampCode[0] = 0xE9;
+    rollback::PatchSite sites[3]{};
+    const bool ok = wsRelay && em.ok() && util::FitsRel32(s.clamp + 5, mem) &&
+                    npc::MakeRel5Patch(s.writeSetting, 0xE9, wsRelay, &sites[0], kWriteSettingPrologue) &&
+                    npc::MakeRel5Patch(s.grid, 0xE9, gridRelay, &sites[1], 5);
+    if (!ok) {
         FreeOwnCode(mem);
         return Fail("a stub is out of reach");
     }
-    // Page 0 (mem) and page 2 (t = mem + 2*4096) are executable; page 1 (mem + 4096) stays RW data.
-    // Never pass interior pointer t to FreeOwnCode: free allocation base mem if either seal fails.
+    util::WriteUnaligned<int32_t>(clampCode + 1, static_cast<int32_t>(mem - (s.clamp + 5)));
+    sites[2] = rollback::PatchSite::MakeCode(s.clamp, clampCode, sizeof clampCode);
     if (!rollback::SealExecMemory(mem, 4096) || !rollback::SealExecMemory(t, 4096)) {
         FreeOwnCode(mem);
         return Fail("could not make stubs executable");
@@ -589,16 +443,10 @@ bool InstallCellBufferPacedEvict(bool beforeGameCode)
     s.base = reinterpret_cast<uint32_t*>(mem + 4096);
     s.cap = reinterpret_cast<uint32_t*>(mem + 4096 + 4);
     s.done = mem + 4096 + 8;
-    s.gridOrig = reinterpret_cast<GridFn>(t);
-    s.writeOrig = reinterpret_cast<WriteFn>(t + 128);
-    // order: the ini guard and the grid hook first (both inert until the constructor ran), the clamp last
-    const rollback::PatchSite sites[3] = {
-        rollback::PatchSite::MakeCode(s.writeSetting, wsCode, kWriteSettingPrologue),
-        rollback::PatchSite::MakeCode(s.grid, gridCode, 5),
-        rollback::PatchSite::MakeCode(s.clamp, clampCode, kClampLen),
-    };
+    s.gridOrig = reinterpret_cast<GridFn>(gridTramp);
+    s.writeOrig = reinterpret_cast<WriteFn>(wsTramp);
     const rollback::RollbackOutcome outcome =
-        rollback::ApplyPatchTransaction(std::span<const rollback::PatchSite>(sites, 3), mem, {}, /*liveExposed=*/false, "cellbuf");
+        rollback::ApplyPatchTransaction(sites, mem, {}, /*liveExposed=*/false, "cellbuf");
     if (!outcome.applied) {
         if (outcome.canClearOriginals) {
             s.base = nullptr;
@@ -626,8 +474,6 @@ void SetCellBufferPacedEvict(int mode)
                               : "outgoing cells torn down in the crossing frame (as the game does)");
 }
 
-// CellBufferEvictDelayMs (see g_delayUs; live, 0..3000): 0 = the drain starts in the OT frame after the crossing (fix 50 as is).
-
 void SetCellBufferEvictDelay(int ms)
 {
     const uint32_t v = static_cast<uint32_t>(ms < 0 ? 0 : ms > 3000 ? 3000 : ms) * 1000u;
@@ -635,8 +481,6 @@ void SetCellBufferEvictDelay(int ms)
         Log("[cellbuf] CellBufferEvictDelayMs=%u: %s", v / 1000u,
             v ? "the paced drain starts this long after a crossing" : "the paced drain starts right after a crossing");
 }
-
-uint64_t CellBufferEvictDelayFrames() { return g_delayFrames.load(std::memory_order_relaxed); }
 
 void LogCellBufferPacedEvictStats()
 {
@@ -646,10 +490,7 @@ void LogCellBufferPacedEvictStats()
         sized = true;
         const char* name = reinterpret_cast<const char* const*>(s.bound)[1];
         char nm[40] = "?";
-        __try {
-            if (name) strncpy_s(nm, name, _TRUNCATE);
-        } __except (EXCEPTION_EXECUTE_HANDLER) {
-        }
+        __try { if (name) strncpy_s(nm, name, _TRUNCATE); } __except (EXCEPTION_EXECUTE_HANDLER) {}
         Log("[cellbuf] cell buffer made with %u slots (\"%s\" = %u from the ini / minimum, + %u spare; uGridsToLoad %u)",
             *s.cap, nm, *s.base, *s.cap - *s.base, *s.grids);
     } else if (!sized) {
@@ -675,7 +516,6 @@ void LogCellBufferPacedEvictStats()
         static_cast<unsigned long long>(g_insertTorn.load()));
 }
 
-// ---- self-test ----
 bool CellBufferTestInfo(CellBufferInfoOut* out)
 {
     if (!s.found) return false;
@@ -694,8 +534,9 @@ bool CellBufferTestInfo(CellBufferInfoOut* out)
     return true;
 }
 
-// Fakes for the hook: the grid change, the teardown, the globals; site1/site2 = the return addresses to treat as the
-// per-frame calls.
+#ifdef OPF_SELFTEST
+uint64_t CellBufferEvictDelayFrames() { return g_delayFrames.load(std::memory_order_relaxed); }
+
 void CellBufferTestSetup(const CellBufferTest& t)
 {
     s.gridOrig = reinterpret_cast<GridFn>(t.grid);
@@ -728,5 +569,6 @@ CellBufferCounts CellBufferTestCounts()
     return {g_trimmed.load(), g_paced.load(), g_immediate.load(), g_blocked.load(), g_crossings.load(), g_maxOverflow.load(),
             g_crossTail.load(), g_insertTorn.load()};
 }
+#endif
 
 }  // namespace opf

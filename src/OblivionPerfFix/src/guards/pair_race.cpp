@@ -38,8 +38,7 @@
 // (Lab, before 1.3.0: a 5-byte NOP over the call and the je made a jmp; same effect, no count.)
 //
 // The log tag is [pairrace]. Addresses are build 19115871's.
-#include "common.h"
-#include "rollback_safe.h"
+#include "guard_common.h"
 
 #include <intrin.h>
 
@@ -100,12 +99,7 @@ volatile uint64_t* g_count = nullptr;  // [0] RunSession's skipped early release
 uint64_t g_logged[2] = {};             // stats thread: the counts at the last line
 bool g_fixOn = false;
 
-uint32_t RvaOf(const void* p)
-{
-    const uint8_t* const b = Game().base;
-    const uint8_t* const a = static_cast<const uint8_t*>(p);
-    return a >= b && a < b + Game().sizeOfImage ? static_cast<uint32_t>(a - b) : 0;
-}
+uint32_t RvaOf(const void* p) { return guard::RvaOf(p); }
 
 
 // the fix's two writes (both or neither), each to a counting stub; code and counters in memory near the game
@@ -256,6 +250,7 @@ void LogPairReleaseOnceStats()
     g_logged[1] = drain;
 }
 
+#ifdef OPF_SELFTEST
 // ---- self-test ----
 
 // The fix's writes on the mapped image: both early releases now go to the counting stubs, the rest untouched, the stubs count a
@@ -315,5 +310,6 @@ int PairReleaseOnceTestInstall()
     g_count = savedCount;
     return fail;
 }
+#endif  // OPF_SELFTEST
 
 }  // namespace opf

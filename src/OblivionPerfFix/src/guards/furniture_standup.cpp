@@ -42,8 +42,7 @@
 // line. Reflection data (names) give the state machine's offsets and the tags' offset when first needed; FName's
 // constructor and GUObjectArray by their patterns at start-up. Start-up install when on, then live (`FurnitureStandUpFix=0`
 // later gives the game's answer again).
-#include "common.h"
-#include "../core/rollback_safe.h"
+#include "guard_common.h"
 
 #include <windows.h>
 
@@ -52,6 +51,10 @@
 
 namespace opf {
 namespace {
+
+using guard::FNameFn;
+using guard::kFrameObject;
+using ue::NameId;
 
 // VPairedCharacter.IsDocked's exec function (build 19115871 exe+0x46B2860): P_FINISH (Stack.Code += !!Stack.Code), the
 // getter's call, *(bool*)Result = al.
@@ -69,26 +72,9 @@ constexpr size_t kDockWeakDisp = 12, kDockStateDisp = 24;
 constexpr uint8_t kGettingUp = 5;  // the old engine's sit state "wants to stand / getting up" (GetSitting 4)
 constexpr size_t kStubSize = 16;
 
-// UE 5.3 layouts (the same as PhysicsSubstepCap / StuckEffectLookFix use): UObjectBase ClassPrivate +0x10, NamePrivate
-// +0x18; UStruct SuperStruct +0x40, ChildProperties +0x50; FField ClassPrivate +0x08, Next +0x18, NamePrivate +0x20;
-// FProperty ElementSize +0x34, Offset_Internal +0x44; FFrame Object +0x18; GUObjectArray chunks +0x10, NumElements +0x24,
-// FUObjectItem 24 bytes {Object, Flags, ClusterRootIndex, SerialNumber}; FGameplayTagContainer = TArray<FGameplayTag>
-// first (FGameplayTag = its FName).
-constexpr size_t kObjClass = 0x10, kObjName = 0x18, kStructSuper = 0x40, kStructProps = 0x50;
-constexpr size_t kFieldClass = 0x08, kFieldNext = 0x18, kFieldName = 0x20, kPropElementSize = 0x34, kPropOffset = 0x44;
-constexpr size_t kFrameObject = 0x18;
-constexpr size_t kArrayChunks = 0x10, kArrayNum = 0x24, kItemSize = 24, kItemFlags = 8, kItemSerial = 16;
-constexpr uint32_t kChunkItems = 64 * 1024;
-constexpr int32_t kItemDead = (1 << 21) | (1 << 28) | (1 << 29);  // EInternalObjectFlags Garbage, Unreachable, PendingKill
 constexpr uint32_t kMaxPropOffset = 0x4000;
 constexpr int32_t kMaxTags = 256;
 
-struct NameId {
-    uint32_t index = 0, number = 0;
-    bool operator==(const NameId& o) const { return index == o.index && number == o.number; }
-    bool valid() const { return index != 0; }
-};
-using FNameFn = NameId* (*)(NameId* out, const wchar_t* name, int findType);
 using GetterFn = uint8_t (*)(uint8_t* pawn);
 
 struct Layout {  // resolved on the first candidate (game thread); 0 = not yet
@@ -118,78 +104,30 @@ bool Fail(const char* why)
     return false;
 }
 
-template <class T> bool Rd(const void* p, T* v)
-{
-    if (!p) return false;
-    __try {
-        memcpy(v, p, sizeof(T));
-        return true;
-    } __except (EXCEPTION_EXECUTE_HANDLER) {
-        return false;
-    }
-}
-uint8_t* Ptr(const uint8_t* p, size_t off)
-{
-    uint8_t* v = nullptr;
-    return p && Rd(p + off, &v) ? v : nullptr;
-}
+template <class T> bool Rd(const void* p, T* v) { return util::SafeRead(p, *v); }
+uint8_t* Ptr(const uint8_t* p, size_t off) { return guard::ReadPtrRaw(p, off); }
 NameId NameAt(const uint8_t* p)
 {
-    NameId n;
+    NameId n{};
     if (p) Rd(p, &n);
     return n;
 }
-NameId Lookup(const wchar_t* text)
-{
-    NameId n;
-    if (s.fname) s.fname(&n, text, 0);  // FNAME_Find: none until the name exists
-    return n;
-}
-
-// The object's class or one of its parents has this name.
-bool IsA(const uint8_t* obj, const NameId& cls)
-{
-    const uint8_t* c = Ptr(obj, kObjClass);
-    for (int depth = 0; c && depth < 32; ++depth, c = Ptr(c, kStructSuper))
-        if (NameAt(c + kObjName) == cls) return true;
-    return false;
-}
+NameId Lookup(const wchar_t* text) { return guard::LookupFName(s.fname, text); }
+bool IsA(const uint8_t* obj, const NameId& cls) { return ue::IsA(obj, cls); }
 
 // An object property's offset (8 bytes) or a struct's of the given size, by name, in the class or a parent.
 bool PropOffset(const uint8_t* cls, const NameId& name, int32_t size, uint32_t* out)
 {
-    for (int depth = 0; cls && depth < 32; ++depth, cls = Ptr(cls, kStructSuper)) {
-        const uint8_t* f = Ptr(cls, kStructProps);
-        for (int n = 0; f && n < 1024; ++n, f = Ptr(f, kFieldNext)) {
-            if (!(NameAt(f + kFieldName) == name)) continue;
-            int32_t elem = 0, off = -1;
-            if (!Ptr(f, kFieldClass) || !Rd(f + kPropElementSize, &elem) || !Rd(f + kPropOffset, &off) || elem != size || off < 0x28 ||
-                static_cast<uint32_t>(off) > kMaxPropOffset || off % 8)
-                return false;
-            *out = static_cast<uint32_t>(off);
-            return true;
-        }
-    }
-    return false;
+    const uint8_t* const f = ue::FindPropertyById(cls, name, /*walkSuper=*/true, 32, 1024);
+    int32_t elem = 0, off = -1;
+    if (!f || !Ptr(f, ue::kFFieldClass) || !Rd(f + ue::kPropElementSize, &elem) || !Rd(f + ue::kPropOffset, &off) ||
+        elem != size || off < 0x28 || static_cast<uint32_t>(off) > kMaxPropOffset || (off % 8) != 0)
+        return false;
+    *out = static_cast<uint32_t>(off);
+    return true;
 }
 
-// TWeakObjectPtr {ObjectIndex, SerialNumber} -> the object if still the same live one.
-uint8_t* ResolveWeak(const uint8_t* weak)
-{
-    int32_t idx = -1, serial = 0, num = 0;
-    if (!Rd(weak, &idx) || !Rd(weak + 4, &serial) || idx < 0 || serial == 0) return nullptr;
-    uint8_t* const* chunks = nullptr;
-    if (!Rd(s.objArray + kArrayNum, &num) || idx >= num || !Rd(s.objArray + kArrayChunks, &chunks) || !chunks) return nullptr;
-    uint8_t* chunk = nullptr;
-    if (!Rd(chunks + idx / kChunkItems, &chunk) || !chunk) return nullptr;
-    const uint8_t* const item = chunk + kItemSize * (idx % kChunkItems);
-    uint8_t* obj = nullptr;
-    int32_t flags = 0, itemSerial = 0;
-    if (!Rd(item, &obj) || !obj || !Rd(item + kItemFlags, &flags) || (flags & kItemDead) || !Rd(item + kItemSerial, &itemSerial) ||
-        itemSerial != serial)
-        return nullptr;
-    return obj;
-}
+uint8_t* ResolveWeak(const uint8_t* weak) { return guard::ResolveWeakObject(s.objArray, weak); }
 
 // Names and offsets, from the first candidate character asked by a COND_IsDocked_C (game thread). Names are made by the
 // engine as their objects load: a missing one is looked up again on the next candidate; an offset that is not found turns
@@ -206,14 +144,14 @@ bool Resolve(const uint8_t* pawn)
     if (!L.parallelName.valid() || !L.furnitureName.valid() || !L.undockName.valid() || !L.dockName.valid()) return false;
     const NameId nSm = Lookup(L"StateMachineComponent"), nInst = Lookup(L"StateMachineInstance"),
                  nCur = Lookup(L"CurrentState"), nTags = Lookup(L"GameplayTags");
-    const uint8_t* const pawnCls = Ptr(pawn, kObjClass);
+    const uint8_t* const pawnCls = Ptr(pawn, ue::kObjClass);
     uint32_t smComp = 0, smInstance = 0, current = 0, tags = 0;
     const uint8_t* comp = nullptr;
     const uint8_t* inst = nullptr;
     bool ok = nSm.valid() && nInst.valid() && nCur.valid() && nTags.valid() && PropOffset(pawnCls, nSm, 8, &smComp) &&
               PropOffset(pawnCls, nTags, 0x20, &tags) && (comp = Ptr(pawn, smComp)) != nullptr &&
-              PropOffset(Ptr(comp, kObjClass), nInst, 8, &smInstance) && (inst = Ptr(comp, smInstance)) != nullptr &&
-              PropOffset(Ptr(inst, kObjClass), nCur, 8, &current);
+              PropOffset(Ptr(comp, ue::kObjClass), nInst, 8, &smInstance) && (inst = Ptr(comp, smInstance)) != nullptr &&
+              PropOffset(Ptr(inst, ue::kObjClass), nCur, 8, &current);
     if (!ok) {
         L.failed = true;
         Log("[standup] the state machine's or the tags' reflection data not found as expected: FurnitureStandUpFix off");
@@ -255,7 +193,7 @@ bool Stuck(uint8_t* pawn, const uint8_t* frame)
     Layout& L = s.lay;
     if (!L.condName.valid()) L.condName = Lookup(L"COND_IsDocked_C");
     const uint8_t* const caller = Ptr(frame, kFrameObject);
-    if (!L.condName.valid() || !caller || !(NameAt(Ptr(caller, kObjClass) + kObjName) == L.condName)) return false;
+    if (!L.condName.valid() || !caller || !(ue::NameOf(ue::ClassOf(caller)) == L.condName)) return false;
     if (!Resolve(pawn)) return false;
     const uint8_t* const actor = ResolveWeak(dock + s.weakOff);
     if (!actor || !IsA(actor, L.furnitureName)) return false;
@@ -270,8 +208,8 @@ void LogApplied(const uint8_t* pawn)
 {
     if (g_named >= 8) return;
     ++g_named;
-    const uint8_t* const cls = Ptr(pawn, kObjClass);
-    const NameId n = NameAt(pawn + kObjName), c = NameAt(cls + kObjName);
+    const uint8_t* const cls = ue::ClassOf(pawn);
+    const NameId n = ue::NameOf(pawn), c = ue::NameOf(cls);
     Log("[standup] a character left seated with a pending stand-up (sit state 5, state machine in its main state, no Dock "
         "input) is led through the seated state to its stand-up (pawn %p, name id %u_%u, class name id %u)",
         static_cast<const void*>(pawn), n.index, n.number, c.index);
@@ -328,7 +266,9 @@ bool Discover(const GameModule& game, FurnitureStandUpInfo* out)
 
 }  // namespace
 
+#ifdef OPF_SELFTEST
 bool FurnitureStandUpDiscover(const GameModule& game, FurnitureStandUpInfo* out) { return Discover(game, out); }
+#endif
 
 bool InstallFurnitureStandUpFix(bool beforeGameCode, bool enabled)
 {
@@ -343,23 +283,20 @@ bool InstallFurnitureStandUpFix(bool beforeGameCode, bool enabled)
     if (!s.fname || !s.objArray) return Fail(!s.fname ? "FName's constructor not found" : "GUObjectArray not found");
     uint8_t* const stub = AllocNearGame(kStubSize);
     if (!stub) return Fail("no free memory near the game's code");
-    const int64_t rel = stub - (d.site + 5);
-    if (rel != static_cast<int32_t>(rel)) {
+    if (!util::FitsRel32(d.site + 5, stub)) {
         FreeOwnCode(stub);
         return Fail("the stub is out of reach");
     }
-    void* const hook = reinterpret_cast<void*>(&Hook);
-    const uint8_t jmpAbs[6] = {0xFF, 0x25, 0, 0, 0, 0};
-    memcpy(stub, jmpAbs, 6);
-    memcpy(stub + 6, &hook, 8);
-    if (!rollback::SealExecMemoryOrFree(stub, kStubSize, "standup"))
+    x64::Emitter em(stub, kStubSize);
+    em.jmpAbs(reinterpret_cast<void*>(&Hook));
+    if (!em.ok() || !rollback::SealExecMemoryOrFree(stub, kStubSize, "standup"))
         return Fail("could not make stub executable");
     s.original = reinterpret_cast<GetterFn>(d.getter);
     s.dockOff = d.dockOff;
     s.weakOff = d.weakOff;
     s.stateOff = d.stateOff;
     s.stub = stub;
-    const int32_t rel32 = static_cast<int32_t>(rel);
+    const auto rel32 = static_cast<int32_t>(stub - (d.site + 5));
     const rollback::PatchSite site = rollback::PatchSite::MakeCode(d.site + 1, &rel32, 4);
     const rollback::RollbackOutcome outcome = rollback::ApplyPatchTransaction(
         std::span<const rollback::PatchSite>(&site, 1), stub, {}, /*liveExposed=*/false, "standup");
@@ -397,6 +334,7 @@ void LogFurnitureStandUpStats()
         static_cast<unsigned long long>(a), static_cast<unsigned long long>(c), static_cast<unsigned long long>(f));
 }
 
+#ifdef OPF_SELFTEST
 // ---- self-test: the decision on fakes (after the install on the mapped exe; the original getter replaced by a fake) ----
 void FurnitureStandUpTestSetup(void* fakeGetter, void* fakeFname, uint8_t* fakeArray, uint32_t dockOff, uint32_t weakOff,
                                uint32_t stateOff)
@@ -418,5 +356,6 @@ void FurnitureStandUpTestSetup(void* fakeGetter, void* fakeFname, uint8_t* fakeA
 uint8_t FurnitureStandUpTestAsk(void* pawn, void* frame) { return Hook(static_cast<uint8_t*>(pawn), static_cast<uint8_t*>(frame)); }
 uint64_t FurnitureStandUpTestApplied() { return g_applied.load(); }
 bool FurnitureStandUpTestResolved() { return s.lay.resolved; }
+#endif  // OPF_SELFTEST
 
 }  // namespace opf

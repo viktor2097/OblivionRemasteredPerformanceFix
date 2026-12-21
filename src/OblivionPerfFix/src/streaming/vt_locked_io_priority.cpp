@@ -29,7 +29,10 @@
 // Pure UE 5.3 engine fix: zero visual compromises (r.VT.SyncProduceLockedTiles stays 1), zero VRAM cost,
 // zero hardcoded addresses, .pdata-unwind-safe call-site redirects.
 #include "common.h"
+#include "detour.h"
+#include "pattern.h"
 #include "rollback_safe.h"
+#include "util.h"
 
 #include <algorithm>
 #include <atomic>
@@ -154,13 +157,6 @@ int CountInt32Reads(const GameModule& game, const uint8_t* var)
     return reads;
 }
 
-uint32_t ReadU32(const uint8_t* p)
-{
-    uint32_t v = 0;
-    memcpy(&v, p, sizeof v);
-    return v;
-}
-
 bool DiscoverCvars(const GameModule& game, DiscoveredSites* out, const char** why)
 {
     uint8_t* const vtHigh = FindInt32CvarRef(game, L"r.VT.IOPriority_HighPagePri", why);
@@ -223,7 +219,7 @@ bool DiscoverIoStoreHooks(const GameModule& game, DiscoveredSites* out, const ch
         *why = "LeaveCriticalSection IAT mismatch";
         return false;
     }
-    const uint32_t csOff = ReadU32(leaveSeq + 3);
+    const uint32_t csOff = util::ReadUnaligned<uint32_t>(leaveSeq + 3);
 
     // 2. Read CompletedCompressedBlocks.Head / Tail offsets from the tail-append sequence just before leaveSeq:
     //   48 8B 86 <tailOff> 48 85 C0 75 09 48 89 9E <headOff> EB 03 48 89 18 48 89 9E <tailOff>
@@ -235,9 +231,9 @@ bool DiscoverIoStoreHooks(const GameModule& game, DiscoveredSites* out, const ch
         *why = "CompletedCompressedBlocks append sequence not uniquely found";
         return false;
     }
-    const uint32_t tailOff = ReadU32(appendHits[0] + 3);
-    const uint32_t headOff = ReadU32(appendHits[0] + 15);
-    const uint32_t tailOff2 = ReadU32(appendHits[0] + 27);
+    const uint32_t tailOff = util::ReadUnaligned<uint32_t>(appendHits[0] + 3);
+    const uint32_t headOff = util::ReadUnaligned<uint32_t>(appendHits[0] + 15);
+    const uint32_t tailOff2 = util::ReadUnaligned<uint32_t>(appendHits[0] + 27);
     if (tailOff != tailOff2 || tailOff != headOff + 8) {
         *why = "CompletedCompressedBlocks head/tail offsets inconsistent";
         return false;
@@ -248,7 +244,7 @@ bool DiscoverIoStoreHooks(const GameModule& game, DiscoveredSites* out, const ch
     const Pattern loadHeadPat = ParsePattern("4C 8B B6 ?? ?? 00 00");
     bool headLoadMatched = false;
     for (uint8_t* h : FindAll(afterLeave, loadHeadPat)) {
-        if (ReadU32(h + 3) == headOff) { headLoadMatched = true; break; }
+        if (util::ReadUnaligned<uint32_t>(h + 3) == headOff) { headLoadMatched = true; break; }
     }
     if (!headLoadMatched) {
         *why = "CompletedCompressedBlocks.Head load after LeaveCriticalSection not found";
@@ -261,8 +257,8 @@ bool DiscoverIoStoreHooks(const GameModule& game, DiscoveredSites* out, const ch
         *why = "CompressedBlock bFailed/bCancelled check not uniquely found";
         return false;
     }
-    const uint32_t blockFailedOff = ReadU32(flagHits[0] + 4);
-    const uint32_t blockCancelledOff = ReadU32(flagHits[0] + 11);
+    const uint32_t blockFailedOff = util::ReadUnaligned<uint32_t>(flagHits[0] + 4);
+    const uint32_t blockCancelledOff = util::ReadUnaligned<uint32_t>(flagHits[0] + 11);
 
     // 3. Read ScatterList offsets (+0x58 inline, +0x98 heap, +0xA0 num, stride 0x20) in GetCompletedRequests loop:
     const Pattern scatterPat = ParsePattern(
@@ -404,67 +400,31 @@ bool DiscoverIoStoreHooks(const GameModule& game, DiscoveredSites* out, const ch
     return true;
 }
 
-void EmitAbsJumpStub(uint8_t* stub, const void* target)
-{
-    // FF 25 00 00 00 00 <uint64_t target>: 14-byte indirect tail jump, preserves RSP and all registers.
-    stub[0] = 0xFF;
-    stub[1] = 0x25;
-    stub[2] = 0x00;
-    stub[3] = 0x00;
-    stub[4] = 0x00;
-    stub[5] = 0x00;
-    const uint64_t addr = reinterpret_cast<uint64_t>(target);
-    memcpy(stub + 6, &addr, sizeof addr);
-}
-
-bool Rel32Fits(const uint8_t* fromNext, const uint8_t* to, int32_t* outRel)
-{
-    const intptr_t diff = to - fromNext;
-    if (diff < INT32_MIN || diff > INT32_MAX) return false;
-    *outRel = static_cast<int32_t>(diff);
-    return true;
-}
-
 int32_t MaxScatterPriorityImpl(const uint8_t* block, uint32_t cancelledOff, uint32_t failedOff,
                                uint32_t inlineOff, uint32_t heapOff, uint32_t numOff,
                                uint32_t sizeOff, uint32_t reqPriOff)
 {
     if (!block) return INT32_MIN;
     if (block[cancelledOff] || block[failedOff]) return INT32_MIN;
-    int32_t count = 0;
-    memcpy(&count, block + numOff, sizeof count);
+    const int32_t count = util::ReadUnaligned<int32_t>(block + numOff);
     if (count <= 0 || count > kMaxScatterEntries) return INT32_MIN;
-    const uint8_t* secondary = nullptr;
-    memcpy(&secondary, block + heapOff, sizeof secondary);
+    const uint8_t* const secondary = util::ReadUnaligned<const uint8_t*>(block + heapOff);
     const uint8_t* const base = secondary ? secondary : (block + inlineOff);
     int32_t maxPri = INT32_MIN;
     for (int32_t i = 0; i < count; ++i) {
         const uint8_t* const entry = base + static_cast<size_t>(i) * 0x20u;
         // Partial-block cancel zeroes entry->Size (+0x18) while leaving entry->Request (+0x00) dangling.
-        uint64_t entrySize = 0;
-        memcpy(&entrySize, entry + sizeOff, sizeof entrySize);
-        if (entrySize == 0) continue;
-        const uint8_t* req = nullptr;
-        memcpy(&req, entry, sizeof req);
+        if (util::ReadUnaligned<uint64_t>(entry + sizeOff) == 0) continue;
+        const uint8_t* const req = util::ReadUnaligned<const uint8_t*>(entry);
         if (!req) continue;
-        int32_t pri = INT32_MIN;
-        memcpy(&pri, req + reqPriOff, sizeof pri);
+        const int32_t pri = util::ReadUnaligned<int32_t>(req + reqPriOff);
         if (pri > maxPri) maxPri = pri;
     }
     return maxPri;
 }
 
-uint8_t* GetNextBlock(const uint8_t* block)
-{
-    uint8_t* next = nullptr;
-    memcpy(&next, block, sizeof next);
-    return next;
-}
-
-void SetNextBlock(uint8_t* block, uint8_t* next)
-{
-    memcpy(block, &next, sizeof next);
-}
+inline uint8_t* GetNextBlock(const uint8_t* block) { return util::ReadUnaligned<uint8_t*>(block); }
+inline void SetNextBlock(uint8_t* block, uint8_t* next) { util::WriteUnaligned<uint8_t*>(block, next); }
 
 // Anti-starvation stable in-place partition of CompletedCompressedBlocks (singly linked via offset 0):
 // leaves any leading urgent blocks AND the oldest ordinary block in place, then promotes subsequent
@@ -675,16 +635,15 @@ bool InstallVtLockedIoPriority(bool beforeGameCode)
     }
     uint8_t* const leaveStub = stubMem;
     uint8_t* const setupStub = stubMem + 16;
-    int32_t relLeave = 0, relSetup1 = 0, relSetup2 = 0;
-    if (!Rel32Fits(sites.leaveCsCall + 5, leaveStub, &relLeave) ||
-        !Rel32Fits(sites.setupCall1 + 5, setupStub, &relSetup1) ||
-        !Rel32Fits(sites.setupCall2 + 5, setupStub, &relSetup2)) {
+    if (!util::FitsRel32(sites.leaveCsCall + 5, leaveStub) ||
+        !util::FitsRel32(sites.setupCall1 + 5, setupStub) ||
+        !util::FitsRel32(sites.setupCall2 + 5, setupStub)) {
         FreeOwnCode(stubMem);
         Log("[vtio] IoStore priority hooks not installed: near stub out of rel32 range");
         return anyApplied;
     }
-    EmitAbsJumpStub(leaveStub, reinterpret_cast<const void*>(&LeaveCsAndPrioritizeHook));
-    EmitAbsJumpStub(setupStub, reinterpret_cast<const void*>(&ScatterTaskSetupHook));
+    x64::Emitter(leaveStub, 16).jmpAbs(reinterpret_cast<const void*>(&LeaveCsAndPrioritizeHook));
+    x64::Emitter(setupStub, 16).jmpAbs(reinterpret_cast<const void*>(&ScatterTaskSetupHook));
     if (!rollback::SealExecMemoryOrFree(stubMem, 64, "vtio")) {
         Log("[vtio] IoStore priority hooks not installed: SealExecMemory stub failed");
         return anyApplied;
@@ -697,11 +656,11 @@ bool InstallVtLockedIoPriority(bool beforeGameCode)
     g_useHiPriThreads = sites.useHiPriThreads;
 
     uint8_t leaveBytes[6] = {0xE8, 0, 0, 0, 0, 0x90};
-    memcpy(leaveBytes + 1, &relLeave, 4);
+    util::WriteUnaligned<int32_t>(leaveBytes + 1, static_cast<int32_t>(leaveStub - (sites.leaveCsCall + 5)));
     uint8_t setup1Bytes[5] = {0xE8, 0, 0, 0, 0};
-    memcpy(setup1Bytes + 1, &relSetup1, 4);
+    util::WriteUnaligned<int32_t>(setup1Bytes + 1, static_cast<int32_t>(setupStub - (sites.setupCall1 + 5)));
     uint8_t setup2Bytes[5] = {0xE8, 0, 0, 0, 0};
-    memcpy(setup2Bytes + 1, &relSetup2, 4);
+    util::WriteUnaligned<int32_t>(setup2Bytes + 1, static_cast<int32_t>(setupStub - (sites.setupCall2 + 5)));
 
     const rollback::PatchSite patchSites[3] = {
         rollback::PatchSite::MakeCode(sites.leaveCsCall, leaveBytes, sizeof leaveBytes),
@@ -755,6 +714,7 @@ void LogVtLockedIoPriorityStats()
         static_cast<unsigned long long>(g_normalScatters.load(std::memory_order_relaxed)));
 }
 
+#ifdef OPF_SELFTEST
 // ---- Self-test entry points ----
 bool VtLockedIoTestDiscover(const GameModule& game, VtLockedIoInfoOut* out, const char** why)
 {
@@ -1064,5 +1024,6 @@ int VtLockedIoTestUnit()
     g_testTg = nullptr;
     return fail;
 }
+#endif
 
 }  // namespace opf

@@ -83,7 +83,10 @@
 // off with a log line); see the patterns below. Calls are redirected through stubs placed so that only the two high
 // bytes of each rel32 change (one atomic write where possible, as ClothConfigCache does).
 #include "common.h"
+#include "detour.h"
+#include "pattern.h"
 #include "rollback_safe.h"
+#include "util.h"
 
 #include <algorithm>
 #include <atomic>
@@ -252,8 +255,10 @@ std::atomic<int32_t> g_lumenCapacity[kLumenSites];  // largest ArrayMax seen per
 // LumenGroupsPrior (entries; 0 = off) and its commit gate; set once a second from the ini (SetLumenGroupsPrior).
 std::atomic<int64_t> g_lumenGroupsPrior{0};
 std::atomic<int64_t> g_lumenPriorRoomMB{2048};  // commit room that must be left beyond the prior's block
+#ifdef OPF_SELFTEST
 std::atomic<int64_t> g_priorTestRoomMB{-1};     // self-test only: pretend commit room (MB); -1 = the monitor's sample, -2 = unknown
 std::atomic<int64_t> g_priorTestFreeMB{-1};     // self-test only: pretend available commit (MB, without page file growth)
+#endif
 // The last prior decision, logged by the monitor thread (the grow runs on a worker inside the Lumen task the render thread
 // waits for: no file write there). seq counts decisions; the fields are those of the latest.
 std::atomic<uint64_t> g_priorSeq{0}, g_priorTaken{0}, g_priorRefused{0};
@@ -273,7 +278,6 @@ constexpr size_t kGrowRing = 32;
 LumenGrowEvt g_growRing[kGrowRing]{};
 uint64_t g_growHead = 0, g_growTail = 0;
 SRWLOCK g_growLock = SRWLOCK_INIT;
-LARGE_INTEGER g_growFreq{};
 const char* const kLumenArrayNames[kLumenSites] = {"PrimitiveGroups", "Heightfields", "MeshCards", "Cards", "PageTable"};
 
 // TArray<T> header after the data pointer: int32 ArrayNum at +8, int32 ArrayMax at +12.
@@ -283,11 +287,9 @@ void NoteCapacity(int site, const void* array)
     const int32_t max = *reinterpret_cast<const int32_t*>(static_cast<const uint8_t*>(array) + 12);
     if (site == 0) {
         const int32_t num = *reinterpret_cast<const int32_t*>(static_cast<const uint8_t*>(array) + 8);
-        int32_t peak = g_lumenPeakGroups.load(std::memory_order_relaxed);
-        while (num > peak && !g_lumenPeakGroups.compare_exchange_weak(peak, num, std::memory_order_relaxed)) {}
+        util::AtomicMax(g_lumenPeakGroups, num);
     }
-    int32_t seen = g_lumenCapacity[site].load(std::memory_order_relaxed);
-    while (max > seen && !g_lumenCapacity[site].compare_exchange_weak(seen, max, std::memory_order_relaxed)) {}
+    util::AtomicMax(g_lumenCapacity[site], max);
 }
 std::atomic<uint32_t> g_uploadLag{0};      // 0 = the game's 20 frames
 std::atomic<uint32_t> g_uploadGateLag{0};  // LoadPeakKeepsBack: the lag kept in frames that are not a loading screen (0 = none)
@@ -331,17 +333,14 @@ using GrowFn = void (*)(void* array, int32_t oldNum);
 using QuantizeSizeFn = size_t (*)(size_t count, uint32_t alignment);
 using ReallocFn = void* (*)(void* original, size_t count, uint32_t alignment);
 
+#ifdef OPF_SELFTEST
 QuantizeSizeFn g_testQuantizeFn = nullptr;
 ReallocFn g_testReallocFn = nullptr;
 size_t g_parallelMinBytes = kLumenParallelMinBytes;
 size_t g_parallelChunkBytes = kLumenParallelChunkBytes;
 bool g_lumenGrowOverridden = false;
 
-// Bounded lock-free async free pool for huge (>= 32 MiB) superseded PrimitiveGroups buffers:
-// FMallocBinned2::Realloc(ptr, 0, 8) for 64 KiB+ OS blocks bypasses TLS, marks the hash entry under
-// FMallocBinned2::Mutex, releases the lock, and runs BinnedFreeToOS -> VirtualFree unlocked — 100% safe
-// on a Win32 threadpool worker. Offloading avoids a 11-35 ms MmWorkingSetLock + TLB shootdown stall on
-// the Lumen worker while RenderThread blocks in FTask::Wait (exe+0x1FE2CD8).
+// Test-only opt-in async free pool (production frees GMalloc synchronously so teardown can never race).
 struct LumenAsyncFreeSlot {
     std::atomic<bool> inUse{false};
     ReallocFn reallocFn = nullptr;
@@ -386,6 +385,10 @@ bool TryScheduleLumenAsyncFree(ReallocFn reallocFn, void* oldData)
     g_lumenAsyncFreeFallback.fetch_add(1, std::memory_order_relaxed);
     return false;
 }
+#else
+constexpr size_t g_parallelMinBytes = kLumenParallelMinBytes;
+constexpr size_t g_parallelChunkBytes = kLumenParallelChunkBytes;
+#endif
 
 struct ParallelCopyCtx {
     uint8_t* dst;
@@ -481,6 +484,7 @@ LumenGrowStatus TryParallelLumenGrow(void* array, int32_t oldNum, int32_t effNum
     if (outInPlace) *outInPlace = false;
     QuantizeSizeFn quantizeFn = nullptr;
     ReallocFn reallocFn = nullptr;
+#ifdef OPF_SELFTEST
     if (g_testQuantizeFn && g_testReallocFn) {
         quantizeFn = g_testQuantizeFn;
         reallocFn = g_testReallocFn;
@@ -490,6 +494,11 @@ LumenGrowStatus TryParallelLumenGrow(void* array, int32_t oldNum, int32_t effNum
     } else {
         return LumenGrowStatus::FallbackToStock;
     }
+#else
+    if (!g.lumenQuantizeFn || !g.lumenReallocFn) return LumenGrowStatus::FallbackToStock;
+    quantizeFn = reinterpret_cast<QuantizeSizeFn>(g.lumenQuantizeFn);
+    reallocFn = reinterpret_cast<ReallocFn>(g.lumenReallocFn);
+#endif
 
     auto* const dataSlot = static_cast<void**>(array);
     void* const oldData = dataSlot[0];
@@ -651,18 +660,16 @@ LumenGrowStatus TryParallelLumenGrow(void* array, int32_t oldNum, int32_t effNum
     // Keep production GMalloc frees synchronous so no Win32 threadpool callback can call
     // FMemory::Realloc during engine allocator teardown (OsPageCache already offloads the underlying VirtualFree
     // safely on its OS release thread without touching GMalloc). Keep test-only opt-in for unit tests.
+    bool asyncFreed = false;
+#ifdef OPF_SELFTEST
     const size_t testMin = g_testAsyncFreeMinBytes.load(std::memory_order_relaxed);
     const size_t asyncThresh = testMin ? testMin : kLumenAsyncFreeMinBytes;
     const bool allowAsync = g_lumenOn.load(std::memory_order_relaxed) &&
                             copyBytes >= asyncThresh &&
                             (g_testReallocFn != nullptr && g_testAllowAsyncFree.load(std::memory_order_relaxed));
-    bool asyncFreed = false;
-    if (allowAsync) {
-        asyncFreed = TryScheduleLumenAsyncFree(reallocFn, oldData);
-    }
-    if (!asyncFreed) {
-        reallocFn(oldData, 0, kLumenGroupAlign);
-    }
+    if (allowAsync) asyncFreed = TryScheduleLumenAsyncFree(reallocFn, oldData);
+#endif
+    if (!asyncFreed) reallocFn(oldData, 0, kLumenGroupAlign);
     if (outWorkers) *outWorkers = workers;
     if (outAsyncFree) *outAsyncFree = asyncFreed;
     return LumenGrowStatus::Handled;
@@ -696,8 +703,9 @@ void LumenGrow(void* array, int32_t oldNum)
         const int64_t prior = g_lumenGroupsPrior.load(std::memory_order_relaxed);
         if (prior > want && num >= prior / 32) {
             uint64_t room = 0, avail = 0;
-            const int64_t test = g_priorTestRoomMB.load(std::memory_order_relaxed);
             bool known = false;
+#ifdef OPF_SELFTEST
+            const int64_t test = g_priorTestRoomMB.load(std::memory_order_relaxed);
             if (test >= 0) {
                 room = static_cast<uint64_t>(test) << 20;
                 const int64_t testFree = g_priorTestFreeMB.load(std::memory_order_relaxed);
@@ -706,6 +714,9 @@ void LumenGrow(void* array, int32_t oldNum)
             } else if (test == -1) {
                 known = LatestCommitRoom(&room, &avail);
             }
+#else
+            known = LatestCommitRoom(&room, &avail);
+#endif
             const uint64_t block = static_cast<uint64_t>(prior) * 80;
             const uint64_t need = block + (static_cast<uint64_t>(g_lumenPriorRoomMB.load(std::memory_order_relaxed)) << 20);
             const bool take = known && room >= need && avail >= block;
@@ -722,8 +733,7 @@ void LumenGrow(void* array, int32_t oldNum)
         if (want > kMaxGroupsCapacity) want = kMaxGroupsCapacity;
     }
     const int32_t oldMax = hdr[1];
-    LARGE_INTEGER t0{}, t1{};
-    QueryPerformanceCounter(&t0);
+    const uint64_t t0 = util::NowTicks();
     const int64_t basis = want * 8 / 11;  // the game's slack turns this into ~want
     const bool enlarged = basis > num;
     const int32_t effNum = enlarged ? static_cast<int32_t>(basis) : num;
@@ -745,22 +755,20 @@ void LumenGrow(void* array, int32_t oldNum)
             reinterpret_cast<GrowFn>(g.lumenGrowOriginal)(array, oldNum);
         }
     }
-    QueryPerformanceCounter(&t1);
+    const uint64_t t1 = util::NowTicks();
     const int32_t newMax = hdr[1];
-    const uint64_t durQpc = t1.QuadPart > t0.QuadPart ? static_cast<uint64_t>(t1.QuadPart - t0.QuadPart) : 0ull;
-    if (g_growFreq.QuadPart == 0) QueryPerformanceFrequency(&g_growFreq);
-    const uint64_t durUs = g_growFreq.QuadPart ? QpcToMicroseconds(durQpc, static_cast<uint64_t>(g_growFreq.QuadPart)) : 0ull;
+    const uint64_t durQpc = t1 > t0 ? (t1 - t0) : 0ull;
+    const uint64_t durUs = QpcToMicroseconds(durQpc, util::QpcFreq());
     if (durUs >= 1000 || newMax >= 500000) {
         AcquireSRWLockExclusive(&g_growLock);
         g_growRing[g_growHead % kGrowRing] =
-            LumenGrowEvt{static_cast<uint64_t>(t1.QuadPart), durQpc, num, oldMax, newMax, static_cast<uint8_t>(enlarged ? 1 : 0),
+            LumenGrowEvt{t1, durQpc, num, oldMax, newMax, static_cast<uint8_t>(enlarged ? 1 : 0),
                          static_cast<uint8_t>(parWorkers > 255 ? 255 : parWorkers), static_cast<uint8_t>(asyncFree ? 1 : 0),
                          static_cast<uint8_t>(inPlace ? 1 : 0)};
         ++g_growHead;
         ReleaseSRWLockExclusive(&g_growLock);
     }
-    int32_t peak = g_lumenPeakGroups.load(std::memory_order_relaxed);
-    while (num > peak && !g_lumenPeakGroups.compare_exchange_weak(peak, num, std::memory_order_relaxed)) {}
+    util::AtomicMax(g_lumenPeakGroups, num);
     NoteCapacity(0, array);
 }
 
@@ -789,22 +797,25 @@ KeptBuffer g_kept[kKeptSlots];
 uint64_t g_keptTick = 0;
 SRWLOCK g_keptLock = SRWLOCK_INIT;
 std::atomic<bool> g_gpuSceneOn{false};
+#ifdef OPF_SELFTEST
 std::atomic<int64_t> g_gsTestVramFree{-1};   // self-test seam: >= 0 overrides LatestGameVram free bytes
 std::atomic<uint64_t> g_gsTestNowUs{0};      // self-test seam: clock when g_gsTestVramFree >= 0
+#endif
 
 uint64_t GpuSceneNowUs()
 {
+#ifdef OPF_SELFTEST
     if (g_gsTestVramFree.load(std::memory_order_relaxed) >= 0) return g_gsTestNowUs.load(std::memory_order_relaxed);
-    static const uint64_t freq = [] { LARGE_INTEGER f; QueryPerformanceFrequency(&f); return static_cast<uint64_t>(f.QuadPart); }();
-    LARGE_INTEGER c;
-    QueryPerformanceCounter(&c);
-    return QpcToMicroseconds(static_cast<uint64_t>(c.QuadPart), freq);
+#endif
+    return util::NowUs();
 }
 
 bool InstanceVramHeadroomOk()
 {
+#ifdef OPF_SELFTEST
     const int64_t testFree = g_gsTestVramFree.load(std::memory_order_relaxed);
     if (testFree >= 0) return static_cast<uint64_t>(testFree) >= kInstanceVramMarginBytes;
+#endif
     uint64_t used = 0, budget = 0;
     return LatestGameVram(&used, &budget) && budget > used && (budget - used) >= kInstanceVramMarginBytes;
 }
@@ -814,8 +825,10 @@ bool InstanceVramHeadroomOk()
 // yet (cold startup / headless selftest), fall back to stock GpuSceneKeepCapacity behavior.
 bool InstanceVramPeakOk()
 {
+#ifdef OPF_SELFTEST
     const int64_t testFree = g_gsTestVramFree.load(std::memory_order_relaxed);
     if (testFree >= 0) return static_cast<uint64_t>(testFree) >= kInstanceVramMarginBytes;
+#endif
     uint64_t used = 0, budget = 0;
     if (!LatestGameVram(&used, &budget) || budget == 0) return true;
     return budget > used && (budget - used) >= kInstanceVramMarginBytes;
@@ -919,9 +932,7 @@ uint32_t GpuSceneKeep(int kind, const void* key, uint32_t need, bool fresh)
         } else {
             slot->lowSinceUs = 0;
         }
-        uint32_t largest = g_gsLargest[kind].load(std::memory_order_relaxed);
-        while (slot->capacity > largest &&
-               !g_gsLargest[kind].compare_exchange_weak(largest, slot->capacity, std::memory_order_relaxed)) {}
+        util::AtomicMax(g_gsLargest[kind], slot->capacity);
     }
     ReleaseSRWLockExclusive(&g_keptLock);
     return use;
@@ -985,29 +996,18 @@ uint64_t UploadLag(uint64_t gameLag)
     return lag > gameLag ? lag : gameLag;
 }
 
-uint64_t UploadMicroseconds()
-{
-    static const uint64_t freq = [] { LARGE_INTEGER f; QueryPerformanceFrequency(&f); return static_cast<uint64_t>(f.QuadPart); }();
-    LARGE_INTEGER c;
-    QueryPerformanceCounter(&c);
-    return QpcToMicroseconds(static_cast<uint64_t>(c.QuadPart), freq);
-}
-
 void UploadTimed(uint64_t us)
 {
-    for (std::atomic<uint64_t>* m : {&g_uploadCleanMaxUs, &g_uploadRampMaxUs}) {
-        if (m == &g_uploadRampMaxUs && !g_uploadRampStart.load(std::memory_order_relaxed)) continue;
-        uint64_t old = m->load(std::memory_order_relaxed);
-        while (us > old && !m->compare_exchange_weak(old, us)) {}
-    }
+    util::AtomicMax(g_uploadCleanMaxUs, us);
+    if (g_uploadRampStart.load(std::memory_order_relaxed)) util::AtomicMax(g_uploadRampMaxUs, us);
 }
 
 void UploadBuddyClean(void* allocator, uint64_t frameLag)
 {
     g_uploadCleanups.fetch_add(1, std::memory_order_relaxed);
-    const uint64_t t0 = UploadMicroseconds();
+    const uint64_t t0 = util::NowUs();
     reinterpret_cast<BuddyCleanFn>(g.buddyClean)(allocator, UploadLag(frameLag));
-    UploadTimed(UploadMicroseconds() - t0);
+    UploadTimed(util::NowUs() - t0);
 }
 
 void UploadPoolClean(void* allocator, uint64_t frameLag, bool forceFree)
@@ -1020,9 +1020,9 @@ void UploadPoolClean(void* allocator, uint64_t frameLag, bool forceFree)
     g_uploadFrames.fetch_add(1, std::memory_order_relaxed);
     const uint64_t lag = UploadLag(frameLag);
     if (lag != kKeepForSession) g_uploadFreeing.fetch_add(1, std::memory_order_relaxed);  // spareup: kept pools may go
-    const uint64_t t0 = UploadMicroseconds();
+    const uint64_t t0 = util::NowUs();
     reinterpret_cast<PoolCleanFn>(g.poolClean)(allocator, lag, false);
-    UploadTimed(UploadMicroseconds() - t0);
+    UploadTimed(util::NowUs() - t0);
 }
 
 uint32_t Rva(const void* p) { return static_cast<uint32_t>(static_cast<const uint8_t*>(p) - Game().base); }
@@ -1235,9 +1235,8 @@ uint8_t* PlaceStubUnsealed(StubRegion& r, const uint8_t* original, void* hook)
         if (thunk && at < thunk + kThunkSize && thunk < at + kStubSize) taken = true;
         if (taken) continue;
         auto* const stub = reinterpret_cast<uint8_t*>(at);
-        const uint8_t jmp[6] = {0xFF, 0x25, 0, 0, 0, 0};
-        memcpy(stub, jmp, sizeof jmp);
-        memcpy(stub + sizeof jmp, &hook, sizeof hook);
+        x64::Emitter em(stub, kStubSize);
+        em.jmpAbs(hook);
         if (r.used < sizeof r.slots / sizeof r.slots[0]) r.slots[r.used++] = at;
         return stub;
     }
@@ -1246,12 +1245,9 @@ uint8_t* PlaceStubUnsealed(StubRegion& r, const uint8_t* original, void* hook)
 
 bool MakeRelCall5(const uint8_t* callSite, const uint8_t* target, uint8_t outInsn[5]) noexcept
 {
-    if (!callSite || !target) return false;
-    const int64_t rel = target - (callSite + 5);
-    if (rel != static_cast<int32_t>(rel)) return false;
+    if (!callSite || !target || !util::FitsRel32(callSite + 5, target)) return false;
     outInsn[0] = 0xE8;
-    const int32_t rel32 = static_cast<int32_t>(rel);
-    memcpy(outInsn + 1, &rel32, sizeof rel32);
+    util::WriteUnaligned<int32_t>(outInsn + 1, static_cast<int32_t>(target - (callSite + 5)));
     return true;
 }
 
@@ -1352,7 +1348,7 @@ uint8_t* AllocStubRegion(const char* tag)
 uint8_t* CallTo(uint8_t* from, size_t search, const void* fn)
 {
     for (uint8_t* p = from; p < from + search; ++p)
-        if (*p == 0xE8 && RipTarget(p, 1, 5) == fn) return p;
+        if (pat::FollowCall(p) == fn) return p;
     return nullptr;
 }
 
@@ -1480,6 +1476,7 @@ void SetGpuSceneKeepCapacityEnabled(bool enabled)
 }
 
 
+#ifdef OPF_SELFTEST
 bool GpuSceneInfo(GpuSceneFixInfo* out)
 {
     if (!g.gpuSceneFound) return false;
@@ -1508,6 +1505,7 @@ void GpuSceneTestOriginals(void* stride, void* resize)
     }
     if (resize) g.gsResizeFn = resize;
 }
+#endif
 
 bool ApplyLumenKeepCapacityFix(bool beforeGameCode)
 {
@@ -1604,7 +1602,9 @@ uint32_t UploadKeepLagFor(int keepFrames)
     return keepFrames <= 0 ? kKeepForSession : keepFrames > 20 ? static_cast<uint32_t>(keepFrames) : 0;
 }
 
+#ifdef OPF_SELFTEST
 uint64_t UploadLagTest(uint64_t gameLag) { return UploadLag(gameLag); }
+#endif
 
 uint32_t UploadCleanupFrames() { return g_uploadFrames.load(std::memory_order_relaxed); }
 bool UploadPoolFreeingCleanups(uint32_t* n)
@@ -1817,6 +1817,7 @@ void LogStreamChurnStats()
     memcpy(lastGs, now, sizeof now);
 }
 
+#ifdef OPF_SELFTEST
 bool StreamChurnInfo(StreamChurnFixInfo* out)
 {
     if (!g.lumenFound && !g.uploadFound) return false;
@@ -1889,6 +1890,7 @@ void StreamChurnWaitAsyncFrees()
 
 uint64_t LumenGrowAsyncFreeCount() { return g_lumenAsyncFrees.load(std::memory_order_relaxed); }
 uint64_t LumenGrowAsyncFallbackCount() { return g_lumenAsyncFreeFallback.load(std::memory_order_relaxed); }
+#endif
 
 void SetLumenGroupsPrior(int64_t entries, int minCommitRoomMB)
 {
@@ -1906,7 +1908,6 @@ void SetLumenGroupsPrior(int64_t entries, int minCommitRoomMB)
     }
     // Drain per-grow QPC timestamps (correlates with HitchLedger end_ms).
     {
-        if (g_growFreq.QuadPart == 0) QueryPerformanceFrequency(&g_growFreq);
         LumenGrowEvt batch[kGrowRing]{};
         size_t n = 0;
         AcquireSRWLockExclusive(&g_growLock);
@@ -1918,10 +1919,8 @@ void SetLumenGroupsPrior(int64_t entries, int minCommitRoomMB)
         ReleaseSRWLockExclusive(&g_growLock);
         for (size_t i = 0; i < n; ++i) {
             const LumenGrowEvt& e = batch[i];
-            const double endMs = g_growFreq.QuadPart ? (static_cast<double>(e.endQpc) * 1000.0 / static_cast<double>(g_growFreq.QuadPart)) : 0.0;
-            const double durMs = g_growFreq.QuadPart ? (static_cast<double>(e.durQpc) * 1000.0 / static_cast<double>(g_growFreq.QuadPart)) : 0.0;
             Log("[lumen-grow] end_ms=%.3f dur=%.3f ms num=%d max=%d->%d (%s, par=%u, inPlace=%u, asyncFree=%u)",
-                endMs, durMs, e.num, e.oldMax, e.newMax, e.enlarged ? "policy" : "stock",
+                util::TicksToMs(e.endQpc), util::TicksToMs(e.durQpc), e.num, e.oldMax, e.newMax, e.enlarged ? "policy" : "stock",
                 static_cast<unsigned>(e.parWorkers), static_cast<unsigned>(e.inPlace), static_cast<unsigned>(e.asyncFree));
         }
     }
@@ -1949,6 +1948,7 @@ void SetLumenGroupsPrior(int64_t entries, int minCommitRoomMB)
             freeMB / 1024.0, roomMB / 1024.0, blockMB, spare, more);
 }
 
+#ifdef OPF_SELFTEST
 void LumenPriorTestCommitRoom(int64_t roomMB, int64_t freeMB)
 {
     g_priorTestRoomMB = roomMB;
@@ -2154,5 +2154,6 @@ const char* StreamChurnTestRollback()
     FreeOwnCode(fakeExe);
     return fail;
 }
+#endif  // OPF_SELFTEST
 
 }  // namespace opf

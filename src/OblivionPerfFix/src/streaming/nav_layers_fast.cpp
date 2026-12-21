@@ -21,7 +21,10 @@
 //   - regs[k].layers and regs[k].neis are never read after Phase 3 (0x4181A97..0x418241B); they are only
 //     freed in the epilogue (0x4182370..0x4182395), so keeping them untouched avoids all Phase 3 rcAlloc churn.
 #include "common.h"
+#include "detour.h"
+#include "pattern.h"
 #include "rollback_safe.h"
+#include "util.h"
 
 #include <algorithm>
 #include <atomic>
@@ -203,8 +206,10 @@ thread_local Scratch t_scratch;
 std::atomic<uint64_t> g_calls{0};
 std::atomic<uint64_t> g_regions{0};
 std::atomic<uint64_t> g_merges{0};
+#ifdef OPF_SELFTEST
 uint8_t* g_site = nullptr;
 uint8_t* g_stub = nullptr;
+#endif
 bool g_installed = false;
 
 uint32_t FastMergeAndCompactImpl(RcLayerRegion* regs, intptr_t nregs, int32_t walkableHeight)
@@ -420,12 +425,11 @@ uint32_t FastMergeAndCompactImpl(RcLayerRegion* regs, intptr_t nregs, int32_t wa
 
 uint8_t* Discover(const GameModule& game, const char** why)
 {
-    const auto hits = FindAll(game.text, ParsePattern(kPhase3Entry));
-    if (hits.size() != 1) {
+    uint8_t* const site = pat::FindUnique(game.text, kPhase3Entry);
+    if (!site) {
         *why = "rcBuildHeightfieldLayers Phase 3 entry not uniquely found";
         return nullptr;
     }
-    uint8_t* const site = hits[0];
     if (site + kOffPhase5 + 8 > game.text.end) {
         *why = "site too close to .text end";
         return nullptr;
@@ -447,10 +451,12 @@ uint8_t* Discover(const GameModule& game, const char** why)
 
 }  // namespace
 
+#ifdef OPF_SELFTEST
 uint16_t NavLayersFastRunDirect(void* regs, intptr_t nregs, int32_t walkableHeight)
 {
     return static_cast<uint16_t>(FastMergeAndCompactImpl(static_cast<RcLayerRegion*>(regs), nregs, walkableHeight));
 }
+#endif
 
 bool InstallNavLayersFast(bool beforeGameCode)
 {
@@ -473,29 +479,19 @@ bool InstallNavLayersFast(bool beforeGameCode)
         return false;
     }
     // 36-byte inline patch at Phase 3 entry (exe+0x4181873), jumping to Phase 5 (exe+0x4181B4E).
-    const int64_t callDisp = stub - (site + 0x15);
-    const int64_t jmpDisp = (site + kOffPhase5) - (site + 0x24);
-    if (callDisp != static_cast<int32_t>(callDisp) || jmpDisp != static_cast<int32_t>(jmpDisp)) {
+    if (!util::FitsRel32(site + 0x15, stub) || !util::FitsRel32(site + 0x24, site + kOffPhase5)) {
         FreeOwnCode(stub);
         Log("[navlayers] rel32 out of range: NavLayersFast not installed");
         return false;
     }
 
     // 14-byte absolute indirect jump to FastMergeAndCompactImpl: ff 25 00 00 00 00 <addr64>
-    uint8_t stubCode[16];
-    memset(stubCode, 0xCC, sizeof stubCode);
-    stubCode[0] = 0xFF;
-    stubCode[1] = 0x25;
-    memset(stubCode + 2, 0, 4);
-    const uintptr_t fnAddr = reinterpret_cast<uintptr_t>(&FastMergeAndCompactImpl);
-    memcpy(stubCode + 6, &fnAddr, 8);
-    memcpy(stub, stubCode, sizeof stubCode);
+    memset(stub, 0xCC, 16);
+    x64::Emitter(stub, 16).jmpAbs(reinterpret_cast<const void*>(&FastMergeAndCompactImpl));
     if (!rollback::SealExecMemoryOrFree(stub, 16, "navlayers")) {
         Log("[navlayers] SealExecMemory failed: NavLayersFast not installed");
         return false;
     }
-    const int32_t callRel = static_cast<int32_t>(callDisp);
-    const int32_t jmpRel = static_cast<int32_t>(jmpDisp);
 
     uint8_t patch[36] = {
         0x4C, 0x89, 0xE1,                               // +00: mov rcx, r12
@@ -507,8 +503,8 @@ bool InstallNavLayersFast(bool beforeGameCode)
         0x44, 0x8B, 0x74, 0x24, 0x54,                   // +1A: mov r14d, [rsp+54h]
         0xE9, 0, 0, 0, 0,                               // +1F: jmp Phase5 (+0x2DB)
     };
-    memcpy(patch + 0x11, &callRel, 4);
-    memcpy(patch + 0x20, &jmpRel, 4);
+    util::WriteUnaligned<int32_t>(patch + 0x11, static_cast<int32_t>(stub - (site + 0x15)));
+    util::WriteUnaligned<int32_t>(patch + 0x20, static_cast<int32_t>((site + kOffPhase5) - (site + 0x24)));
 
     const rollback::PatchSite patchSite = rollback::PatchSite::MakeCode(site, patch, sizeof patch);
     const rollback::RollbackOutcome outcome = rollback::ApplyPatchTransaction(
@@ -517,8 +513,10 @@ bool InstallNavLayersFast(bool beforeGameCode)
         Log("[navlayers] WriteCode failed: NavLayersFast not installed");
         return false;
     }
+#ifdef OPF_SELFTEST
     g_site = site;
     g_stub = stub;
+#endif
     g_installed = true;
     Log("[navlayers] NavLayersFast installed: rcBuildHeightfieldLayers Phase3+4 exe+0x%X -> Phase5 exe+0x%X (stub 0x%p)",
         static_cast<unsigned>(site - game.base),
@@ -543,6 +541,7 @@ void LogNavLayersFastStats()
     lastMerges = m;
 }
 
+#ifdef OPF_SELFTEST
 bool NavLayersFastInfo(uint8_t** siteOut, uint8_t** stubOut)
 {
     if (!g_installed) return false;
@@ -550,5 +549,6 @@ bool NavLayersFastInfo(uint8_t** siteOut, uint8_t** stubOut)
     if (stubOut) *stubOut = g_stub;
     return true;
 }
+#endif
 
 }  // namespace opf

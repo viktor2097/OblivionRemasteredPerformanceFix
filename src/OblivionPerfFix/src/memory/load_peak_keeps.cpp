@@ -35,6 +35,7 @@
 // freeze subsystem not found): both keys then do nothing. The frame hook reads the freeze state only while a reader key is on.
 // [Fixes] LoadPeakKeepsBack = 0 (default until the release): off; 1: on. Live. Hidden LoadPeakKeepsBackMarginMB (512..8192, 2560).
 #include "common.h"
+#include "util.h"
 
 #include <atomic>
 #include <windows.h>
@@ -81,9 +82,7 @@ void LoadingStateFrame(bool travelPending)
     const bool known = ReadMenuFreeze(&named, &mode);
     const int now = LoadingStateOf(named, mode, travelPending, known);
     if (now == 1 && g_loadingNow.load(std::memory_order_relaxed) != 1) {
-        LARGE_INTEGER q;
-        QueryPerformanceCounter(&q);
-        g_loadingSince.store(static_cast<uint64_t>(q.QuadPart), std::memory_order_relaxed);
+        g_loadingSince.store(util::NowTicks(), std::memory_order_relaxed);
     } else if (now != 1) g_loadingSince.store(0, std::memory_order_relaxed);
     g_loadingNow.store(now, std::memory_order_relaxed);
 }

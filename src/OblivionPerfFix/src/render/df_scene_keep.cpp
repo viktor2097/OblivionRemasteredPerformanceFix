@@ -49,6 +49,7 @@
 // layout, as FrameGenCameraInfo). Each key's part is found on its own; a part not found once is not installed, with a log
 // line. Log tag [dfscene].
 #include "common.h"
+#include "render_common.h"
 #include "rollback_safe.h"
 
 #include <atomic>
@@ -168,24 +169,10 @@ bool g_dfobHooked = false, g_addHooked = false, g_resHooked = false, g_found = f
 std::atomic<int> g_keyBuf{0}, g_keyMap{0}, g_keySpread{0};
 std::atomic<int> g_budget{4096};
 std::atomic<int> g_nearM{60};
-double g_qpcMs = 0;
 double g_settleMs = kLoadSettleMs;
 
-double NowMs()
-{
-    LARGE_INTEGER t;
-    QueryPerformanceCounter(&t);
-    return static_cast<double>(t.QuadPart) * g_qpcMs;
-}
-int32_t Rd32(const uint8_t* p, uint32_t off) { int32_t v; memcpy(&v, p + off, 4); return v; }
-void Wr32(uint8_t* p, uint32_t off, int32_t v) { memcpy(p + off, &v, 4); }
-int32_t ArrayNum(const void* tarray) { return tarray ? Rd32(static_cast<const uint8_t*>(tarray), 8) : 0; }  // TArray::Num
-int PendingAdds(const uint8_t* dfs) { return Rd32(dfs, g_setOff + kSetDataNum) - Rd32(dfs, g_setOff + kSetNumFree); }
-void MaxInto(std::atomic<uint32_t>& a, uint32_t v)
-{
-    uint32_t cur = a.load(std::memory_order_relaxed);
-    while (v > cur && !a.compare_exchange_weak(cur, v, std::memory_order_relaxed)) {}
-}
+int32_t ArrayNum(const void* tarray) { return tarray ? render::Rd<int32_t>(tarray, 8) : 0; }  // TArray::Num
+int PendingAdds(const uint8_t* dfs) { return render::Rd<int32_t>(dfs, g_setOff + kSetDataNum) - render::Rd<int32_t>(dfs, g_setOff + kSetNumFree); }
 
 // The camera of the frame being rendered: the scene renderer's first view (FViewInfo), its ViewLocation, checked against
 // ViewMatrices.ViewOrigin and against the renderer's Scene being the update's scene. False = not known (nothing is held).
@@ -193,13 +180,9 @@ bool RenderCameraPos(void* scene, double* x, double* y, double* z)
 {
     if (!g_rendererSlot || !g_locOff || !g_originOff) return false;
     const uint8_t* const r = *g_rendererSlot;
-    if (!r || !scene) return false;
-    void* rs;
-    memcpy(&rs, r + g_sceneOff, sizeof rs);
-    if (rs != scene) return false;
-    const uint8_t* views;
-    memcpy(&views, r + g_viewsOff, sizeof views);
-    const int32_t n = Rd32(r, g_viewsOff + 8);
+    if (!r || !scene || render::Rd<void*>(r, g_sceneOff) != scene) return false;
+    const uint8_t* const views = render::Rd<const uint8_t*>(r, g_viewsOff);
+    const int32_t n = render::Rd<int32_t>(r, g_viewsOff + 8);
     if (!views || n < 1 || n > 16) return false;
     double loc[3], org[3];
     memcpy(loc, views + g_locOff, sizeof loc);
@@ -261,7 +244,7 @@ uint32_t ObjectBufferBytes(int site, const void* ext, uint32_t bytes)
     if (site == 0) {
         sb.held.fetch_add(1, std::memory_order_relaxed);
         const uint32_t mb = static_cast<uint32_t>((uint64_t(hold - n) * (kDataStride + kBoundsStride)) >> 20);
-        MaxInto(sb.heldMB, mb);
+        util::AtomicMax(sb.heldMB, mb);
         if (!o->holding) {
             sb.episodes.fetch_add(1, std::memory_order_relaxed);
             Log("[dfscene] DfObjectBufferKeep: distance-field object buffers kept at %u objects where the game asks %u%s: "
@@ -302,17 +285,17 @@ int32_t MapTarget(int32_t peak, int32_t num)
 void MapReserve(uint8_t* dfs, int32_t target, const char* when)
 {
     uint8_t* const arr = dfs + g_mapOff;
-    const int32_t num = Rd32(arr, 8), max = Rd32(arr, 0xC);
+    const int32_t num = render::Rd<int32_t>(arr, 8), max = render::Rd<int32_t>(arr, 0xC);
     if (target <= max || num < 0 || num > max) return;
-    const double t0 = NowMs();
+    const double t0 = util::NowMs();
     g_resizeAlloc(arr, num, target, g_elemSize, g_elemAlign);  // the game's own TArray reallocation (data pointer at +0)
-    Wr32(arr, 0xC, target);
-    const double ms = NowMs() - t0;
+    render::Wr<int32_t>(arr, 0xC, target);
+    const double ms = util::NowMs() - t0;
     sm.raises.fetch_add(1, std::memory_order_relaxed);
     sm.bytes.fetch_add(uint64_t(target - max) * g_elemSize, std::memory_order_relaxed);
     Log("[dfscene] DfMappingReserve: loading screen (%s, %.0f ms up): distance-field instance list %d in use, capacity %d -> %d "
         "(%.1f MB, +%.1f MB), %.2f ms; session peak %d",
-        when, NowMs() - g_loadSince, num, max, target, double(target) * g_elemSize / 1048576.0,
+        when, util::NowMs() - g_loadSince, num, max, target, double(target) * g_elemSize / 1048576.0,
         double(target - max) * g_elemSize / 1048576.0, ms, g_mapPeak);
 }
 
@@ -395,9 +378,9 @@ void DfAddSpreadAddHook(bool add, void* scene, void* prim, void* xforms, void* i
         }
     }
     if (age == 0 && c->agedSeen < c->agedExpected && !IsNear(c, prim)) c->overtaken = true;
-    const int32_t n0 = Rd32(c->dfs, 0), a0 = ArrayNum(assetAdds);
+    const int32_t n0 = render::Rd<int32_t>(c->dfs, 0), a0 = ArrayNum(assetAdds);
     g_ppu(add, scene, prim, xforms, indices, assetAdds, assetRemoves);
-    const int32_t n1 = Rd32(c->dfs, 0);
+    const int32_t n1 = render::Rd<int32_t>(c->dfs, 0);
     if (n1 > n0) c->used += n1 - n0;
     if (age && ArrayNum(assetAdds) > a0) ++c->freshLoads;  // a held-back primitive's asset loaded anew (dropped-and-reloaded <= this)
     ++c->admitted;
@@ -432,11 +415,9 @@ bool SpreadCall(uint8_t* d, void* graph, void* queue, void* scene, void* assetAd
     }
     c.agedExpected = g_agedOwner == d ? g_agedLast : 0;
     c.held.reserve(64);
-    const double t0 = NowMs();
     t_ctx = &c;
     g_dfob(d, graph, queue, scene, assetAdds, assetRemoves);
     t_ctx = nullptr;
-    const double ms = NowMs() - t0;
     if (!c.sawAdd) return true;  // the add loop did not run (the set is kept as it was): ages kept
     // back into the game's set, with the game's own insert (the set was reset by the game's loop), in their order
     const int after = PendingAdds(d);
@@ -467,9 +448,8 @@ bool SpreadCall(uint8_t* d, void* graph, void* queue, void* scene, void* assetAd
     s.forced.fetch_add(static_cast<uint64_t>(c.forced), std::memory_order_relaxed);
     s.assetRemoves.fetch_add(removes > 0 ? static_cast<uint64_t>(removes) : 0, std::memory_order_relaxed);
     s.freshLoads.fetch_add(static_cast<uint64_t>(c.freshLoads), std::memory_order_relaxed);
-    MaxInto(s.maxAge, c.forced ? kMaxDefers : maxAge);
-    MaxInto(s.maxHeld, static_cast<uint32_t>(c.held.size()));
-    (void)ms;
+    util::AtomicMax(s.maxAge, static_cast<uint32_t>(c.forced ? kMaxDefers : maxAge));
+    util::AtomicMax(s.maxHeld, static_cast<uint32_t>(c.held.size()));
     return true;
 }
 
@@ -488,18 +468,18 @@ void DfAddSpreadDfobHook(void* dfs, void* graph, void* queue, void* scene, void*
             Log("[dfscene] DfMappingReserve: the loading-screen state is not known (needs NpcCreationPacing's frame hook): nothing reserved");
         }
         if (ls == 1) {
-            if (g_loadCalls++ == 0) g_loadSince = NowMs();
+            if (g_loadCalls++ == 0) g_loadSince = util::NowMs();
         } else {
             g_loadCalls = 0;
         }
         // the screen up for a while (not the fade before it, nor the render thread's lagging frame) and seen twice
-        settled = g_loadCalls >= 2 && NowMs() - g_loadSince >= g_settleMs;
+        settled = g_loadCalls >= 2 && util::NowMs() - g_loadSince >= g_settleMs;
         // a world build behind the screen: its capacity first (skips the build's own growth steps)
         if (settled && g_mapPeak >= kWorldMin && PendingAdds(d) >= kWorldBuild) MapReserve(d, MapTarget(g_mapPeak, 0), "before a build");
     }
     if (!SpreadCall(d, graph, queue, scene, assetAdds, assetRemoves)) g_dfob(dfs, graph, queue, scene, assetAdds, assetRemoves);
     if (mapOn) {
-        const int32_t num = Rd32(d + g_mapOff, 8);
+        const int32_t num = render::Rd<int32_t>(d + g_mapOff, 8);
         if (num > g_mapPeak) g_mapPeak = num;
         if (settled && num >= kWorldMin) MapReserve(d, MapTarget(g_mapPeak, num), "after an update");
     }
@@ -507,7 +487,6 @@ void DfAddSpreadDfobHook(void* dfs, void* graph, void* queue, void* scene, void*
 
 namespace {
 
-uint8_t* CallTarget(uint8_t* call) { return call[0] == 0xE8 ? RipTarget(call, 1, 5) : nullptr; }
 bool WideIs(const GameModule& game, const uint8_t* p, const wchar_t* text)
 {
     if (!p || !(game.rdata.Contains(p) || game.data.Contains(p))) return false;
@@ -518,17 +497,17 @@ bool WideIs(const GameModule& game, const uint8_t* p, const wchar_t* text)
 // key 1's part: the two resize calls
 void DiscoverRes(const GameModule& game, Found* f)
 {
-    const auto rs = FindAll(game.text, ParsePattern(kResizeSites));
-    if (rs.size() != 1 || PrimaryFunction(game, rs[0]) != f->dfob) { f->whyRes = "the object buffers' resize calls not found once in it"; return; }
-    uint8_t* const r0 = rs[0] + kResDataE8;
-    uint8_t* const r1 = rs[0] + kResBoundsE8;
-    uint8_t* const resize = CallTarget(r0);
-    if (!resize || CallTarget(r1) != resize || PrimaryFunction(game, resize) != resize) {
+    uint8_t* const rs = pat::FindUnique(game.text, kResizeSites);
+    if (!rs || PrimaryFunction(game, rs) != f->dfob) { f->whyRes = "the object buffers' resize calls not found once in it"; return; }
+    uint8_t* const r0 = rs + kResDataE8;
+    uint8_t* const r1 = rs + kResBoundsE8;
+    uint8_t* const resize = pat::FollowCall(r0);
+    if (!resize || pat::FollowCall(r1) != resize || PrimaryFunction(game, resize) != resize) {
         f->whyRes = "the two object buffers' resize calls do not call the same function";
         return;
     }
-    if (!WideIs(game, RipTarget(rs[0] + kResDataName, 3, 7), L"DistanceFields.DFObjectData") ||
-        !WideIs(game, RipTarget(rs[0] + kResBoundsName, 3, 7), L"DistanceFields.DFObjectBounds")) {
+    if (!WideIs(game, RipTarget(rs + kResDataName, 3, 7), L"DistanceFields.DFObjectData") ||
+        !WideIs(game, RipTarget(rs + kResBoundsName, 3, 7), L"DistanceFields.DFObjectBounds")) {
         f->whyRes = "the resize calls do not name DistanceFields.DFObjectData / DFObjectBounds";
         return;
     }
@@ -541,13 +520,13 @@ void DiscoverRes(const GameModule& game, Found* f)
 // the view layout (DfAddSpread's camera)
 void DiscoverCam(const GameModule& game, Found* f)
 {
-    const auto hits = FindAll(game.text, ParsePattern(kCamSite));
-    if (hits.size() != 1) { f->whyCam = "the view layout's code not found once"; return; }
+    uint8_t* const hit = pat::FindUnique(game.text, kCamSite);
+    if (!hit) { f->whyCam = "the view layout's code not found once"; return; }
     const Pattern scaleRead = ParsePattern(kScaleRead);
     uint32_t scale = 0;
-    for (uint8_t* p = hits[0] + kCamTypeStore; p < hits[0] + kCamTypeStore + kCamScaleSearch && p + 9 <= game.text.end; ++p) {
+    for (uint8_t* p = hit + kCamTypeStore; p < hit + kCamTypeStore + kCamScaleSearch && p + 9 <= game.text.end; ++p) {
         if (!MatchesAt(p, scaleRead)) continue;
-        memcpy(&scale, p + 5, 4);
+        scale = render::Rd<uint32_t>(p, 5);
         break;
     }
     if (scale < kMatricesBeforeLocation + kLocationBeforeScale || scale > 0x4000 || scale % 4 != 0) {
@@ -562,24 +541,24 @@ void DiscoverCam(const GameModule& game, Found* f)
 // key 3's part: the add / update loops, the set, the insert, the proxy's bounds (needs the camera)
 void DiscoverSpread(const GameModule& game, Found* f)
 {
-    const auto as = FindAll(game.text, ParsePattern(kAddSite));
-    const auto us = FindAll(game.text, ParsePattern(kUpdSite));
-    const auto ls = FindAll(game.text, ParsePattern(kSetLea));
-    const auto es = FindAll(game.text, ParsePattern(kEmplace));
-    if (as.size() != 1 || us.size() != 1 || ls.size() != 1 || es.size() != 1) {
+    uint8_t* const as = pat::FindUnique(game.text, kAddSite);
+    uint8_t* const us = pat::FindUnique(game.text, kUpdSite);
+    uint8_t* const ls = pat::FindUnique(game.text, kSetLea);
+    uint8_t* const es = pat::FindUnique(game.text, kEmplace);
+    if (!as || !us || !ls || !es) {
         f->whySpread = "the add loop's call, the update loop's call, the pending set or AddPrimitive's insert not found once";
         return;
     }
-    uint8_t* const addSite = as[0] + kAddE8;
-    uint8_t* const ppu = CallTarget(addSite);
-    uint8_t* const updSite = us[0] + kUpdE8;
-    uint8_t* const emplace = CallTarget(es[0] + kEmplaceE8);
-    if (!ppu || !game.text.Contains(ppu) || CallTarget(updSite) != ppu || PrimaryFunction(game, ppu) != ppu) {
+    uint8_t* const addSite = as + kAddE8;
+    uint8_t* const ppu = pat::FollowCall(addSite);
+    uint8_t* const updSite = us + kUpdE8;
+    uint8_t* const emplace = pat::FollowCall(es + kEmplaceE8);
+    if (!ppu || !game.text.Contains(ppu) || pat::FollowCall(updSite) != ppu || PrimaryFunction(game, ppu) != ppu) {
         f->whySpread = "the add and update loops do not call the same function (or it is not a function start)";
         return;
     }
-    if (PrimaryFunction(game, addSite) != f->dfob || PrimaryFunction(game, updSite) != f->dfob || PrimaryFunction(game, ls[0]) != f->dfob ||
-        !(addSite < updSite) || !(ls[0] < addSite)) {
+    if (PrimaryFunction(game, addSite) != f->dfob || PrimaryFunction(game, updSite) != f->dfob || PrimaryFunction(game, ls) != f->dfob ||
+        !(addSite < updSite) || !(ls < addSite)) {
         f->whySpread = "the add loop, the update loop and the pending set are not in UpdateDistanceFieldObjectBuffers in order";
         return;
     }
@@ -587,23 +566,21 @@ void DiscoverSpread(const GameModule& game, Found* f)
         f->whySpread = "AddPrimitive's insert has no function start as its target";
         return;
     }
-    uint32_t setOff, setOff2, idxOff;
-    memcpy(&setOff, ls[0] + kSetLeaDisp, 4);
-    memcpy(&setOff2, es[0] + kEmplaceDisp, 4);
-    memcpy(&idxOff, as[0] + kAddIdxDisp, 4);
+    const uint32_t setOff = render::Rd<uint32_t>(ls, kSetLeaDisp);
+    const uint32_t setOff2 = render::Rd<uint32_t>(es, kEmplaceDisp);
+    const uint32_t idxOff = render::Rd<uint32_t>(as, kAddIdxDisp);
     if (setOff != setOff2 || setOff < 0x40 || setOff > 0x2000 || idxOff < 0x08 || idxOff >= setOff) {
         f->whySpread = "the add loop's set and AddPrimitive's set are not the same field";
         return;
     }
-    const auto px = FindAll(game.text, ParsePattern(kProxyLoad));
-    const auto rr = FindAll(game.text, ParsePattern(kRadiusLoad));
-    if (px.size() != 1 || rr.size() != 1 || PrimaryFunction(game, px[0]) != ppu || PrimaryFunction(game, rr[0]) != ppu) {
+    uint8_t* const px = pat::FindUnique(game.text, kProxyLoad);
+    uint8_t* const rr = pat::FindUnique(game.text, kRadiusLoad);
+    if (!px || !rr || PrimaryFunction(game, px) != ppu || PrimaryFunction(game, rr) != ppu) {
         f->whySpread = "the proxy or its bounds not found once in ProcessPrimitiveUpdate";
         return;
     }
-    const uint32_t proxyOff = px[0][kProxyDisp];
-    uint32_t radiusOff;
-    memcpy(&radiusOff, rr[0] + kRadiusDisp, 4);
+    const uint32_t proxyOff = px[kProxyDisp];
+    const uint32_t radiusOff = render::Rd<uint32_t>(rr, kRadiusDisp);
     if (proxyOff > 0x100 || radiusOff < 0x80 || radiusOff > 0x1000) { f->whySpread = "the proxy / bounds offsets are not as expected"; return; }
     if (!f->okCam) { f->whySpread = f->whyCam; return; }
     f->addSite = addSite;
@@ -620,33 +597,29 @@ void DiscoverSpread(const GameModule& game, Found* f)
 // key 2's part: the mapping's growth in ProcessPrimitiveUpdate (found through the update loop's call)
 void DiscoverMap(const GameModule& game, Found* f)
 {
-    const auto us = FindAll(game.text, ParsePattern(kUpdSite));
-    uint8_t* const ppu = us.size() == 1 ? CallTarget(us[0] + kUpdE8) : nullptr;
-    if (!ppu || PrimaryFunction(game, us[0]) != f->dfob || PrimaryFunction(game, ppu) != ppu) {
+    uint8_t* const us = pat::FindUnique(game.text, kUpdSite);
+    uint8_t* const ppu = us ? pat::FollowCall(us + kUpdE8) : nullptr;
+    if (!ppu || PrimaryFunction(game, us) != f->dfob || PrimaryFunction(game, ppu) != ppu) {
         f->whyMap = "ProcessPrimitiveUpdate not found through the update loop's call";
         return;
     }
-    const auto gs = FindAll(game.text, ParsePattern(kGrowSite));
-    if (gs.size() != 1 || PrimaryFunction(game, gs[0]) != ppu) { f->whyMap = "the instance list's growth not found once in ProcessPrimitiveUpdate"; return; }
-    uint32_t growNum, growMax, growLea;
-    memcpy(&growNum, gs[0] + kGrowNumDisp, 4);
-    memcpy(&growMax, gs[0] + kGrowMaxDisp, 4);
-    memcpy(&growLea, gs[0] + kGrowLeaDisp, 4);
+    uint8_t* const gs = pat::FindUnique(game.text, kGrowSite);
+    if (!gs || PrimaryFunction(game, gs) != ppu) { f->whyMap = "the instance list's growth not found once in ProcessPrimitiveUpdate"; return; }
+    const uint32_t growNum = render::Rd<uint32_t>(gs, kGrowNumDisp);
+    const uint32_t growMax = render::Rd<uint32_t>(gs, kGrowMaxDisp);
+    const uint32_t growLea = render::Rd<uint32_t>(gs, kGrowLeaDisp);
     if (growNum != growLea + 8 || growMax != growLea + 0xC || growLea <= f->dfsInScene || growLea - f->dfsInScene > 0x2000) {
         f->whyMap = "the instance list's offsets are not as expected";
         return;
     }
-    uint8_t* const rg = CallTarget(gs[0] + kGrowE8);
+    uint8_t* const rg = pat::FollowCall(gs + kGrowE8);
     if (!rg || !game.text.Contains(rg) || !MatchesAt(rg, ParsePattern(kResizeGrow))) {
         f->whyMap = "the instance list's growth function is not the TArray growth we know";
         return;
     }
-    uint32_t sz, sz2, al1, al2;
-    memcpy(&sz, rg + kRgSizeImm, 4);
-    memcpy(&sz2, rg + kRgSizeImm2, 4);
-    memcpy(&al1, rg + kRgAlignImm1, 4);
-    memcpy(&al2, rg + kRgAlignImm2, 4);
-    uint8_t* const ra = CallTarget(rg + kRgAllocE8);
+    const uint32_t sz = render::Rd<uint32_t>(rg, kRgSizeImm), sz2 = render::Rd<uint32_t>(rg, kRgSizeImm2);
+    const uint32_t al1 = render::Rd<uint32_t>(rg, kRgAlignImm1), al2 = render::Rd<uint32_t>(rg, kRgAlignImm2);
+    uint8_t* const ra = pat::FollowCall(rg + kRgAllocE8);
     if (sz != sz2 || sz < 0x40 || sz > 0x400 || al1 != al2 || (al1 != 8 && al1 != 16) || !ra || PrimaryFunction(game, ra) != ra) {
         f->whyMap = "the instance list's element size, alignment or reallocation call not as expected";
         return;
@@ -661,20 +634,18 @@ void DiscoverMap(const GameModule& game, Found* f)
 // The call site (needed by all three); then each key's part on its own.
 bool Discover(const GameModule& game, Found* f, const char** why)
 {
-    const auto ds = FindAll(game.text, ParsePattern(kDfobSite));
-    if (ds.size() != 1) { *why = "the UpdateDistanceFieldObjectBuffers call not found once"; return false; }
-    uint8_t* const dfobSite = ds[0] + kDfobE8;
-    uint8_t* const dfob = CallTarget(dfobSite);
+    uint8_t* const ds = pat::FindUnique(game.text, kDfobSite);
+    if (!ds) { *why = "the UpdateDistanceFieldObjectBuffers call not found once"; return false; }
+    uint8_t* const dfobSite = ds + kDfobE8;
+    uint8_t* const dfob = pat::FollowCall(dfobSite);
     if (!dfob || !game.text.Contains(dfob) || PrimaryFunction(game, dfob) != dfob) {
         *why = "the UpdateDistanceFieldObjectBuffers call has no function start as its target";
         return false;
     }
-    uint32_t viewsOff;
-    memcpy(&f->dfsInScene, ds[0] + kDfobDfsDisp, 4);
-    memcpy(&viewsOff, ds[0] + kDfobViewsDisp, 4);
-    f->sceneOff = ds[0][kDfobSceneDisp];
-    f->viewsOff = viewsOff;
-    if (f->sceneOff < 0x08 || viewsOff < 0x80 || viewsOff > 0x4000 || f->dfsInScene < 0x100 || f->dfsInScene > 0x10000) {
+    f->dfsInScene = render::Rd<uint32_t>(ds, kDfobDfsDisp);
+    f->sceneOff = ds[kDfobSceneDisp];
+    f->viewsOff = render::Rd<uint32_t>(ds, kDfobViewsDisp);
+    if (f->sceneOff < 0x08 || f->viewsOff < 0x80 || f->viewsOff > 0x4000 || f->dfsInScene < 0x100 || f->dfsInScene > 0x10000) {
         *why = "the renderer's Scene / Views or the scene's distance-field data offsets are not as expected";
         return false;
     }
@@ -687,30 +658,11 @@ bool Discover(const GameModule& game, Found* f, const char** why)
     return true;
 }
 
-rollback::PatchSite MakeRetargetSite(uint8_t* site, uint8_t* stub)
-{
-    const int64_t d = stub - (site + 5);
-    if (d != static_cast<int32_t>(d)) return rollback::PatchSite{};
-    const int32_t rel = static_cast<int32_t>(d);
-    return rollback::PatchSite::MakeCode(site + 1, &rel, 4);
-}
-
-// a jump stub [jmp qword [rip+0]; target] at p
-void JumpStub(uint8_t* p, void* target)
-{
-    const uint8_t jmpAbs[6] = {0xFF, 0x25, 0, 0, 0, 0};
-    memcpy(p, jmpAbs, sizeof jmpAbs);
-    memcpy(p + sizeof jmpAbs, &target, sizeof(void*));
-}
-
 }  // namespace
 
 bool InstallDfSceneKeep(bool beforeGameCode, int bufKey, int mapKey, int spreadKey, int budget, int nearM)
 {
     if (g_found) return true;
-    LARGE_INTEGER fr;
-    QueryPerformanceFrequency(&fr);
-    g_qpcMs = 1000.0 / static_cast<double>(fr.QuadPart);
     bool wantBuf = bufKey != 0, wantMap = mapKey != 0, wantSpread = spreadKey != 0;
     if (!wantBuf && !wantMap && !wantSpread) {
         Log("[dfscene] DfObjectBufferKeep, DfMappingReserve and DfAddSpread off in OblivionPerfFix.ini (takes a restart to switch on)");
@@ -740,16 +692,14 @@ bool InstallDfSceneKeep(bool beforeGameCode, int bufKey, int mapKey, int spreadK
     uint8_t* const slot = mem + 4096;
     // stub 0 (the update call): mov [rip+slot],r14 (the scene renderer); jmp DfAddSpreadDfobHook
     {
-        const int64_t rel = slot - (mem + 7);
-        const int32_t r32 = static_cast<int32_t>(rel);
         const uint8_t mov[3] = {0x4C, 0x89, 0x35};
         memcpy(mem, mov, 3);
-        memcpy(mem + 3, &r32, 4);
-        JumpStub(mem + 7, reinterpret_cast<void*>(&DfAddSpreadDfobHook));
+        util::WriteUnaligned<int32_t>(mem + 3, static_cast<int32_t>(slot - (mem + 7)));
+        render::WriteJmpAbs(mem + 7, reinterpret_cast<const void*>(&DfAddSpreadDfobHook));
     }
-    JumpStub(mem + 32, reinterpret_cast<void*>(&DfAddSpreadAddHook));
-    JumpStub(mem + 64, reinterpret_cast<void*>(&ResizeDataHook));
-    JumpStub(mem + 96, reinterpret_cast<void*>(&ResizeBoundsHook));
+    render::WriteJmpAbs(mem + 32, reinterpret_cast<const void*>(&DfAddSpreadAddHook));
+    render::WriteJmpAbs(mem + 64, reinterpret_cast<const void*>(&ResizeDataHook));
+    render::WriteJmpAbs(mem + 96, reinterpret_cast<const void*>(&ResizeBoundsHook));
     if (!rollback::SealExecMemoryOrFree(mem, 4096, "dfscene")) {
         Log("[dfscene] not installed: could not make stubs executable");
         return false;
@@ -781,8 +731,8 @@ bool InstallDfSceneKeep(bool beforeGameCode, int bufKey, int mapKey, int spreadK
     // 1: the two resize calls (each passes the game's size on while the key is 0)
     if (wantBuf) {
         const rollback::PatchSite resSites[2] = {
-            MakeRetargetSite(f.resSite[0], mem + 64),
-            MakeRetargetSite(f.resSite[1], mem + 96),
+            render::MakeRel32DispSite(f.resSite[0], mem + 64),
+            render::MakeRel32DispSite(f.resSite[1], mem + 96),
         };
         const bool lastTx = !wantSpread && !wantMap;
         const rollback::RollbackOutcome ro = rollback::ApplyPatchTransaction(
@@ -798,10 +748,24 @@ bool InstallDfSceneKeep(bool beforeGameCode, int bufKey, int mapKey, int spreadK
         }
     }
     // 3 before the outer call: until the outer call goes through us, the add hook only passes calls on
+    auto patchDfobOnly = [&] {
+        const rollback::PatchSite dfobSite = render::MakeRel32DispSite(f.dfobSite, mem);
+        const rollback::RollbackOutcome ro = rollback::ApplyPatchTransaction(
+            std::span<const rollback::PatchSite>(&dfobSite, 1), !anyKeepMem ? mem : nullptr, {},
+            /*liveExposed=*/!beforeGameCode, "dfscene");
+        if (ro.applied) {
+            g_dfobHooked = true;
+        } else {
+            if (ro.canClearOriginals) g_mapOff = 0;
+            if (ro.codeFreed) g_rendererSlot = nullptr;
+            Log("[dfscene] DfMappingReserve not installed: could not patch the distance-field update's call (%s)",
+                ro.allRestored ? "verified rolled back" : "rollback INCOMPLETE");
+        }
+    };
     if (wantSpread) {
         const rollback::PatchSite spreadSites[2] = {
-            MakeRetargetSite(f.addSite, mem + 32),
-            MakeRetargetSite(f.dfobSite, mem),
+            render::MakeRel32DispSite(f.addSite, mem + 32),
+            render::MakeRel32DispSite(f.dfobSite, mem),
         };
         const bool lastTx = !wantMap;
         const rollback::RollbackOutcome ro = rollback::ApplyPatchTransaction(
@@ -815,20 +779,7 @@ bool InstallDfSceneKeep(bool beforeGameCode, int bufKey, int mapKey, int spreadK
             if (ro.failedSite == 0) {
                 Log("[dfscene] DfAddSpread not installed: could not patch the add loop's call (%s)",
                     ro.allRestored ? "verified rolled back" : "rollback INCOMPLETE");
-                if (wantMap) {
-                    const rollback::PatchSite dfobSite = MakeRetargetSite(f.dfobSite, mem);
-                    const rollback::RollbackOutcome mapRo = rollback::ApplyPatchTransaction(
-                        std::span<const rollback::PatchSite>(&dfobSite, 1), !anyKeepMem ? mem : nullptr, {},
-                        /*liveExposed=*/!beforeGameCode, "dfscene");
-                    if (mapRo.applied) {
-                        g_dfobHooked = true;
-                    } else {
-                        if (mapRo.canClearOriginals) g_mapOff = 0;
-                        if (mapRo.codeFreed) g_rendererSlot = nullptr;
-                        Log("[dfscene] DfMappingReserve not installed: could not patch the distance-field update's call (%s)",
-                            mapRo.allRestored ? "verified rolled back" : "rollback INCOMPLETE");
-                    }
-                }
+                if (wantMap) patchDfobOnly();
             } else {
                 if (ro.canClearOriginals) g_mapOff = 0;
                 Log("[dfscene] DfMappingReserve / DfAddSpread not installed: could not patch the distance-field update's call (%s)",
@@ -836,18 +787,7 @@ bool InstallDfSceneKeep(bool beforeGameCode, int bufKey, int mapKey, int spreadK
             }
         }
     } else if (wantMap) {
-        const rollback::PatchSite dfobSite = MakeRetargetSite(f.dfobSite, mem);
-        const rollback::RollbackOutcome ro = rollback::ApplyPatchTransaction(
-            std::span<const rollback::PatchSite>(&dfobSite, 1), !anyKeepMem ? mem : nullptr, {},
-            /*liveExposed=*/!beforeGameCode, "dfscene");
-        if (ro.applied) {
-            g_dfobHooked = true;
-        } else {
-            if (ro.canClearOriginals) g_mapOff = 0;
-            if (ro.codeFreed) g_rendererSlot = nullptr;
-            Log("[dfscene] DfMappingReserve not installed: could not patch the distance-field update's call (%s)",
-                ro.allRestored ? "verified rolled back" : "rollback INCOMPLETE");
-        }
+        patchDfobOnly();
     }
     Log("[dfscene] UpdateDistanceFieldObjectBuffers call exe+0x%X (exe+0x%X; renderer Scene +0x%X, Views +0x%X; scene +0x%X), "
         "object-buffer resize calls exe+0x%X / exe+0x%X (exe+0x%X), add loop exe+0x%X (ProcessPrimitiveUpdate exe+0x%X; proxy +0x%X, "
@@ -929,6 +869,7 @@ void LogDfSceneKeepStats()
         busy || odd ? " (unexpected: another update at the same time or a set not empty after the game's loop)" : "");
 }
 
+#ifdef OPF_SELFTEST
 // ---- self-test ----
 bool DfSceneKeepTestDiscover(const GameModule& game, uint32_t rva[9], uint32_t off[12])
 {
@@ -966,9 +907,6 @@ bool DfSceneKeepTestDiscover(const GameModule& game, uint32_t rva[9], uint32_t o
 
 void DfSceneKeepTestSetup(const DfSceneKeepTestFakes& t)
 {
-    LARGE_INTEGER fr;
-    QueryPerformanceFrequency(&fr);
-    g_qpcMs = 1000.0 / static_cast<double>(fr.QuadPart);
     g_dfob = reinterpret_cast<DfobFn>(t.dfob);
     g_ppu = reinterpret_cast<PpuFn>(t.ppu);
     g_emplace = reinterpret_cast<EmplaceFn>(t.emplace);
@@ -1024,5 +962,6 @@ void DfSceneKeepTestCounts(uint64_t c[8])
     c[6] = s.borrowed.load();
     c[7] = sm.raises.load();
 }
+#endif
 
 }  // namespace opf

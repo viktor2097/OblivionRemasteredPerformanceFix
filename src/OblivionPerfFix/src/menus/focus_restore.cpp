@@ -36,7 +36,9 @@
 // slots and strings of both branches checked); each gets a 5-byte jump at its entry (one atomic 8-byte write) to a
 // stub, and a trampoline runs its first instruction.
 #include "common.h"
-#include "../core/rollback_safe.h"
+#include "detour.h"
+#include "rollback_safe.h"
+#include "util.h"
 
 #include <atomic>
 #include <cstring>
@@ -145,13 +147,6 @@ void Event(const char* fmt, int a = 0, int b = 0, unsigned c = 0)
     Log(fmt, a, b, c);
 }
 
-int64_t QpcFrequency()
-{
-    LARGE_INTEGER f;
-    QueryPerformanceFrequency(&f);
-    return f.QuadPart ? f.QuadPart : 1;
-}
-
 unsigned MsSinceGain() { return static_cast<unsigned>(GetTickCount64() - g_gainTick); }
 
 // user32's SetTimer / KillTimer, resolved at start-up (the game has user32 loaded; the DLL does not link it)
@@ -228,8 +223,7 @@ bool TryRestoreGuarded(bool* faulted)
 
 void CALLBACK TimerProc(HWND, UINT, UINT_PTR, DWORD)
 {
-    LARGE_INTEGER t0, t1;
-    QueryPerformanceCounter(&t0);
+    const uint64_t t0 = util::NowTicks();
     g_timerChecks.fetch_add(1, std::memory_order_relaxed);
     bool faulted = false;
     const bool done = TryRestoreGuarded(&faulted);
@@ -239,8 +233,7 @@ void CALLBACK TimerProc(HWND, UINT, UINT_PTR, DWORD)
         Log("[focus] a check faulted: fix switched off for this session");
     }
     if (done || !g_appActive || !g_enabled.load(std::memory_order_relaxed)) StopTimer();
-    QueryPerformanceCounter(&t1);
-    g_timerTicks.fetch_add(static_cast<uint64_t>(t1.QuadPart - t0.QuadPart), std::memory_order_relaxed);
+    g_timerTicks.fetch_add(util::NowTicks() - t0, std::memory_order_relaxed);
 }
 
 uint64_t HandlerHook(void* manager, uint8_t active)
@@ -278,51 +271,16 @@ uint64_t SetterHook(void* ui, uint8_t visible, void* a3, void* a4, uint64_t menu
     return r;
 }
 
-// A free region within rel32 reach of the game's code.
-uint8_t* AllocNearImage(size_t size)
-{
-    SYSTEM_INFO si;
-    GetSystemInfo(&si);
-    const uintptr_t gran = si.dwAllocationGranularity;
-    const GameModule& game = Game();
-    const uintptr_t base = reinterpret_cast<uintptr_t>(game.base);
-    const uintptr_t end = base + game.sizeOfImage;
-    constexpr uintptr_t kReach = 0x70000000;
-    for (uintptr_t a = (end + gran - 1) & ~(gran - 1); a + size < base + kReach;) {
-        MEMORY_BASIC_INFORMATION mbi;
-        if (!VirtualQuery(reinterpret_cast<void*>(a), &mbi, sizeof mbi)) break;
-        const uintptr_t regionEnd = reinterpret_cast<uintptr_t>(mbi.BaseAddress) + mbi.RegionSize;
-        if (mbi.State == MEM_FREE && a + size <= regionEnd)
-            if (void* p = VirtualAlloc(reinterpret_cast<void*>(a), size, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE))
-                return static_cast<uint8_t*>(RegisterOwnCode(p));
-        a = (regionEnd + gran - 1) & ~(gran - 1);
-    }
-    for (uintptr_t a = (base & ~(gran - 1)) - gran; a > gran && end - a < kReach; a -= gran)
-        if (void* p = VirtualAlloc(reinterpret_cast<void*>(a), size, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE))
-            return static_cast<uint8_t*>(RegisterOwnCode(p));
-    return nullptr;
-}
-
-// jmp [rip+0]; dq target
-void WriteAbsJump(uint8_t* at, const void* target)
-{
-    const uint8_t jmp[6] = {0xFF, 0x25, 0, 0, 0, 0};
-    memcpy(at, jmp, sizeof jmp);
-    memcpy(at + sizeof jmp, &target, sizeof target);
-}
-
 // The function's first 5 bytes become "jmp rel32 stub" in one atomic 8-byte write (functions start 16-byte aligned).
 rollback::RollbackOutcome PatchEntry(uint8_t* fn, uint8_t* stub, bool beforeGameCode, void* codeBase)
 {
-    const int64_t rel = stub - (fn + 5);
-    if (rel != static_cast<int32_t>(rel)) {
+    if (!util::FitsRel32(fn + 5, stub)) {
         rollback::RollbackOutcome out{};
         rollback::SafeDeregisterAndFree(codeBase, /*allRestored=*/true, /*liveExposed=*/false, {}, &out, {}, "focus");
         return out;
     }
     uint8_t insn[5] = {0xE9};
-    const int32_t rel32 = static_cast<int32_t>(rel);
-    memcpy(insn + 1, &rel32, sizeof rel32);
+    util::WriteUnaligned<int32_t>(insn + 1, static_cast<int32_t>(stub - (fn + 5)));
     return rollback::CommitSingleSiteAtomic(fn, kFirstInsn, insn, sizeof insn, beforeGameCode, codeBase, {}, "focus");
 }
 
@@ -392,26 +350,28 @@ bool ApplyFocusRestoreFix(bool beforeGameCode)
     if (!freeze) Log("[focus] freeze subsystem not found: FSR comes back only after the pause menu or the main menu");
     // stubs to the hooks (within rel32 reach), trampolines (first instruction, jmp back)
     constexpr size_t kRegion = 0x1000;
-    uint8_t* const region = AllocNearImage(kRegion);
+    uint8_t* const region = AllocNearGame(kRegion);
     if (!region) {
         Log("[focus] no free memory near the game's code: fix not installed");
         return false;
     }
     uint8_t* const stubH = region, *const stubS = region + 0x20, *const trampH = region + 0x40, *const trampS = region + 0x60;
-    const int64_t relS = stubS - (setter + 5);
-    const int64_t relH = stubH - (handler + 5);
-    if (relS != static_cast<int32_t>(relS) || relH != static_cast<int32_t>(relH)) {
+    if (!util::FitsRel32(setter + 5, stubS) || !util::FitsRel32(handler + 5, stubH)) {
         FreeOwnCode(region);
         Log("[focus] trampoline stubs out of rel32 reach: fix not installed");
         return false;
     }
-    WriteAbsJump(stubH, reinterpret_cast<const void*>(&HandlerHook));
-    WriteAbsJump(stubS, reinterpret_cast<const void*>(&SetterHook));
-    memcpy(trampH, kFirstInsn, 5);
-    WriteAbsJump(trampH + 5, handler + 5);
-    memcpy(trampS, kFirstInsn, 5);
-    WriteAbsJump(trampS + 5, setter + 5);
-    if (!rollback::SealExecMemoryOrFree(region, kRegion, "focus")) {
+    x64::Emitter em(region, 0x80);
+    em.jmpAbs(reinterpret_cast<const void*>(&HandlerHook))
+        .alignCC(0x20)
+        .jmpAbs(reinterpret_cast<const void*>(&SetterHook))
+        .alignCC(0x20)
+        .bytes(kFirstInsn, 5)
+        .jmpAbs(handler + 5)
+        .alignCC(0x20)
+        .bytes(kFirstInsn, 5)
+        .jmpAbs(setter + 5);
+    if (!em.ok() || !rollback::SealExecMemoryOrFree(region, kRegion, "focus")) {
         return false;
     }
     g_handlerOrig = reinterpret_cast<HandlerFn>(trampH);
@@ -466,7 +426,7 @@ void LogFocusRestoreStats()
         static_cast<unsigned long long>(lost), static_cast<unsigned long long>(gained), static_cast<unsigned long long>(leftOff),
         static_cast<unsigned long long>(direct), static_cast<unsigned long long>(directCalls), static_cast<unsigned long long>(restored),
         static_cast<unsigned long long>(calls), static_cast<unsigned long long>(choice), static_cast<unsigned long long>(checks),
-        checks ? 1e6 * static_cast<double>(g_timerTicks.load()) / static_cast<double>(QpcFrequency()) / static_cast<double>(checks) : 0.0);
+        checks ? util::TicksToUs(g_timerTicks.load()) / static_cast<double>(checks) : 0.0);
 }
 
 bool FocusRestoreInfo(FocusRestoreInfoOut* out)
@@ -496,6 +456,7 @@ bool FocusRestoreInfo(FocusRestoreInfoOut* out)
     return true;
 }
 
+#ifdef OPF_SELFTEST
 void FocusRestoreTestOriginals(void* fakeHandler, void* fakeSetter)
 {
     StopTimer();
@@ -505,5 +466,6 @@ void FocusRestoreTestOriginals(void* fakeHandler, void* fakeSetter)
     g_appActive = true;
     g_pending = false;
 }
+#endif
 
 }  // namespace opf

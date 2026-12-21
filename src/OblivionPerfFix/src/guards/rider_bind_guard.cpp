@@ -54,8 +54,7 @@
 // (inside a .pdata function, right after a complete `mov rcx|rdx, ...` loading the call's argument; a StoreTargets call
 // that is not: the key stays off). Anything not found or not as expected: the key stays off with a log line (a missing reset
 // only leaves that path as stock, with a log line). Start-up only; `RiderBindGuard=0` in the ini later only stops the nulling.
-#include "common.h"
-#include "../core/rollback_safe.h"
+#include "guard_common.h"
 
 #include <windows.h>
 
@@ -159,9 +158,10 @@ SRWLOCK g_lock = SRWLOCK_INIT;
 std::unordered_map<const uint8_t*, Entry>* g_noted = nullptr;  // sequences with foreign or nulled items (under g_lock)
 std::atomic<uint32_t> g_count{0};
 std::atomic<uint64_t> g_nulled{0}, g_deaths{0}, g_resets{0}, g_notes{0}, g_dropped{0}, g_armed{0}, g_offOt{0}, g_noMem{0};
+#ifdef OPF_SELFTEST
 std::atomic<uint32_t> g_testOt{0};  // self-test: 1 = the calling thread counts as the OblivionThread, 2 = it does not
+#endif
 std::atomic<uint64_t> g_logged{~0ull};
-thread_local int t_ot = -1;  // -1 not checked yet, 1 = the thread the game names "OblivionThread", 0 = any other
 
 bool Fail(const char* why)
 {
@@ -174,18 +174,10 @@ uint8_t* CallTarget(const uint8_t* at) { return RipTarget(at, 1, 5); }
 // The thread the game names "OblivionThread" (SetThreadDescription; as OblivionThreadCaches tells it apart).
 bool OnOblivionThread()
 {
+#ifdef OPF_SELFTEST
     if (const uint32_t t = g_testOt.load(std::memory_order_relaxed)) return t == 1;
-    if (t_ot >= 0) return t_ot == 1;
-    using DescFn = HRESULT(WINAPI*)(HANDLE, PWSTR*);
-    static const auto desc = reinterpret_cast<DescFn>(GetProcAddress(GetModuleHandleW(L"kernel32.dll"), "GetThreadDescription"));
-    PWSTR name = nullptr;
-    int ot = 0;
-    if (desc && SUCCEEDED(desc(GetCurrentThread(), &name)) && name) {
-        ot = wcscmp(name, L"OblivionThread") == 0 ? 1 : 0;
-        LocalFree(name);
-    }
-    t_ot = ot;
-    return ot == 1;
+#endif
+    return guard::IsOblivionThread();
 }
 
 // A direct call is taken only as an instruction start (review nit): inside a .pdata function and right after a complete
@@ -506,7 +498,9 @@ bool Discover(const GameModule& game, RiderBindGuardInfo* out)
 
 }  // namespace
 
+#ifdef OPF_SELFTEST
 bool RiderBindGuardDiscover(const GameModule& game, RiderBindGuardInfo* out) { return Discover(game, out); }
+#endif
 
 bool InstallRiderBindGuard(bool beforeGameCode, bool enabled)
 {
@@ -518,26 +512,18 @@ bool InstallRiderBindGuard(bool beforeGameCode, bool enabled)
     if (!Discover(game, &d)) return false;
     uint8_t* const region = AllocNearGame(2 * kStubSize);
     if (!region) return Fail("no free memory near the game's code");
-    const auto reach = [](const uint8_t* site, const uint8_t* to) {
-        const int64_t rel = to - (site + 5);
-        return rel == static_cast<int32_t>(rel);
-    };
     for (size_t i = 0; i < d.nSites; ++i) {
-        if (!reach(d.sites[i], region)) {
+        if (!util::FitsRel32(d.sites[i] + 5, region)) {
             FreeOwnCode(region);
             return Fail("the stub is out of reach");
         }
     }
-    if (d.resetSite && !reach(d.resetSite, region + kStubSize)) {
+    if (d.resetSite && !util::FitsRel32(d.resetSite + 5, region + kStubSize)) {
         FreeOwnCode(region);
         return Fail("the stub is out of reach");
     }
-    const uint8_t jmpAbs[6] = {0xFF, 0x25, 0, 0, 0, 0};
     void* const hooks[2] = {reinterpret_cast<void*>(&StoreHook), reinterpret_cast<void*>(&ResetHook)};
-    for (int i = 0; i < 2; ++i) {
-        memcpy(region + i * kStubSize, jmpAbs, 6);
-        memcpy(region + i * kStubSize + 6, &hooks[i], 8);
-    }
+    for (int i = 0; i < 2; ++i) x64::Emitter(region + i * kStubSize, kStubSize).jmpAbs(hooks[i]);
     if (!rollback::SealExecMemoryOrFree(region, 2 * kStubSize, "riderbind"))
         return Fail("could not make stubs executable");
     InitSentinel();
@@ -617,6 +603,7 @@ void LogRiderBindGuardStats()
         static_cast<unsigned long long>(g_noMem.load()));
 }
 
+#ifdef OPF_SELFTEST
 bool RiderBindGuardState(RiderBindGuardInfo* out)
 {
     if (!s.installed) return false;
@@ -635,6 +622,7 @@ bool RiderBindGuardState(RiderBindGuardInfo* out)
     out->noted = g_count.load();
     return true;
 }
+#endif
 
 void* RiderBindGuardGroupSeqDtor(void* const* vtable)
 {
@@ -643,6 +631,7 @@ void* RiderBindGuardGroupSeqDtor(void* const* vtable)
     return slot;
 }
 
+#ifdef OPF_SELFTEST
 // ---- self-test: the hooks' logic on fakes (after the install on the mapped exe; the originals are replaced by fakes) ----
 void RiderBindGuardTestSetup(void* mttVt, void* seqVt, void* fakeStore, void* fakeMttDtor, void* fakeSeqDtor, void* fakeReset)
 {
@@ -670,5 +659,6 @@ void RiderBindGuardTestOnOt(bool onOt) { g_testOt = onOt ? 1 : 2; }
 uint32_t RiderBindGuardTestNoted() { return g_count.load(); }
 uint64_t RiderBindGuardTestOffOt() { return g_offOt.load(); }
 const void* RiderBindGuardTestSentinel() { return g_sentinel; }
+#endif  // OPF_SELFTEST
 
 }  // namespace opf

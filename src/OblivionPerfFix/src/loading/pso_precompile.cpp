@@ -1,55 +1,9 @@
-// PsoPrecompileFast (on by default): the game's start-up shader pipeline (PSO) precompile runs at UE's own fast pace
-// while the player is not playing (start-up videos, main menu, loading screens, menus), and at the game's pace in play.
-//
-// After every launch UE 5.3's FShaderPipelineCache replays the game's bundled PSO caches (build 19115871: 15,551 + 2,536
-// pipelines): each frame its render-thread tick creates a batch of pipelines, which task-graph workers compile. The batch
-// size and its time budget come from the batch mode (FShaderPipelineCache::SetBatchMode: Background, Fast, Precompile).
-// The game asks for Fast on a full map load (PreLoadMap, from UEngine::LoadMap) and for Background after every map load
-// (PostLoadMapWithWorld, also after seamless travel), with its own Background values (BackgroundBatchSize 5,
-// BackgroundBatchTime 1 ms: set by the game itself, an ini cannot change them). The main menu and every new game or save
-// load arrive by seamless travel, so the whole precompile runs in Background: from ~10 s to ~110-150 s after launch with
-// a warm driver cache, through the main menu, the first load and the first one to two minutes of play, where every door
-// and fast-travel loading screen is held 5 s longer (the game's FadeInExtraDurationPSOCompilation while IsPrecompiling:
-// measured 5.7-6.7 s instead of 0.7-1.7 s from arrival to the world). In Fast (UE's values: up to 50 per batch, a 16 ms
-// budget) the same work finishes in ~8 s (measured 2026-10-16).
-//
-// The fix detours SetBatchMode: it remembers the mode the game asks for and, while the precompile runs and the player is
-// not in play, applies Fast instead of Background. "In play" = the freeze subsystem readable (fade_hook.cpp) with no named
-// freeze (every menu, dialogue and the main menu push one) and its mode 0 (no loading freeze); before the subsystem
-// exists (start-up) counts as not in play. A game-thread timer (SetTimer without a window, dispatched by UE's message
-// pump, as in RestoreFsrAfterAltTab) checks every 250 ms while the precompile runs and hands the game's own mode back as soon as play
-// starts. Once play has been seen for 3 s in a row after the first menu (the main menu; the start-up videos before it
-// show no menu freeze), a menu opened in play (inventory, map, dialogue, pause) keeps the
-// game's pace too (PsoPrecompileFastInGameMenus=1: Fast there as before 1.1.5): the player is still using the game there,
-// and after a driver update the precompile runs for minutes, so Fast made those menus lag. Fast and Precompile requests pass unchanged, pausing and resuming are the game's, nothing else is touched. The
-// same pipelines are created, only sooner: identical results (timing only). With a cold driver cache (after a driver
-// update) the precompile takes longer; it is then fast behind menus and loading screens and at the game's pace in play.
-//
-// Since 1.1.10 (2026-10-23, worker coldstart) the faster pace is bounded, because with a cold driver shader cache (a new
-// install, a driver update) UE's Fast pace made things worse than the stock game: (1) UE's Fast gives the render thread
-// 16 ms per frame for dispatching pipelines (its batch size grows while a batch takes less), so main-menu frames ran at
-// 30+ ms even with a warm cache (p99 26-32 ms, up to 172 ms; players reported 700 -> 15 fps); now, while a menu is up (the
-// main menu, start-up), the render thread gets PsoPrecompileFastBudgetMs (default 4 ms) per frame and the batch starts small
-// (measured: p99 6 ms, the warm precompile done ~40 s after launch instead of ~18 s; stock ~120 s). Loading screens, where
-// nobody interacts, keep UE's Fast values (as the game itself uses for its own full map loads). (2) With a cold cache the driver compiles
-// every pipeline for real, the dispatched work queues up in the driver and the fetched pipelines pile up in UE (its
-// TotalActiveTasks: 9,000-12,000 instead of the warm runs' 20-200), and every loading screen waited behind that queue
-// (measured: a door 52 s instead of 6 s, a 30 s freeze, the menu with 100+ ms frames). Once the fetched-but-not-dispatched
-// queue reaches PsoPrecompileColdQueue (default 1000), or the driver's own compile threads are busy (D3D12's "D3D
-// Background Thread"s, which the AMD driver compiles on: 100-400 % of a core with a cold cache, 0 % with a warm one; at
-// least half a core for 2 s in a row, read once a second on the monitor thread), or the faster pace has run for 60 s in
-// this precompile without finishing, the fix hands the game its own pace for the rest of that precompile: a cold start
-// runs as in stock. The driver's threads are searched for once per precompile (a system-wide thread snapshot, ~50 ms of
-// the monitor thread on a busy desktop), again only if one of them exits; with none found (likely NVIDIA and Intel) the
-// search is retried every 10 s and given up after three, and the log says once which it was. PsoPrecompileColdQueue=0
-// turns the whole guard off (no queue, driver-thread or 60 s limit: the pace before 1.1.10, with the budget at 16).
-//
-// Found by byte pattern: SetBatchMode (its entry, the singleton it checks, its three cases, each storing the batch size
-// into the same static) and IsPrecompiling (the same singleton, the flag's offset). The entry's first two instructions
-// (sub rsp,28h; cmp qword [singleton],0) move to a trampoline with the comparison re-targeted; a 5-byte jump to a stub
-// replaces them (one atomic 8-byte write).
+// PsoPrecompileFast: runs startup FShaderPipelineCache precompile at bounded Fast pace outside play,
+// with cold-cache guards (queue depth, D3D background driver threads, 60 s cap) and warm loading-screen burst.
 #include "common.h"
+#include "detour.h"
 #include "rollback_safe.h"
+#include "util.h"
 
 #include <dxgi1_4.h>
 
@@ -110,9 +64,11 @@ int32_t* g_minInFlight = nullptr;   // shaderpipeline.MinPrecompileTasksInFlight
 int32_t g_origMinInFlight = 10;
 bool g_minInFlightRaised = false;
 int32_t g_lastWrittenMinInFlight = 0;  // exact value last written while g_minInFlightRaised == true (under g_applyLock)
-void (*g_testBeforeNonBurstLockHook)() = nullptr;  // self-test interleaving hook (always nullptr in production)
-void (*g_testBeforeApplyLockHook)() = nullptr;     // self-test pre-Apply lock interleaving hook (always nullptr in production)
-void (*g_testBeforeHookApplyLockHook)() = nullptr; // self-test SetBatchModeHook pre-Apply lock hook (always nullptr in production)
+#ifdef OPF_SELFTEST
+void (*g_testBeforeNonBurstLockHook)() = nullptr;
+void (*g_testBeforeApplyLockHook)() = nullptr;
+void (*g_testBeforeHookApplyLockHook)() = nullptr;
+#endif
 bool g_freezeKnown = false;
 DWORD g_gameThread = 0;
 uint8_t* g_region = nullptr;
@@ -154,10 +110,12 @@ bool g_drvLoggedFound = false, g_drvLoggedNone = false;  // each said once per s
 double g_drvSearchMs = 0.0;             // the last search's duration
 uint64_t g_drvLastCpu = 0;
 int g_drvBusySeconds = 0;
-std::atomic<int> g_drvPeakPct{0};   // the busiest second seen during this precompile (percent of one core)
-std::atomic<int32_t> g_testGpuVendor{-1};  // self-test override for GPU VendorId (-1 = live)
-std::atomic<int> g_testDrvCount{-1};       // self-test override for driver thread count (-1 = live)
-std::atomic<uint32_t> g_cachedAdapterVendor{0};  // cached once from GameAdapter() when live
+std::atomic<int> g_drvPeakPct{0};
+#ifdef OPF_SELFTEST
+std::atomic<int32_t> g_testGpuVendor{-1};
+std::atomic<int> g_testDrvCount{-1};
+#endif
+std::atomic<uint32_t> g_cachedAdapterVendor{0};
 
 constexpr uint32_t kVendorNvidia = 0x10DE;
 constexpr double kDefaultDriverBusyCores = 0.5;
@@ -172,10 +130,10 @@ constexpr int kNvidiaDriverBusySeconds = 4;
 
 uint32_t ActiveGpuVendorId()
 {
+#ifdef OPF_SELFTEST
     const int32_t testV = g_testGpuVendor.load(std::memory_order_relaxed);
     if (testV >= 0) return static_cast<uint32_t>(testV);
-    // Prefer the game's actual active DXGI adapter once available (hybrid/multi-GPU safe),
-    // falling back to ShaderScreen's pre-init DXGI adapter enumeration only before GameAdapter() exists.
+#endif
     const uint32_t cached = g_cachedAdapterVendor.load(std::memory_order_relaxed);
     if (cached != 0) return cached;
     if (IDXGIAdapter3* a = GameAdapter()) {
@@ -563,14 +521,12 @@ const char* Why(bool running, int inPlay)
 
 void CALLBACK TimerProc(HWND, UINT, UINT_PTR, DWORD)
 {
-    LARGE_INTEGER t0, t1;
-    QueryPerformanceCounter(&t0);
+    const uint64_t t0 = util::NowTicks();
     g_timerChecks.fetch_add(1, std::memory_order_relaxed);
     const bool ok = LookGuarded();
     const int req = g_requested.load();
     if (req >= 0 && !g_inBurst.load(std::memory_order_relaxed)) {
         const int want = Wanted(req, g_inPlay.load(), g_running);
-        // also when the faster pace stays but its budget changes (a menu <-> a loading screen, the key switched)
         const bool rebudget = want == kFast && want != req &&
                               (Bounded() != g_appliedBounded.load() || (Bounded() && g_budgetMs.load() != g_appliedBudget.load()));
         if (want != g_applied.load() || rebudget) Apply(want, ok ? Why(g_running, g_inPlay.load()) : "a look faulted");
@@ -579,10 +535,9 @@ void CALLBACK TimerProc(HWND, UINT, UINT_PTR, DWORD)
         StopTimer();
         Log("[pso] a look at the game's state faulted: the game's own pace from here on");
     } else if (!g_running && (g_firstSeenMs || GetTickCount64() - g_timerStart > kIdleStopMs) && g_applied.load() == req) {
-        StopTimer();   // nothing to do until the game sets a mode again (the next map load restarts it)
+        StopTimer();
     }
-    QueryPerformanceCounter(&t1);
-    g_timerTicks.fetch_add(static_cast<uint64_t>(t1.QuadPart - t0.QuadPart), std::memory_order_relaxed);
+    g_timerTicks.fetch_add(util::NowTicks() - t0, std::memory_order_relaxed);
 }
 
 void SetBatchModeHook(int mode)
@@ -594,20 +549,23 @@ void SetBatchModeHook(int mode)
     g_calls.fetch_add(1, std::memory_order_relaxed);
     g_requested = mode;
     if (GetCurrentThreadId() == g_gameThread && LookGuarded()) StartTimer();
-    // on another thread (the render thread's MaxPrecompileTime drop) the game thread's last look decides
     const int want = Wanted(mode, g_inPlay.load(), Precompiling());
     if (want != mode) g_replaced.fetch_add(1, std::memory_order_relaxed);
+#ifdef OPF_SELFTEST
     if (g_testBeforeHookApplyLockHook) g_testBeforeHookApplyLockHook();
+#endif
     Apply(want, Why(Precompiling(), g_inPlay.load()), /*requireWarm=*/false, /*fromGameCall=*/true);
 }
 
-// The driver-thread decision: cores of CPU its compile threads used in the last second (monitor thread, or the self-test).
 void DriverBusy(double cores)
 {
     const int pct = static_cast<int>(cores * 100.0 + 0.5);
     if (pct > g_drvPeakPct.load()) g_drvPeakPct = pct;
+    int drvN = g_drvCount;
+#ifdef OPF_SELFTEST
     const int testN = g_testDrvCount.load(std::memory_order_relaxed);
-    const int drvN = testN >= 0 ? testN : g_drvCount;
+    if (testN >= 0) drvN = testN;
+#endif
     double minCores = kDefaultDriverBusyCores;
     int needSeconds = kDefaultDriverBusySeconds;
     DriverBusyThreshold(ActiveGpuVendorId(), drvN, &minCores, &needSeconds);
@@ -746,18 +704,11 @@ uint64_t DriverThreadsCpu()
     return sum;   // 100 ns units
 }
 
-// jmp [rip+0]; dq target
-void WriteAbsJump(uint8_t* at, const void* target)
-{
-    const uint8_t jmp[6] = {0xFF, 0x25, 0, 0, 0, 0};
-    memcpy(at, jmp, sizeof jmp);
-    memcpy(at + sizeof jmp, &target, sizeof target);
-}
+void WriteAbsJump(uint8_t* at, const void* target) { x64::Emitter(at, 14).jmpAbs(target); }
 
-// The process's first thread (the game thread): the one created first (from OwnThreads, not a Toolhelp snapshot).
 DWORD MainThreadId()
 {
-    static OwnThread threads[kMaxOwnThreads];   // start-up only
+    static OwnThread threads[kMaxOwnThreads];
     const int n = OwnThreads(threads, kMaxOwnThreads);
     DWORD best = 0;
     ULONGLONG bestTime = ~0ull;
@@ -766,11 +717,9 @@ DWORD MainThreadId()
     return best;
 }
 
-uint8_t* Rel32Target(const uint8_t* insn, size_t opLen) // jcc/jmp rel32: target = next instruction + rel32
+uint8_t* Rel32Target(const uint8_t* insn, size_t opLen)
 {
-    int32_t rel;
-    memcpy(&rel, insn + opLen, 4);
-    return const_cast<uint8_t*>(insn) + opLen + 4 + rel;
+    return const_cast<uint8_t*>(insn) + opLen + 4 + util::ReadUnaligned<int32_t>(insn + opLen);
 }
 
 }  // namespace
@@ -1007,7 +956,9 @@ void SetPsoPrecompileScreenHold(bool on)
         Log("[pso] the game's shader screen is up: UE's Fast pace, the cold-cache guard aside, until the main menu");
 }
 
+#ifdef OPF_SELFTEST
 bool PsoPrecompileScreenHold() { return g_screenHold.load(); }
+#endif
 
 void SetPsoPrecompileFastInGameMenus(bool enabled)
 {
@@ -1031,13 +982,11 @@ void PsoPrecompileWatchDriver()
     const ULONGLONG now = GetTickCount64();
     const bool due = !g_drvSearchAt || now - g_drvSearchAt >= g_drvRetryMs;
     if (due && (g_drvCount ? AnyDriverThreadExited() : !g_drvGaveUp)) {
-        LARGE_INTEGER f, t0, t1;
-        QueryPerformanceFrequency(&f);
-        QueryPerformanceCounter(&t0);
+        const uint64_t t0 = util::NowTicks();
         FindDriverThreads(now);
-        QueryPerformanceCounter(&t1);
-        g_drvSearchAt = GetTickCount64();   // the interval counts from the search's end
-        g_drvSearchMs = f.QuadPart ? 1000.0 * static_cast<double>(t1.QuadPart - t0.QuadPart) / static_cast<double>(f.QuadPart) : 0.0;
+        const uint64_t t1 = util::NowTicks();
+        g_drvSearchAt = GetTickCount64();
+        g_drvSearchMs = util::TicksToMs(t1 - t0);
         if (g_drvCount) {
             g_drvEmptySearches = 0;
             if (!g_drvLoggedFound) {
@@ -1068,6 +1017,7 @@ void PsoPrecompileWatchDriver()
     g_drvLastAt = now;
 }
 
+#ifdef OPF_SELFTEST
 void PsoPrecompileTestDriverBusy(double cores) { DriverBusy(cores); }
 
 void PsoPrecompileTestGpuVendor(int32_t vendorId, int driverThreads)
@@ -1083,6 +1033,7 @@ int PsoPrecompileTestOwnThreads(uint32_t* mainThread)
     *mainThread = MainThreadId();
     return OwnThreads(threads, kMaxOwnThreads);
 }
+#endif
 
 void SetPsoPrecompileFastBudget(float ms, int coldQueue)
 {
@@ -1135,7 +1086,9 @@ void PsoPrecompileLoadingTick(bool loadingActive)
         if (req == kBackground && g_applied.load(std::memory_order_relaxed) != kFast &&
             g_enabled.load(std::memory_order_relaxed) && !g_cold.load(std::memory_order_relaxed) &&
             !g_faulted.load(std::memory_order_relaxed) && Precompiling()) {
+#ifdef OPF_SELFTEST
             if (g_testBeforeApplyLockHook) g_testBeforeApplyLockHook();
+#endif
             g_loadingNow.store(true, std::memory_order_relaxed);
             Apply(kFast, "loading screen PSO burst", /*requireWarm=*/true);
         }
@@ -1187,7 +1140,9 @@ void PsoPrecompileLoadingTick(bool loadingActive)
     // and ALWAYS re-evaluate eligibility inside g_applyLock so a concurrent MarkCold or disable can never be overwritten
     // by a stale pre-lock decision.
     if (g_minInFlight) {
+#ifdef OPF_SELFTEST
         if (g_testBeforeNonBurstLockHook) g_testBeforeNonBurstLockHook();
+#endif
         bool writeOk = true;
         AcquireSRWLockExclusive(&g_applyLock);
         int curBatch = g_loadingBatch.load(std::memory_order_relaxed);
@@ -1228,6 +1183,7 @@ void PsoPrecompileLoadingTick(bool loadingActive)
     }
 }
 
+#ifdef OPF_SELFTEST
 void PsoPrecompileTestTiming(uint32_t fastMaxMs, uint32_t driverRetryMs)
 {
     g_fastMaxMs = fastMaxMs;
@@ -1248,6 +1204,7 @@ void PsoPrecompileTestPlayMs(uint32_t ms)
     g_playSince = 0;
     g_menuSeen = false;
 }
+#endif
 
 void LogPsoPrecompileStats()
 {
@@ -1257,15 +1214,13 @@ void LogPsoPrecompileStats()
     const uint64_t sum = calls + replaced + fast + back + checks + g_doneMs.load() + g_coldMs.load();
     if (sum == g_logged) return;
     g_logged = sum;
-    LARGE_INTEGER f;
-    QueryPerformanceFrequency(&f);
     Log("[pso] precompile seen from +%.1f s, finished %s%.1f s; %.1f s at the Fast pace, %.1f s at the game's; game's mode requests %llu "
         "(%llu at Fast instead of Background), switches to Fast %llu, back to the game's %llu; timer checks %llu (%.1f us each); "
         "batch now %u per frame, %.1f ms; queue max %lld, driver threads up to %d %% of a core%s%s",
         g_firstSeenMs.load() / 1000.0, g_doneMs.load() ? "at +" : "(not yet) ", g_doneMs.load() / 1000.0, g_fastMs.load() / 1000.0,
         g_gameModeMs.load() / 1000.0, static_cast<unsigned long long>(calls), static_cast<unsigned long long>(replaced),
         static_cast<unsigned long long>(fast), static_cast<unsigned long long>(back), static_cast<unsigned long long>(checks),
-        checks && f.QuadPart ? 1e6 * static_cast<double>(g_timerTicks.load()) / static_cast<double>(f.QuadPart) / static_cast<double>(checks) : 0.0,
+        checks ? util::TicksToUs(g_timerTicks.load()) / static_cast<double>(checks) : 0.0,
         g_batchSize ? *g_batchSize : 0u, g_batchTime ? *g_batchTime : 0.0f, static_cast<long long>(g_maxQueue.load()), g_drvPeakPct.load(),
         g_cold.load() ? "; the game's pace since the cold-cache guard tripped, " : "", g_cold.load() ? g_coldWhy.load() : "");
 }
@@ -1301,6 +1256,7 @@ bool PsoPrecompileInfo(PsoPrecompileInfoOut* out)
     return true;
 }
 
+#ifdef OPF_SELFTEST
 void PsoPrecompileTestOriginal(void* fakeSetBatchMode)
 {
     StopTimer();
@@ -1722,5 +1678,6 @@ bool PsoPrecompileTestLoadingBurstUnit()
            staleColdRaceOk && staleDisableRaceOk && failedRestoreRetainsOk && extOk && alreadyHighNotOwnedOk &&
            preApplyDisableRaceOk && preApplyColdRaceOk && roTimeUndoOk && hookRefreshPreservedOk;
 }
+#endif
 
 }  // namespace opf

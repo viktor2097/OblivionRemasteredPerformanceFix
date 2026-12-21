@@ -10,7 +10,7 @@
 // This file finds the cvar's value slot once (build 19115871: exe+0x9307CF8) through the cvar's one registration by name,
 // checks that the game reads the slot the way this file does (the native read `mov rax,[slot]; movzx eax,byte [rax]; ret`),
 // and answers 1 (on), 0 (off) or -1 (not found, or the cvar not registered yet: then the key leaves the game as it is).
-#include "common.h"
+#include "guard_common.h"
 
 namespace opf {
 namespace {
@@ -29,25 +29,10 @@ constexpr const char* kCvarRead = "48 8B 05 ?? ?? ?? ?? 0F B6 00 C3";
 const uint8_t* g_slot = nullptr;  // the value slot (.data): a pointer to the cvar's game-thread value, set at registration
 bool g_looked = false;            // FindSubtitleOption has run (start-up, loader thread)
 
-Pattern Exact(const void* data, size_t size)
-{
-    Pattern p;
-    p.bytes.assign(static_cast<const uint8_t*>(data), static_cast<const uint8_t*>(data) + size);
-    p.care.assign(size, 1);
-    return p;
-}
-
 // The value through the slot; false if a read faults
 bool ReadOption(const uint8_t* slot, const uint8_t** value, uint8_t* v)
 {
-    __try {
-        *value = *reinterpret_cast<const uint8_t* const*>(slot);
-        if (!*value) return true;
-        *v = **value;
-        return true;
-    } __except (EXCEPTION_EXECUTE_HANDLER) {
-        return false;
-    }
+    return util::SafeRead(slot, *value) && (!*value || util::SafeRead(*value, *v));
 }
 
 }  // namespace
@@ -63,18 +48,18 @@ bool DiscoverSubtitleOption(const GameModule& game, const uint8_t** slot, const 
         if (read) *read = cachedRead;
         return true;
     }
-    const auto wnames = FindAll(game.rdata, Exact(kCvarNameW, sizeof kCvarNameW));
+    const uint8_t* const wname = pat::FindWideString(game.rdata, kCvarNameW);
     const uint8_t* s = nullptr;
     int regs = 0;
-    if (wnames.size() == 1)
+    if (wname)
         for (uint8_t* p : FindAll(game.text, ParsePattern(kCvarReg)))
-            if (RipTarget(p + kCvarName, 3, 7) == wnames[0]) {
+            if (RipTarget(p + kCvarName, 3, 7) == wname) {
                 s = RipTarget(p + kCvarSlot, 3, 7);
                 ++regs;
             }
     if (regs != 1 || !game.data.Contains(s) || !game.data.Contains(s + 7)) {
-        Log("[subset] the Subtitle Visibility option (Altar.Subtitle.Visibility) not found (%zu names, %d registrations)",
-            wnames.size(), regs);
+        Log("[subset] the Subtitle Visibility option (Altar.Subtitle.Visibility) not found (%d names, %d registrations)",
+            wname ? 1 : 0, regs);
         return false;
     }
     // the game reads the value through the slot as one byte (its native read; the first one is kept)
@@ -119,6 +104,7 @@ int SubtitleOptionOn()
     return v ? 1 : 0;
 }
 
+#ifdef OPF_SELFTEST
 void SubtitleOptionTestSetup(const uint8_t* fakeSlot)
 {
     static const uint8_t* realSlot = nullptr;
@@ -134,5 +120,6 @@ void SubtitleOptionTestSetup(const uint8_t* fakeSlot)
         saved = false;
     }
 }
+#endif  // OPF_SELFTEST
 
 }  // namespace opf

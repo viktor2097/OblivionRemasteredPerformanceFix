@@ -42,7 +42,10 @@
 // != 0 (lab: always), then live. Chained after BodyRemovalSpread's stub on the same call (both in the lab and the public
 // build); any other target there, or a site / loop that does not match, installs nothing (log line).
 #include "common.h"
+#include "detour.h"
+#include "pattern.h"
 #include "rollback_safe.h"
+#include "util.h"
 
 #include <atomic>
 
@@ -85,7 +88,6 @@ RouteFn g_route = nullptr;
 uint32_t g_dataOff = 0, g_numOff = 0;
 bool g_installed = false;
 std::atomic<int> g_gran{0};
-double g_qpcMs = 0;
 
 // game thread only (RemoveFromWorld runs there)
 struct Phase {
@@ -103,19 +105,6 @@ struct Stats {
 };
 Stats s;
 
-void MaxInto(std::atomic<uint64_t>& a, uint64_t v)
-{
-    uint64_t cur = a.load(std::memory_order_relaxed);
-    while (v > cur && !a.compare_exchange_weak(cur, v, std::memory_order_relaxed)) {}
-}
-
-double NowMs()
-{
-    LARGE_INTEGER t;
-    QueryPerformanceCounter(&t);
-    return static_cast<double>(t.QuadPart) * g_qpcMs;
-}
-
 int32_t Num(const uint8_t* level) { return *reinterpret_cast<const int32_t*>(level + g_numOff); }
 void* ActorAt(const uint8_t* level, int32_t i) { return (*reinterpret_cast<void* const* const*>(level + g_dataOff))[i]; }
 int32_t ObjIndex(const uint8_t* level) { return *reinterpret_cast<const int32_t*>(level + kObjIndexOff); }
@@ -126,10 +115,10 @@ void EndPhase(bool handed)
     s.actors.fetch_add(static_cast<uint64_t>(g_ph.routed), std::memory_order_relaxed);
     s.calls.fetch_add(static_cast<uint64_t>(g_ph.calls), std::memory_order_relaxed);
     s.totalUs.fetch_add(static_cast<uint64_t>(g_ph.totalMs * 1000), std::memory_order_relaxed);
-    MaxInto(s.maxCallUs, static_cast<uint64_t>(g_ph.maxCallMs * 1000));
-    MaxInto(s.maxActorUs, static_cast<uint64_t>(g_ph.maxActorMs * 1000));
-    MaxInto(s.maxLevelUs, static_cast<uint64_t>(g_ph.totalMs * 1000));
-    MaxInto(s.maxCalls, static_cast<uint64_t>(g_ph.calls));
+    util::AtomicMax(s.maxCallUs, static_cast<uint64_t>(g_ph.maxCallMs * 1000));
+    util::AtomicMax(s.maxActorUs, static_cast<uint64_t>(g_ph.maxActorMs * 1000));
+    util::AtomicMax(s.maxLevelUs, static_cast<uint64_t>(g_ph.totalMs * 1000));
+    util::AtomicMax(s.maxCalls, static_cast<uint64_t>(g_ph.calls));
     if (handed) s.handed.fetch_add(1, std::memory_order_relaxed);
     g_ph = Phase{};
 }
@@ -139,7 +128,7 @@ void EndPhase(bool handed)
 // does: an EndPlay may change the array).
 bool RouteBatch(uint8_t* level, int gran)
 {
-    const double t0 = NowMs();
+    const double t0 = util::NowMs();
     double last = t0;
     for (int k = 0; k < gran && g_ph.index < Num(level); ++k) {
         void* const actor = ActorAt(level, g_ph.index);
@@ -147,7 +136,7 @@ bool RouteBatch(uint8_t* level, int gran)
         if (!actor) continue;
         g_route(actor, kRemovedFromWorld);
         ++g_ph.routed;
-        const double t = NowMs();
+        const double t = util::NowMs();
         if (t - last > g_ph.maxActorMs) g_ph.maxActorMs = t - last;
         last = t;
     }
@@ -171,7 +160,7 @@ bool StreamOutEndPlaySliceHook(void* levelArg, int32_t n)
     const int gran = g_gran.load(std::memory_order_relaxed);
     const bool blocking = n == INT32_MAX || n <= 0;
     if (g_ph.level) {
-        const double now = NowMs();
+        const double now = util::NowMs();
         if (g_ph.level != level || ObjIndex(level) != g_ph.objIndex || now - g_ph.lastMs > kStaleMs) {
             // Another level (or the same address reused, or a removal not continued): forget it. Harmless either way: the
             // game's walk below re-reports "done" for a level whose components are gone, and RouteEndPlay of an actor
@@ -198,36 +187,33 @@ bool StreamOutEndPlaySliceHook(void* levelArg, int32_t n)
     if (Num(level) <= 0) return true;
     g_ph.level = level;
     g_ph.objIndex = ObjIndex(level);
-    g_ph.startMs = g_ph.lastMs = NowMs();
+    g_ph.startMs = g_ph.lastMs = util::NowMs();
     return false;
 }
 
 namespace {
 
-uint8_t* CallTarget(uint8_t* call) { return call[0] == 0xE8 ? RipTarget(call, 1, 5) : nullptr; }
-
 bool Discover(const GameModule& game, Found* f, const char** why)
 {
-    const auto us = FindAll(game.text, ParsePattern(kUnregSite));
-    const auto ub = FindAll(game.text, ParsePattern(kUnregBlock));
-    if (us.size() != 1 || ub.size() != 1) { *why = "RemoveFromWorld's unregister loops not found once"; return false; }
-    if (us[0] > ub[0] || ub[0] - us[0] > 0x200) { *why = "RemoveFromWorld's two unregister loops are not where expected"; return false; }
-    uint8_t* const site = us[0] + kUnregCall;
-    uint8_t* const unreg = CallTarget(ub[0] + kUnregBlockCall);
-    uint8_t* const cur = CallTarget(site);
+    uint8_t* const us = pat::FindUnique(game.text, kUnregSite);
+    uint8_t* const ub = pat::FindUnique(game.text, kUnregBlock);
+    if (!us || !ub) { *why = "RemoveFromWorld's unregister loops not found once"; return false; }
+    if (us > ub || ub - us > 0x200) { *why = "RemoveFromWorld's two unregister loops are not where expected"; return false; }
+    uint8_t* const site = us + kUnregCall;
+    uint8_t* const unreg = pat::FollowCall(ub + kUnregBlockCall);
+    uint8_t* const cur = pat::FollowCall(site);
     if (!unreg || !game.text.Contains(unreg)) { *why = "IncrementalUnregisterComponents not found"; return false; }
     if (cur != unreg && (!cur || cur != BodyRemovalSpreadUnregStub())) {
         *why = "the incremental unregister call already goes somewhere else";
         return false;
     }
-    const auto lp = FindAll(game.text, ParsePattern(kEndPlayLoop));
-    if (lp.size() != 1) { *why = "the finish block's EndPlay loop not found once"; return false; }
-    if (lp[0] < ub[0] || lp[0] - ub[0] > 0x100) { *why = "the EndPlay loop is not right after the unregister loops"; return false; }
-    uint32_t data, num;
-    memcpy(&data, lp[0] + kLoopData, 4);
-    memcpy(&num, lp[0] + kLoopNum, 4);
+    uint8_t* const lp = pat::FindUnique(game.text, kEndPlayLoop);
+    if (!lp) { *why = "the finish block's EndPlay loop not found once"; return false; }
+    if (lp < ub || lp - ub > 0x100) { *why = "the EndPlay loop is not right after the unregister loops"; return false; }
+    const uint32_t data = util::ReadUnaligned<uint32_t>(lp + kLoopData);
+    const uint32_t num = util::ReadUnaligned<uint32_t>(lp + kLoopNum);
     if (num != data + 8 || data < 0x28 || data > 0x400) { *why = "ULevel::Actors' offsets do not look like a TArray"; return false; }
-    uint8_t* const route = CallTarget(lp[0] + kLoopCall);
+    uint8_t* const route = pat::FollowCall(lp + kLoopCall);
     if (!route || !game.text.Contains(route) || PrimaryFunction(game, route) != route) {
         *why = "AActor::RouteEndPlay is not a function start";
         return false;
@@ -246,9 +232,6 @@ bool Discover(const GameModule& game, Found* f, const char** why)
 bool InstallStreamOutEndPlaySlice(bool beforeGameCode, int key)
 {
     if (g_installed) return true;
-    LARGE_INTEGER fr;
-    QueryPerformanceFrequency(&fr);
-    g_qpcMs = 1000.0 / static_cast<double>(fr.QuadPart);
     if (key == 0) {
         Log("[endplayslice] StreamOutEndPlaySlice off in OblivionPerfFix.ini (takes a restart to switch on)");
         return false;
@@ -266,12 +249,8 @@ bool InstallStreamOutEndPlaySlice(bool beforeGameCode, int key)
     }
     uint8_t* const mem = AllocNearGame(16);
     if (!mem) { Log("[endplayslice] StreamOutEndPlaySlice not installed: no memory near the game's code"); return false; }
-    const uint8_t jmpAbs[6] = {0xFF, 0x25, 0, 0, 0, 0};
-    void* const hook = reinterpret_cast<void*>(&StreamOutEndPlaySliceHook);
-    memcpy(mem, jmpAbs, sizeof jmpAbs);
-    memcpy(mem + sizeof jmpAbs, &hook, sizeof hook);
-    const int64_t d = mem - (f.site + 5);
-    if (d != static_cast<int32_t>(d)) { FreeOwnCode(mem); Log("[endplayslice] StreamOutEndPlaySlice not installed: stub out of reach"); return false; }
+    if (!util::FitsRel32(f.site + 5, mem)) { FreeOwnCode(mem); Log("[endplayslice] StreamOutEndPlaySlice not installed: stub out of reach"); return false; }
+    x64::Emitter(mem, 16).jmpAbs(reinterpret_cast<void*>(&StreamOutEndPlaySliceHook));
     if (!rollback::SealExecMemoryOrFree(mem, 16, "endplayslice")) {
         Log("[endplayslice] StreamOutEndPlaySlice not installed: could not make stub executable");
         return false;
@@ -281,7 +260,7 @@ bool InstallStreamOutEndPlaySlice(bool beforeGameCode, int key)
     g_dataOff = f.dataOff;
     g_numOff = f.numOff;
     g_gran = key;
-    const int32_t rel = static_cast<int32_t>(d);
+    const int32_t rel = static_cast<int32_t>(mem - (f.site + 5));
     const rollback::PatchSite site = rollback::PatchSite::MakeCode(f.site + 1, &rel, 4);
     const rollback::RollbackOutcome outcome =
         rollback::ApplyPatchTransaction(std::span<const rollback::PatchSite>(&site, 1), mem, {}, /*liveExposed=*/false, "endplayslice");
@@ -325,6 +304,7 @@ void LogStreamOutEndPlaySliceStats()
         static_cast<unsigned long long>(handed), static_cast<unsigned long long>(dropped));
 }
 
+#ifdef OPF_SELFTEST
 // self-test: discovery on the mapped exe (nothing patched) and the hook's logic with fakes
 bool StreamOutEndPlaySliceTestDiscover(const GameModule& game, uint32_t rva[4], uint32_t* dataOff, uint32_t* numOff)
 {
@@ -342,9 +322,6 @@ bool StreamOutEndPlaySliceTestDiscover(const GameModule& game, uint32_t rva[4], 
 
 void StreamOutEndPlaySliceTestSetup(void* next, void* route, uint32_t dataOff, uint32_t numOff, int gran)
 {
-    LARGE_INTEGER fr;
-    QueryPerformanceFrequency(&fr);
-    g_qpcMs = 1000.0 / static_cast<double>(fr.QuadPart);
     g_next = reinterpret_cast<UnregFn>(next);
     g_route = reinterpret_cast<RouteFn>(route);
     g_dataOff = dataOff;
@@ -354,5 +331,6 @@ void StreamOutEndPlaySliceTestSetup(void* next, void* route, uint32_t dataOff, u
 }
 
 void StreamOutEndPlaySliceTestAge(double ms) { if (g_ph.level) g_ph.lastMs -= ms; }
+#endif
 
 }  // namespace opf

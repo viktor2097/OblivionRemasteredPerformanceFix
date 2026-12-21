@@ -27,6 +27,7 @@
 //
 // Key MenuFilePrefetch: 0 = off; 1 = read the menu files once at start-up (both routes).
 #include "common.h"
+#include "util.h"
 
 #include <string>
 #include <vector>
@@ -40,14 +41,6 @@ constexpr uint64_t kMaxFile = 16ull << 20, kMaxTotal = 64ull << 20;
 constexpr int kMaxDepth = 16;
 
 std::wstring g_menuDir;  // ...\Content\Dev\ObvData\Data\Menus (no trailing separator)
-
-double QpcMs()
-{
-    static const double f = [] { LARGE_INTEGER q; QueryPerformanceFrequency(&q); return 1000.0 / static_cast<double>(q.QuadPart); }();
-    LARGE_INTEGER t;
-    QueryPerformanceCounter(&t);
-    return static_cast<double>(t.QuadPart) * f;
-}
 
 double ProcessAgeS()
 {
@@ -106,7 +99,7 @@ uint64_t ReadOnce(const std::wstring& path, uint8_t* buf, uint64_t cap, bool* op
 DWORD WINAPI PrefetchThread(void*)
 {
     SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_LOWEST);
-    const double t0 = QpcMs(), age0 = ProcessAgeS();
+    const double t0 = util::NowMs(), age0 = ProcessAgeS();
     MenuFilePrefetchResult r{};
     MenuFilePrefetchRun(g_menuDir, &r);
     if (r.files == 0) {
@@ -114,7 +107,7 @@ DWORD WINAPI PrefetchThread(void*)
         return 0;
     }
     Log("[menuprefetch] MenuFilePrefetch: %d menu files read (%llu KB) in %.1f ms, slowest %.2f ms (%ls); process age %.1f -> %.1f s",
-        r.files, static_cast<unsigned long long>(r.bytes >> 10), QpcMs() - t0, r.slowestMs,
+        r.files, static_cast<unsigned long long>(r.bytes >> 10), util::NowMs() - t0, r.slowestMs,
         r.slowest.empty() ? L"-" : r.slowest.c_str() + (r.slowest.size() > g_menuDir.size() ? g_menuDir.size() + 1 : 0), age0,
         ProcessAgeS());
     return 0;
@@ -141,12 +134,12 @@ void MenuFilePrefetchRun(const std::wstring& dir, MenuFilePrefetchResult* r)
     if (!buf) return;
     for (const std::wstring& p : files) {
         if (r->bytes >= kMaxTotal) break;
-        const double f0 = QpcMs();
+        const double f0 = util::NowMs();
         bool opened = false;
         const uint64_t left = kMaxTotal - r->bytes;
         const uint64_t got = ReadOnce(p, buf, left < kMaxFile ? left : kMaxFile, &opened);
         if (!opened) continue;
-        const double ms = QpcMs() - f0;
+        const double ms = util::NowMs() - f0;
         ++r->files;
         r->bytes += got;
         if (ms > r->slowestMs) {

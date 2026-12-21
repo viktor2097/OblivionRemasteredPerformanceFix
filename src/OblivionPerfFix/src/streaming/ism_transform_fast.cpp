@@ -17,7 +17,9 @@
 // and auto-disables if any component ever exceeds 1e-3 relative tolerance.
 // 100% thread-safe (zero shared mutable state), universal across GPUs/CPUs/resolutions, zero visual change.
 #include "common.h"
-#include "../core/rollback_safe.h"
+#include "pattern.h"
+#include "rollback_safe.h"
+#include "util.h"
 
 #include <atomic>
 #include <cmath>
@@ -74,12 +76,7 @@ std::atomic<uint32_t> g_verifiedCount{0};
 std::atomic<uint64_t> s_batches{0}, s_fastInsts{0}, s_fallbackInsts{0}, s_prevFast{0};
 
 template <typename T>
-inline T Rd(const uint8_t* p, uint32_t off)
-{
-    T v;
-    memcpy(&v, p + off, sizeof v);
-    return v;
-}
+inline T Rd(const uint8_t* p, uint32_t off) { return util::ReadUnaligned<T>(p + off); }
 
 inline void StockTransformToRender3x4(GetInstXformFn fn, const uint8_t* comp, int32_t idx, const double* negOff, float* dst)
 {
@@ -256,12 +253,11 @@ bool InstallIsmTransformFast(bool beforeGameCode)
         return false;
     }
     const GameModule& game = Game();
-    const auto hits = FindAll(game.text, ParsePattern(kIsmLoopEntry));
-    if (hits.size() != 1) {
-        Log("[ismfast] ISM loop entry found %zu times (expected 1): unavailable", hits.size());
+    uint8_t* const hit = pat::FindUnique(game.text, kIsmLoopEntry);
+    if (!hit) {
+        Log("[ismfast] ISM loop entry not found uniquely: unavailable");
         return false;
     }
-    uint8_t* const hit = hits[0];
     uint8_t* const hookSite = hit + kHookOff;      // 0x35B2681 (8 bytes: movaps [rsp+0x210], xmm6)
     uint8_t* const resumeFb = hookSite + 8;        // 0x35B2689
     uint8_t* const loopExit = RipTarget(hit + kJleOff, 2, 6);  // 0x35B2CE4
@@ -314,14 +310,10 @@ bool InstallIsmTransformFast(bool beforeGameCode)
         0xFF, 0x25, 0x00, 0x00, 0x00, 0x00,              // +0x4E: jmp qword ptr [rip + 0]
         0, 0, 0, 0, 0, 0, 0, 0                           // +0x54: resumeFb
     };
-    void* const fnPtr = reinterpret_cast<void*>(&IsmFillFast);
-    void* const exitPtr = loopExit;
-    void* const fbPtr = resumeFb;
-    memcpy(code + 0x20, &fnPtr, 8);
-    memcpy(code + 0x3E, &exitPtr, 8);
-    memcpy(code + 0x54, &fbPtr, 8);
-    const int64_t rel = stub - (hookSite + 5);
-    if (rel != static_cast<int32_t>(rel)) {
+    util::WriteUnaligned<void*>(code + 0x20, reinterpret_cast<void*>(&IsmFillFast));
+    util::WriteUnaligned<void*>(code + 0x3E, loopExit);
+    util::WriteUnaligned<void*>(code + 0x54, resumeFb);
+    if (!util::FitsRel32(hookSite + 5, stub)) {
         FreeOwnCode(stub);
         Log("[ismfast] trampoline out of rel32 reach: unavailable");
         return false;
@@ -336,8 +328,7 @@ bool InstallIsmTransformFast(bool beforeGameCode)
     g_getPrevXform = reinterpret_cast<GetInstXformFn>(getPrev);
 
     uint8_t patch[8] = {0xE9, 0, 0, 0, 0, 0x90, 0x90, 0x90};
-    const int32_t rel32 = static_cast<int32_t>(rel);
-    memcpy(patch + 1, &rel32, 4);
+    util::WriteUnaligned<int32_t>(patch + 1, static_cast<int32_t>(stub - (hookSite + 5)));
     const rollback::PatchSite site = rollback::PatchSite::MakeCode(hookSite, patch, sizeof patch);
     const rollback::RollbackOutcome outcome = rollback::ApplyPatchTransaction(
         std::span<const rollback::PatchSite>(&site, 1), stub, {}, /*liveExposed=*/false, "ismfast");

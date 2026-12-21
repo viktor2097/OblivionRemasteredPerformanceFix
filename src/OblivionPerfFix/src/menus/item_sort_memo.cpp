@@ -32,7 +32,9 @@
 // refuses with a log line: the call sites cannot be written atomically), then live (a switch takes effect at the next
 // list build).
 #include "common.h"
+#include "detour.h"
 #include "rollback_safe.h"
+#include "util.h"
 
 #include <atomic>
 #include <cstring>
@@ -59,7 +61,10 @@ using HealthFn = float (*)(void* entry, uint64_t a2, uint64_t a3, uint64_t a4, u
 HealthFn g_health = nullptr;  // exe+0x6641350 (or a fake in the self-test)
 uint8_t* g_thunks = nullptr;
 uint8_t* g_sites[2] = {};
-bool g_installed = false, g_searched = false, g_testing = false;
+bool g_installed = false, g_searched = false;
+#ifdef OPF_SELFTEST
+bool g_testing = false;
+#endif
 std::atomic<int> g_mode{0};
 
 // The memory of one build: only the build's thread reads or writes it.
@@ -80,13 +85,6 @@ std::atomic<uint64_t> g_builds{0}, g_calls{0}, g_hits{0}, g_full{0}, g_stockTick
 std::atomic<uint64_t> g_verified{0}, g_mismatch{0}, g_foreign{0};
 uint64_t g_logged = 0;
 
-uint64_t Ticks()
-{
-    LARGE_INTEGER t;
-    QueryPerformanceCounter(&t);
-    return static_cast<uint64_t>(t.QuadPart);
-}
-
 uint32_t Home(const void* p) { return static_cast<uint32_t>((reinterpret_cast<uintptr_t>(p) * 0x9E3779B97F4A7C15ull) >> 51) & (kSlots - 1); }
 
 void Forget()
@@ -101,16 +99,21 @@ void Forget()
 void BuildBegins(DWORD tid)
 {
     Forget();
-    g_buildMode = g_installed || g_testing ? g_mode.load(std::memory_order_relaxed) : 0;
+#ifdef OPF_SELFTEST
+    const bool active = g_installed || g_testing;
+#else
+    const bool active = g_installed;
+#endif
+    g_buildMode = active ? g_mode.load(std::memory_order_relaxed) : 0;
     g_owner = tid;
-    g_buildStart = Ticks();
+    g_buildStart = util::NowTicks();
     g_buildCalls = g_buildHits = 0;
 }
 
 void BuildEnds()
 {
     if (g_buildMode && g_owner == GetCurrentThreadId()) {
-        const uint64_t dt = Ticks() - g_buildStart;
+        const uint64_t dt = util::NowTicks() - g_buildStart;
         g_builds.fetch_add(1, std::memory_order_relaxed);
         g_buildTicks.fetch_add(dt, std::memory_order_relaxed);
     }
@@ -121,9 +124,9 @@ void BuildEnds()
 
 float Stock(void* entry, uint64_t a2, uint64_t a3, uint64_t a4, uint64_t a5)
 {
-    const uint64_t t0 = Ticks();
+    const uint64_t t0 = util::NowTicks();
     const float v = g_health(entry, a2, a3, a4, a5);
-    g_stockTicks.fetch_add(Ticks() - t0, std::memory_order_relaxed);
+    g_stockTicks.fetch_add(util::NowTicks() - t0, std::memory_order_relaxed);
     g_stockCalls.fetch_add(1, std::memory_order_relaxed);
     return v;
 }
@@ -215,21 +218,17 @@ bool InstallItemSortMemo(bool beforeGameCode)
     uint8_t* const sites[2] = {s.healthNew, s.healthList};
     rollback::PatchSite patchSites[2]{};
     for (int i = 0; i < 2; ++i) {
-        const int64_t rel = thunks - (sites[i] + 5);
-        if (rel != static_cast<int32_t>(rel)) {
+        if (!util::FitsRel32(sites[i] + 5, thunks)) {
             FreeOwnCode(thunks);
             return Fail("thunk out of reach");
         }
         uint8_t patch[5]{0xE8};
-        const int32_t rel32 = static_cast<int32_t>(rel);
-        memcpy(patch + 1, &rel32, 4);
+        util::WriteUnaligned<int32_t>(patch + 1, static_cast<int32_t>(thunks - (sites[i] + 5)));
         patchSites[i] = rollback::PatchSite::MakeCode(sites[i], patch, 5);
     }
-    const uint8_t jmp[6] = {0xFF, 0x25, 0, 0, 0, 0};
-    void* const target = reinterpret_cast<void*>(&HealthHook);
-    memcpy(thunks, jmp, sizeof jmp);
-    memcpy(thunks + 6, &target, sizeof target);
-    if (!rollback::SealExecMemoryOrFree(thunks, 16, "sortmemo")) {
+    x64::Emitter em(thunks, 16);
+    em.jmpAbs(reinterpret_cast<void*>(&HealthHook));
+    if (!em.ok() || !rollback::SealExecMemoryOrFree(thunks, 16, "sortmemo")) {
         return Fail("thunk protection");
     }
     g_health = reinterpret_cast<HealthFn>(s.health);
@@ -265,21 +264,19 @@ void LogItemSortMemoStats()
     const uint64_t builds = g_builds.load();
     if (builds == g_logged) return;
     g_logged = builds;
-    LARGE_INTEGER f;
-    QueryPerformanceFrequency(&f);
-    const double ms = 1000.0 / static_cast<double>(f.QuadPart);
     const uint64_t stock = g_stockCalls.load();
-    const double each = stock ? ms * static_cast<double>(g_stockTicks.load()) / static_cast<double>(stock) : 0.0;
+    const double each = stock ? util::TicksToMs(g_stockTicks.load()) / static_cast<double>(stock) : 0.0;
     Log("[sortmemo] stats: %llu list builds (%.1f ms each), %llu condition calls of the sort, %llu answered from memory "
         "(about %.1f ms saved so far), %llu asked the game (%.1f us each), %llu not kept (memory full), %llu on another thread; "
         "verify %llu compared, %llu different",
-        static_cast<unsigned long long>(builds), ms * static_cast<double>(g_buildTicks.load()) / static_cast<double>(builds),
+        static_cast<unsigned long long>(builds), util::TicksToMs(g_buildTicks.load()) / static_cast<double>(builds),
         static_cast<unsigned long long>(g_calls.load()), static_cast<unsigned long long>(g_hits.load()),
         each * static_cast<double>(g_hits.load()), static_cast<unsigned long long>(stock), each * 1000.0,
         static_cast<unsigned long long>(g_full.load()), static_cast<unsigned long long>(g_foreign.load()),
         static_cast<unsigned long long>(g_verified.load()), static_cast<unsigned long long>(g_mismatch.load()));
 }
 
+#ifdef OPF_SELFTEST
 // ---- self-test: the memory and the hooks with a fake condition function (nothing installed) ----
 namespace {
 int g_fakeCalls = 0;
@@ -370,5 +367,6 @@ int ItemSortMemoTestLogic()
     g_testing = false;
     return fail;
 }
+#endif
 
 }  // namespace opf

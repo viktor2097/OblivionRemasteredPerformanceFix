@@ -17,7 +17,10 @@
 //     becomes false (100% of the player's cell is finished; distant cells continue draining normally under the stock
 //     per-frame QPC budget).
 #include "common.h"
+#include "detour.h"
+#include "pattern.h"
 #include "rollback_safe.h"
+#include "util.h"
 
 #include <atomic>
 #include <cstring>
@@ -206,12 +209,11 @@ void PlayerCellFlushHook(void* ioMgr, int32_t maxPri)
 
 bool Discover(const GameModule& game, Found* f, const char** why)
 {
-    const auto hits = FindAll(game.text, ParsePattern(kCellEntry));
-    if (hits.size() != 1) {
+    uint8_t* const ce = pat::FindUnique(game.text, kCellEntry);
+    if (!ce) {
         *why = "player cell-entry IOManager flush sequence not found once";
         return false;
     }
-    uint8_t* const ce = hits[0];
     uint8_t* const lastCell = RipTarget(ce + kCeLastCellOff, 3, 7);
     uint8_t* const ioMgr2a = RipTarget(ce + kCeIoMgr2Off1, 3, 7);
     uint8_t* const ioMgr2b = RipTarget(ce + kCeIoMgr2Off2, 3, 7);
@@ -290,16 +292,12 @@ bool InstallIoCellFlush(bool beforeGameCode)
     uint8_t* region = AllocNearGame(32);
     int32_t r32 = 0;
     if (region) {
-        const int64_t rel = region - (f.finishCallSite + 5);
-        if (rel != static_cast<int32_t>(rel)) {
+        if (!util::FitsRel32(f.finishCallSite + 5, region)) {
             FreeOwnCode(region);
             region = nullptr;
         } else {
-            r32 = static_cast<int32_t>(rel);
-            const uint8_t jmpAbs[6] = {0xFF, 0x25, 0, 0, 0, 0};
-            void* const target = reinterpret_cast<void*>(&PlayerCellFlushHook);
-            memcpy(region, jmpAbs, 6);
-            memcpy(region + 6, &target, sizeof target);
+            r32 = static_cast<int32_t>(region - (f.finishCallSite + 5));
+            x64::Emitter(region, 32).jmpAbs(reinterpret_cast<void*>(&PlayerCellFlushHook));
             if (!rollback::SealExecMemoryOrFree(region, 32, "ioflush")) {
                 region = nullptr;
             }
@@ -365,6 +363,7 @@ void LogIoCellFlushStats()
         static_cast<unsigned long long>(lp), static_cast<unsigned long long>(sl));
 }
 
+#ifdef OPF_SELFTEST
 // ---- self-test ----
 bool IoCellFlushTestDiscover(const GameModule& game, uint32_t outRvas[7])
 {
@@ -486,5 +485,6 @@ bool IoCellFlushTestAuditUnit()
     const bool stallRecovered = (res < 0 && -res <= 260 && stallWakes == 1 && stallPri == 1 && *priSlot == 6);
     return caughtHandoff && pri1Empty && pri2NotEmpty && stallRecovered;
 }
+#endif
 
 }  // namespace opf

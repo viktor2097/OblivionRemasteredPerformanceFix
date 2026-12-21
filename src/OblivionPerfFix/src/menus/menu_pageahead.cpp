@@ -66,6 +66,7 @@
 // Lab-only: MenuPageAheadIdle (0; the idle-open-menu build, user decision 1b, NOT implemented: TODO),
 // MenuPageAheadTabs (0; hand-out at tab switches), MenuPageAheadSlate (0; stage 2b, NOT implemented: needs the router hold).
 #include "common.h"
+#include "menu_ue_common.h"
 #include "rollback_safe.h"
 
 #include <psapi.h>
@@ -91,9 +92,10 @@ void* MenuPrebuildTakeFn();                                 // menu_prebuild.cpp
 
 namespace {
 
-constexpr size_t kObjIndex = 0x0C, kObjClass = 0x10, kObjName = 0x18, kObjOuter = 0x20;
-constexpr size_t kStructSuper = 0x40, kFieldNext = 0x18, kFieldName = 0x20, kStructProps = 0x50, kPropOffset = 0x44;
-constexpr size_t kItemFlags = 0x08;
+constexpr size_t kObjIndex = 0x0C, kObjClass = ue::kObjClass, kObjName = ue::kObjName, kObjOuter = ue::kObjOuter;
+constexpr size_t kStructSuper = ue::kStructSuper, kFieldNext = ue::kFFieldNext, kFieldName = ue::kFFieldName,
+                 kStructProps = ue::kStructChildProperties, kPropOffset = ue::kPropOffset;
+constexpr size_t kItemFlags = menu_ue::kItemFlags;
 constexpr int32_t kItemRootSet = 1 << 30;      // EInternalObjectFlags::RootSet (UE 5.3 ObjectMacros.h)
 constexpr int32_t kItemGarbage = 1 << 21;      // EInternalObjectFlags::Garbage (UE 5.3)
 constexpr int32_t kItemUnreachable = 1 << 28;  // EInternalObjectFlags::Unreachable (UE 5.3)
@@ -132,11 +134,7 @@ struct BindStash {
 // ---- MapPageAhead: the fresh-image check and the verify signature walk the page's widget tree
 constexpr int kMaxTree = 4096;
 
-struct NameId {
-    uint32_t index = 0, number = 0;
-    bool operator==(const NameId& o) const { return index == o.index && number == o.number; }
-    bool valid() const { return index != 0; }
-};
+using ue::NameId;
 struct Weak {
     void* obj = nullptr;
     int32_t index = -1, serial = 0;
@@ -296,46 +294,11 @@ bool IsGt()
     if (gt) g_gt = GetCurrentThreadId();
     return gt;
 }
-uint64_t NowUs()
-{
-    static const LARGE_INTEGER f = [] {
-        LARGE_INTEGER x;
-        QueryPerformanceFrequency(&x);
-        return x;
-    }();
-    LARGE_INTEGER c;
-    QueryPerformanceCounter(&c);
-    return static_cast<uint64_t>(c.QuadPart / f.QuadPart * 1000000 + c.QuadPart % f.QuadPart * 1000000 / f.QuadPart);
-}
-template <class T> bool Rd(const void* p, T* out)
-{
-    if (!p) return false;
-    __try {
-        memcpy(out, p, sizeof(T));
-        return true;
-    } __except (EXCEPTION_EXECUTE_HANDLER) {
-        return false;
-    }
-}
-uint8_t* Ptr(const void* p, size_t off)
-{
-    uint8_t* v = nullptr;
-    return p && Rd(static_cast<const uint8_t*>(p) + off, &v) ? v : nullptr;
-}
-NameId NameOf(const void* obj)
-{
-    NameId n;
-    if (obj) Rd(static_cast<const uint8_t*>(obj) + kObjName, &n);
-    return n;
-}
-uint8_t* ItemAt(int32_t i)
-{
-    int32_t num = 0;
-    if (!g.objArray || i < 0 || !Rd(g.objArray + 0x24, &num) || i >= num) return nullptr;
-    const uint8_t* const table = Ptr(g.objArray, 0x10);
-    uint8_t* const chunk = table ? Ptr(table, static_cast<size_t>(i >> 16) * 8) : nullptr;
-    return chunk ? chunk + static_cast<size_t>(i & 0xFFFF) * 0x18 : nullptr;
-}
+uint64_t NowUs() { return util::NowUs(); }
+template <class T> bool Rd(const void* p, T* out) { return util::SafeRead(p, *out); }
+uint8_t* Ptr(const void* p, size_t off) { return util::SafeReadPtr(p, static_cast<ptrdiff_t>(off)); }
+NameId NameOf(const void* obj) { return ue::NameOf(obj); }
+uint8_t* ItemAt(int32_t i) { return const_cast<uint8_t*>(menu_ue::ObjItem(g.objArray, i)); }
 Weak WeakOf(void* obj)
 {
     Weak w;
@@ -390,16 +353,7 @@ size_t PrivateBytes()
 }
 int PropOffset(const uint8_t* st, const NameId& name)
 {
-    for (int depth = 0; st && depth < 24; ++depth, st = Ptr(st, kStructSuper)) {
-        const uint8_t* f = Ptr(st, kStructProps);
-        for (int k = 0; f && k < 2048; ++k, f = Ptr(f, kFieldNext)) {
-            NameId fn;
-            if (!Rd(f + kFieldName, &fn) || !(fn == name)) continue;
-            int32_t off = -1;
-            return Rd(f + kPropOffset, &off) && off >= 0 && off < 0x10000 ? off : -1;
-        }
-    }
-    return -1;
+    return ue::PropOffset(st, name, /*expectedElemSize=*/-1, /*walkSuper=*/true, 0x10000);
 }
 bool MakeNames()
 {
@@ -1024,15 +978,14 @@ bool Patch()
     void* const a = reinterpret_cast<void*>(&SyncThunk);
     void* const b = reinterpret_cast<void*>(&RebuiltThunk);
     memcpy(slots, &a, 8), memcpy(slots + 8, &b, 8);
-    const int64_t r1 = slots - (site1 + 6), r2 = (slots + 8) - (site2 + 6);
-    if (r1 != static_cast<int32_t>(r1) || r2 != static_cast<int32_t>(r2)) {
+    if (!util::FitsRel32(site1 + 6, slots) || !util::FitsRel32(site2 + 6, slots + 8)) {
         FreeOwnCode(slots);
         Log("[pageahead] MapPageSlateAhead: thunk slots out of reach: off for this session");
         return false;
     }
     uint8_t c1[6] = {0xFF, 0x15}, c2[6] = {0xFF, 0x15};
-    const int32_t q1 = static_cast<int32_t>(r1), q2 = static_cast<int32_t>(r2);
-    memcpy(c1 + 2, &q1, 4), memcpy(c2 + 2, &q2, 4);
+    util::WriteUnaligned<int32_t>(c1 + 2, static_cast<int32_t>(slots - (site1 + 6)));
+    util::WriteUnaligned<int32_t>(c2 + 2, static_cast<int32_t>((slots + 8) - (site2 + 6)));
     const rollback::PatchSite patchSites[2] = {
         rollback::PatchSite::MakeCode(site1, c1, 6),
         rollback::PatchSite::MakeCode(site2, c2, 6),
@@ -2822,14 +2775,10 @@ const char* Build(int k, bool idle = false)
 
 bool BuildSlot(uint8_t* fn, size_t n, void* hook, uint8_t* slot)
 {
-    const uint8_t jmpAbs[6] = {0xFF, 0x25, 0, 0, 0, 0};
-    uint8_t* const resume = fn + n;
-    memcpy(slot, fn, n);
-    memcpy(slot + n, jmpAbs, 6);
-    memcpy(slot + n + 6, &resume, 8);
-    memcpy(slot + 64, jmpAbs, 6);
-    memcpy(slot + 64 + 6, &hook, 8);
-    return true;
+    x64::Emitter emT(slot, 64), emR(slot + 64, 32);
+    emT.bytes(fn, n).jmpAbs(fn + n);
+    emR.jmpAbs(hook);
+    return emT.ok() && emR.ok();
 }
 
 }  // namespace
@@ -2881,8 +2830,7 @@ bool InstallMenuPageAhead(bool beforeGameCode, bool takeHooked, int mode)
         return false;
     }
     BuildSlot(create, kStolen, reinterpret_cast<void*>(&CreateHook), region);
-    const int64_t rel = (region + 64) - (create + 5);
-    if (rel != static_cast<int32_t>(rel)) {
+    if (!util::FitsRel32(create + 5, region + 64)) {
         FreeOwnCode(region);
         Log("[pageahead] MenuPageAhead: the trampoline is out of jump range: not installed");
         return false;
@@ -2896,10 +2844,8 @@ bool InstallMenuPageAhead(bool beforeGameCode, bool takeHooked, int mode)
     g.getSub = reinterpret_cast<State::GetSubFn>(gs);
     g.getType = reinterpret_cast<State::GetTypeFn>(gt);
     uint8_t code[kStolen];
-    memset(code, 0x90, sizeof code);
-    code[0] = 0xE9;
-    const int32_t rel32 = static_cast<int32_t>(rel);
-    memcpy(code + 1, &rel32, 4);
+    x64::Emitter em(code, sizeof code);
+    em.u8(0xE9).i32(static_cast<int32_t>((region + 64) - (create + 5))).nopPad(kStolen - 5);
     const rollback::PatchSite site = rollback::PatchSite::MakeCode(create, code, kStolen);
     const rollback::RollbackOutcome outcome =
         rollback::ApplyPatchTransaction(std::span<const rollback::PatchSite>(&site, 1), region, {}, /*liveExposed=*/false, "pageahead");
@@ -2935,12 +2881,14 @@ void MenuPageAheadBeforeTake(void* self)
 {
     sl::BeforeTake(self);
 }
+#ifdef OPF_SELFTEST
 int MapPageSlateMyOff(const GameModule& game, int gc) { return sl::MyWidgetOff(game, gc); }  // self-test
 // self-test: MapPageSlateAhead's discovery on the mapped exe
 const char* MapPageSlateDiscover(const GameModule& game, uint8_t** tail, int* sync, int* rebuilt, int* release, int* wobj)
 {
     return sl::Discover(game, tail, sync, rebuilt, release, wobj);
 }
+#endif
 
 void SetMenuPageAhead(int mode, int capMb, int idle, int tabs, int slate)
 {
@@ -3383,6 +3331,7 @@ void LogMenuPageAheadStats()
         g.stopped ? "; off for this session" : "");
 }
 
+#ifdef OPF_SELFTEST
 // ---- self-test: the loading-screen schedule and the hand-out rules with fakes
 namespace {
 uint8_t g_fakeObj[kKinds][0x40];
@@ -4466,5 +4415,6 @@ int MenuHintAheadTestSteps()
     g_testOn = false;
     return fails;
 }
+#endif  // OPF_SELFTEST
 
 }  // namespace opf

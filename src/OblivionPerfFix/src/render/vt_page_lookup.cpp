@@ -1,4 +1,3 @@
-#define OPF_VT_VALIDATION 0
 // Virtual texture page bookkeeping. Steam 19115871 only. The game still generates, requests,
 // allocates and evicts the same pages in the same order. No change to upload limits or textures.
 //
@@ -10,21 +9,18 @@
 // iteration order. Use a short-lived second index for negative membership queries and a checked
 // predecessor hint for unlink. No object addresses survive a batch in either index.
 #include "common.h"
-#include "../core/rollback_safe.h"
+#include "render_common.h"
 #include <algorithm>
 #include <array>
 #include <cstddef>
 #include <cstring>
 #include <limits>
 
-#ifndef OPF_VT_VALIDATION
-#define OPF_VT_VALIDATION 0
-#endif
-
 namespace opf {
 namespace vtlookup {
 using U = uint32_t;
 using Key = uint64_t;
+using render::Rd;
 constexpr U End = ~U(0);
 constexpr U MaxBatch = 16384, Capacity = 32768, MinBatch = 64;
 constexpr U AddEntry = 0x2458980, Lookup = 0x2458aa9, Miss = 0x2458ae6;
@@ -36,61 +32,7 @@ static std::atomic<int> selected{0};
 static std::atomic_flag scratchBusy = ATOMIC_FLAG_INIT;
 static bool noDuplicate = false;  // Private address used ONLY by Batch, not a stored flag.
 
-template<typename T> static T Load(const void* p, size_t offset)
-{
-    T v;
-    memcpy(&v, static_cast<const uint8_t*>(p) + offset, sizeof(v));
-    return v;
-}
-
-#if OPF_VT_VALIDATION
-struct Counts {
-    std::atomic<Key> batches{}, indexed{}, additions{}, hits{}, normal{}, wouldMiss{}, probes{}, lookupSteps{},
-                     chains{}, reused{}, ownerWalks{}, linearSteps{}, bad{}, setTime{}, chainTime{};
-};
-static Counts stats;
-static std::atomic<bool> failed{false};
-static Key Now()
-{
-    LARGE_INTEGER t;
-    QueryPerformanceCounter(&t);
-    return static_cast<Key>(t.QuadPart);
-}
-struct Timer {
-    std::atomic<Key>& total;
-    Key start = Now();
-    ~Timer() { total.fetch_add(Now()-start, std::memory_order_relaxed); }
-};
-static void Mismatch()
-{
-    stats.bad.fetch_add(1, std::memory_order_relaxed);
-    failed.store(true, std::memory_order_release);
-}
-static bool Compare(int mode) { return mode == 2 || mode == 5; }
-static void Report(int mode)
-{
-    LARGE_INTEGER hz;
-    QueryPerformanceFrequency(&hz);
-    const double ms = 1000.0 / hz.QuadPart;
-    Log("[tiles] mode=%d batches=%llu indexed=%llu ops=%llu dup=%llu native=%llu absent=%llu checks=%llu comparisons=%llu "
-        "links=%llu hints=%llu walked=%llu scans=%llu errors=%llu ms=%.3f/%.3f",
-        mode, stats.batches.load(), stats.indexed.load(), stats.additions.load(), stats.hits.load(), stats.normal.load(),
-        stats.wouldMiss.load(), stats.probes.load(), stats.lookupSteps.load(), stats.chains.load(), stats.reused.load(),
-        stats.ownerWalks.load(), stats.linearSteps.load(), stats.bad.load(), ms * stats.setTime.load(), ms * stats.chainTime.load());
-}
-#define VT_COUNT(x,n) stats.x.fetch_add((n),std::memory_order_relaxed)
-#define VT_TIME(x) Timer vtClock{stats.x}
-#else
-#define VT_COUNT(x,n) ((void)0)
-#define VT_TIME(x) ((void)0)
-#endif
-static int Mode()
-{
-#if OPF_VT_VALIDATION
-    if (failed.load(std::memory_order_acquire)) return 0;
-#endif
-    return selected.load(std::memory_order_relaxed);
-}
+static int Mode() { return selected.load(std::memory_order_relaxed); }
 
 // TSet element layout at AddEntry: key, next, hash bucket. Invalid sparse-array slots are never read.
 struct Entry { Key key; U next, bucket; };
@@ -110,7 +52,6 @@ struct Index {
         z=(z^(z>>30))*0xbf58476d1ce4e5b9ull;
         z=(z^(z>>27))*0x94d049bb133111ebull;
         U i=static_cast<U>(z^(z>>31))&(Capacity-1);
-        // Current live count plus all inputs is <= Capacity/2.
         while (epochs[i] == epoch) {
             if (keys[i]==x) return false;
             i=(i+1)&(Capacity-1);
@@ -121,15 +62,15 @@ struct Index {
     }
     bool Seed(const void* set, size_t count)
     {
-        const U slots=Load<U>(set,8);
-        const U free=Load<U>(set,0x34);
-        const U buckets=Load<U>(set,0x48);
+        const U slots=Rd<U>(set,8);
+        const U free=Rd<U>(set,0x34);
+        const U buckets=Rd<U>(set,0x48);
         if (free>slots || slots>65536 || buckets>65536 || (buckets&(buckets-1))!=0 ||
             count>MaxBatch || slots-free>MaxBatch-count) return false;
         Clear();
         if (slots==free) return true;
-        const Entry* storage=Load<const Entry*>(set,0);
-        const U* heads=Load<const U*>(set,0x40);
+        const Entry* storage=Rd<const Entry*>(set,0);
+        const U* heads=Rd<const U*>(set,0x40);
         if (!storage || !buckets || (!heads && buckets>1)) return false;
         if (!heads) heads=reinterpret_cast<const U*>(static_cast<const uint8_t*>(set)+0x38);
         U found=0;
@@ -144,113 +85,45 @@ struct Index {
 };
 static Index scratch;
 static_assert(Capacity>=2*MaxBatch && (Capacity&(Capacity-1))==0);
-#if OPF_VT_VALIDATION
-static U SlowFind(const void* set,Key x)
-{
-    const U n=Load<U>(set,8);
-    if (n==Load<U>(set,0x34)) return End;
-    const auto* entries=Load<const Entry*>(set,0);
-    const U* heads=Load<const U*>(set,0x40);
-    if (!heads) heads=reinterpret_cast<const U*>(static_cast<const uint8_t*>(set)+0x38);
-    const U bucket=static_cast<U>(x)&(Load<U>(set,0x48)-1);
-    U steps=0;
-    for (U j=heads[bucket];j!=End;j=entries[j].next) {
-        if (j>=n || ++steps>n) { Mismatch(); return End; }
-        if (entries[j].key==x) { VT_COUNT(lookupSteps,steps); return j; }
-    }
-    VT_COUNT(lookupSteps,steps);
-    return End;
-}
-#endif
 
-// The two loops append contiguous arrays. The native operation copies each key into a new
-// sparse-array slot, then checks for duplicates, rehashes as necessary and returns a slot ID.
-// Restore its original null fourth argument and jump to its own miss path only for a proven
-// new key. Every duplicate still uses the entire normal function.
 static U* Batch(void* set, U* out, const Key* first, const Key* end)
 {
     const int mode=Mode();
     const auto n=static_cast<size_t>(end-first);
-    VT_TIME(setTime);
-    VT_COUNT(batches,1);
-    VT_COUNT(additions,n);
     const bool own=mode!=0 && mode!=4 && n>=MinBatch && n<=MaxBatch &&
                    !scratchBusy.test_and_set(std::memory_order_acquire);
-    bool active=own && scratch.Seed(set,n);
-    if (active) VT_COUNT(indexed,1);
+    const bool active=own && scratch.Seed(set,n);
     for (const Key* p=first;p!=end;++p) {
-        bool fresh=active && scratch.Insert(*p);
-#if OPF_VT_VALIDATION
-        U match=End;
-        const bool compare=active && Compare(mode);
-        if (compare) {
-            match=SlowFind(set,*p);
-            VT_COUNT(probes,1);
-            if ((match==End)!=fresh) { Mismatch(); active=false; fresh=false; }
-        }
-        if (!active) VT_COUNT(normal,1);
-        else if (fresh) VT_COUNT(wouldMiss,1);
-        else VT_COUNT(hits,1);
-        bool originalHit=false;
-        const bool skip=fresh && mode!=2;
-        nativeAdd(set,out,p,skip?&noDuplicate:(compare?&originalHit:nullptr));
-        if (compare) {
-            const U id=*out;
-            if ((!skip && originalHit!=!fresh) || id>=Load<U>(set,8) ||
-                Load<const Entry*>(set,0)[id].key!=*p || (match!=End && match!=id)) {
-                Mismatch();
-                active=false;
-            }
-        }
-#else
+        const bool fresh=active && scratch.Insert(*p);
         nativeAdd(set,out,p,fresh?&noDuplicate:nullptr);
-#endif
     }
     if (own) scratchBusy.clear(std::memory_order_release);
     return out;
 }
 
-// Producer hash unlink. head is nonempty and not the target. An occupied slot belongs to
-// exactly one bucket in this list. After unmapping, the game clears its key at +0x2486da8.
-// A hint cannot be used unless the candidate is in bounds, is live under the SAME producer
-// and currently points straight to this slot. A stale numeric hint from another pool then
-// either points to the exact required predecessor, or costs one miss. No stored pointers.
 static std::atomic<uint16_t> previous[65536]{};
 static_assert(std::atomic<uint16_t>::is_always_lock_free);
 static const Key* Unlink(void* pool, U id, U head)
 {
-    VT_TIME(chainTime);
-    VT_COUNT(chains,1);
     const int mode=Mode();
-    U* next=Load<U*>(pool,0x88);
-    const Key* slots=Load<const Key*>(pool,0x90);
-    const U n=Load<U>(pool,0x98);
+    U* next=Rd<U*>(pool,0x88);
+    const Key* slots=Rd<const Key*>(pool,0x90);
+    const U n=Rd<U>(pool,0x98);
     const U owner=static_cast<U>(slots[id]);
-    const bool active=mode!=0 && mode!=3 && n<=65536 && id<n && n<=Load<U>(pool,0x78) && owner;
+    const bool active=mode!=0 && mode!=3 && n<=65536 && id<n && n<=Rd<U>(pool,0x78) && owner;
     U pred=End;
     if (active) {
         const U p=previous[id].load(std::memory_order_relaxed);
         if (p<n && p!=id && static_cast<U>(slots[p])==owner && next[p]==id) pred=p;
     }
-    if (pred!=End) VT_COUNT(reused,1);
-    bool search=pred==End;
-#if OPF_VT_VALIDATION
-    if (Compare(mode)) search=true;
-#endif
-    if (search) {
-        U found=End,steps=0;
-        VT_COUNT(ownerWalks,1);
+    if (pred==End) {
+        U found=End;
         for (U j=head;j!=End;) {
             U k=next[j];
-            ++steps;
             if (active && k<n) previous[k].store(static_cast<uint16_t>(j),std::memory_order_relaxed);
             if (k==id) { found=j; break; }
             j=k;
         }
-        VT_COUNT(linearSteps,steps);
-#if OPF_VT_VALIDATION
-        if (pred!=End && pred!=found) Mismatch();
-#endif
         pred=found;
     }
     if (pred!=End) {
@@ -261,13 +134,7 @@ static const Key* Unlink(void* pool, U id, U head)
     }
     return slots+id;
 }
-#undef VT_COUNT
-#undef VT_TIME
 
-
-
-// Targeted to the audited Steam build. Verify both whole functions and the two surrounding
-// loops, not just the opcodes we change. No game code has started while installing.
 static bool Layout(const GameModule& game)
 {
     if (!game.base || game.timeDateStamp!=0xf19077a4u || game.sizeOfImage!=0x09e1e000u) return false;
@@ -283,10 +150,9 @@ static bool Layout(const GameModule& game)
 }
 static bool Rel(uint8_t* out,const uint8_t* pc,const uint8_t* target)
 {
-    const intptr_t d=reinterpret_cast<intptr_t>(target)-reinterpret_cast<intptr_t>(pc)-5;
-    if (d<INT32_MIN || d>INT32_MAX) return false;
-    const int32_t n=static_cast<int32_t>(d);
-    memcpy(out+1,&n,4);
+    if (!util::FitsRel32(pc + 5, target)) return false;
+    const auto n = static_cast<int32_t>(target - (pc + 5));
+    util::WriteUnaligned<int32_t>(out + 1, n);
     return true;
 }
 struct Site {
@@ -303,20 +169,8 @@ struct Site {
 static std::array<Site,4> sites;
 static bool Prepare(uint8_t* base,uint8_t* relay)
 {
-    const auto jump=[](uint8_t* p,const void* target) {
-        memcpy(p,"\xff\x25\0\0\0\0",6);
-        memcpy(p+6,&target,8);
-    };
-    jump(relay,reinterpret_cast<const void*>(&Batch));
-    jump(relay+16,reinterpret_cast<const void*>(&Unlink));
-    // The marker is the optional 'already present' out parameter in R13. The private
-    // path clears R13, then takes the normal miss. No marker is stored in the container.
-    // 32 cmp r13,[rip+25] (address at 64)
-    // 39 jne 49
-    // 41 xor r13d,r13d
-    // 44 jmp miss
-    // 49 original 7 bytes
-    // 56 jmp resume
+    render::WriteJmpAbs(relay, reinterpret_cast<const void*>(&Batch));
+    render::WriteJmpAbs(relay + 16, reinterpret_cast<const void*>(&Unlink));
     const auto* token=&noDuplicate;
     memcpy(relay+64,&token,8);
     memcpy(relay+32,"\x4c\x3b\x2d\x19\0\0\0\x75\x08\x45\x33\xed\xe9",13);
@@ -329,28 +183,21 @@ static bool Prepare(uint8_t* base,uint8_t* relay)
     test.code[5]=test.code[6]=0x90;
     if (!Rel(test.code.data(),test.at,relay+32)) return false;
 
-    // Pass the actual end iterator as argument four instead of null. The batch consumes
-    // the whole span, so set RBX to end at the original call's return address. The
-    // native caller's stack alignment, result slot, compare and exit remain intact.
     auto loop=[&](Site& patch,U pos,size_t call,uint8_t endReg) {
         patch.Read(base+pos,call+9);
         auto* p=patch.code.data();
-        p[0]=0x4c; p[1]=0x8b; p[2]=static_cast<uint8_t>(0xc8+endReg); // mov r9,end
-        p[call+5]=0x48; p[call+6]=0x8b; p[call+7]=static_cast<uint8_t>(0xd8+endReg); // mov rbx,end
+        p[0]=0x4c; p[1]=0x8b; p[2]=static_cast<uint8_t>(0xc8+endReg);
+        p[call+5]=0x48; p[call+6]=0x8b; p[call+7]=static_cast<uint8_t>(0xd8+endReg);
         p[call+8]=0x90;
         return Rel(p+call,patch.at+call,relay);
     };
     if (!loop(sites[1],BatchA,21,7) || !loop(sites[2],BatchB,14,5)) return false;
 
-    // The original non-head walk lives in a function with 32 bytes of outgoing shadow
-    // space. Keep the empty check and use that same frame. RCX=pool, EDX=slot, R8D=head.
-    // Restore both live volatile registers R10 (key slot address) and R11 (slot index).
     auto& chain=sites[3];
-    // The head case jumps to the final store at Chain+33. Leave that instruction intact.
     chain.Read(base+Chain,33);
     auto* p=chain.code.data();
     memcpy(p+5,"\x41\x89\xc0\x89\xfa\x48\x89\xf1\xe8",9);
-    memcpy(p+18,"\x49\x89\xc2\x49\x89\xfb\xeb\x09",8);  // R10=returned key slot, R11=id, skip head store
+    memcpy(p+18,"\x49\x89\xc2\x49\x89\xfb\xeb\x09",8);
     memset(p+26,0x90,7);
     return Rel(p+13,chain.at+13,relay+16);
 }
@@ -385,15 +232,8 @@ void SetVtPageLookup(int mode)
 {
     using namespace vtlookup;
     if (!installed) return;
-#if OPF_VT_VALIDATION
-    if (mode<0 || mode>5) mode=0;
-#else
     mode=mode==1?1:0;
-#endif
     const int old=selected.exchange(mode,std::memory_order_relaxed);
-#if OPF_VT_VALIDATION
-    Report(old);
-#endif
     if (old!=mode) Log("[tiles] VtPageLookup=%d",mode);
 }
 bool InstallVtPageLookup(bool beforeGameCode, int mode)
@@ -410,11 +250,8 @@ bool InstallVtPageLookup(bool beforeGameCode, int mode)
 
 }  // namespace opf
 
-
-
-// Self-test only. The PerfFix harness maps a private copy of the exact EXE. Exercise its
-// real insert and unmap functions with preallocated fake sets (no engine allocation, no
-// mapped page references) before and after the change. Compare every native slot and link.
+#ifdef OPF_SELFTEST
+// Self-test only.
 namespace opf {
 namespace vtlookup {
 template<class T> static void Put(uint8_t* p, size_t i,T value)
@@ -484,7 +321,7 @@ struct FakePool {
     bool Same(const FakePool& p) const
     {
         return head==p.head && head0==p.head0 && links==p.links && full==p.full && slots==p.slots &&
-            mapping==p.mapping && Load<U>(bytes,0xb8)==Load<U>(p.bytes,0xb8);
+            mapping==p.mapping && Rd<U>(bytes,0xb8)==Rd<U>(p.bytes,0xb8);
     }
 };
 static void Evict(FakePool& p, U start, U count)
@@ -507,7 +344,7 @@ bool TestVtPageLookup()
     const auto keys=MakeKeys();
     FillSet(a,keys,false);
     Evict(b,0,1800);
-    if (Load<U>(b.bytes,0xb8)!=248 || a.last==End || Load<U>(a.bytes,0x34)==FakeSet::N) return false;
+    if (Rd<U>(b.bytes,0xb8)!=248 || a.last==End || Rd<U>(a.bytes,0x34)==FakeSet::N) return false;
     if (!InstallVtPageLookup(true,1) || InstallVtPageLookup(true,1)) return false;
     scratch.epoch=End;  // generation wrap
     for (int mode:{1,0,1,2,5,3,4,0,1}) {
@@ -522,7 +359,7 @@ bool TestVtPageLookup()
         Evict(d,700,1100);
         if (!c.Same(a) || !d.Same(b)) {
             Log("mode %d set %d pool %d last %u versus %u free %u versus %u slots %d bits %d heads %d",
-                mode,int(c.Same(a)),int(d.Same(b)),c.last,a.last,Load<U>(c.bytes,0x34),Load<U>(a.bytes,0x34),
+                mode,int(c.Same(a)),int(d.Same(b)),c.last,a.last,Rd<U>(c.bytes,0x34),Rd<U>(a.bytes,0x34),
                 memcmp(c.rows.data(),a.rows.data(),sizeof(Entry)*FakeSet::N),int(c.bits==a.bits),int(c.heads==a.heads));
             Log("page links %d full %d keys %d mapping %d heads %u/%u %u/%u",
                 int(b.links==d.links),int(b.full==d.full),int(b.slots==d.slots),int(b.mapping==d.mapping),
@@ -536,18 +373,11 @@ bool TestVtPageLookup()
         }
     }
     SetVtPageLookup(0);
-#if OPF_VT_VALIDATION
-    if (stats.bad.load()!=0 || stats.wouldMiss.load()<1000 || stats.reused.load()<1000) return false;
-#endif
     return true;
 }
 } // namespace opf
+#endif  // OPF_SELFTEST
 
-
-// The virtual texture mesh pass checks one flag byte per scene primitive for each
-// view, then checks bounds and builds the draw lists for the matching primitives.
-// Find the next matching flag in batches of 16. No cached scene state. Each match
-// still runs the original code and the loop rereads the array after each callback.
 #include <emmintrin.h>
 #include <intrin.h>
 namespace opf {
@@ -555,9 +385,9 @@ namespace vtscan {
 using vtlookup::U;
 using vtlookup::Key;
 using vtlookup::End;
-using vtlookup::Load;
 using vtlookup::Site;
 using vtlookup::Rel;
+using render::Rd;
 
 constexpr U Function=0x2471000, Loop=Function+0x160, Exit=Function+0x65d;
 static std::atomic<int> selected{0};
@@ -575,8 +405,6 @@ static U Match(const uint8_t* flags,U i,U n,U mask)
 {
     const auto test=_mm_set1_epi8(static_cast<char>((mask<<1)&255));
     const auto zero=_mm_setzero_si128();
-    // Only read full blocks within the scene. The low bit in each byte is the
-    // eligibility flag. The other seven bits select which views can draw it.
     while (n-i>=16) {
         const auto f=_mm_loadu_si128(reinterpret_cast<const __m128i*>(flags+i));
         const int valid=_mm_movemask_epi8(_mm_slli_epi16(f,7));
@@ -587,46 +415,12 @@ static U Match(const uint8_t* flags,U i,U n,U mask)
     }
     return Scalar(flags,i,n,mask);
 }
-#if OPF_VT_VALIDATION
-struct Counts {
-    std::atomic<Key> calls{}, matches{}, visited{}, failed{}, verified{}, elapsed{};
-};
-static Counts stats[3];
-static std::atomic<bool> failed{false};
-static Key Clock()
-{
-    LARGE_INTEGER t;
-    QueryPerformanceCounter(&t);
-    return static_cast<Key>(t.QuadPart);
-}
-#endif
 static U Next(const uint8_t* scene,U first,U mask)
 {
-    const U count=Load<U>(scene,0x20e8);
+    const U count=Rd<U>(scene,0x20e8);
     if (first>=count || count>INT32_MAX) return End;
-    const auto* flags=Load<const uint8_t*>(scene,0x2198);
-    const int mode=selected.load(std::memory_order_relaxed);
-#if OPF_VT_VALIDATION
-    auto& s=stats[mode];
-    const Key start=Clock();
-    U match=mode && !failed.load()?Match(flags,first,count,mask):Scalar(flags,first,count,mask);
-    s.elapsed.fetch_add(Clock()-start,std::memory_order_relaxed);
-    s.calls.fetch_add(1,std::memory_order_relaxed);
-    s.visited.fetch_add((match==End?count:match+1)-first,std::memory_order_relaxed);
-    if (match!=End) s.matches.fetch_add(1,std::memory_order_relaxed);
-    if (mode==2) {
-        const U reference=Scalar(flags,first,count,mask);
-        s.verified.fetch_add(1,std::memory_order_relaxed);
-        if (reference!=match) {
-            failed.store(true);
-            s.failed.fetch_add(1,std::memory_order_relaxed);
-            return reference;
-        }
-    }
-    return match;
-#else
-    return mode?Match(flags,first,count,mask):Scalar(flags,first,count,mask);
-#endif
+    const auto* flags=Rd<const uint8_t*>(scene,0x2198);
+    return selected.load(std::memory_order_relaxed)?Match(flags,first,count,mask):Scalar(flags,first,count,mask);
 }
 static bool Layout(const GameModule& game)
 {
@@ -640,12 +434,7 @@ static bool Layout(const GameModule& game)
 static Site site;
 static bool Prepare(uint8_t* base,uint8_t* thunk)
 {
-    const auto fn=&Next;
-    memcpy(thunk,"\xff\x25\0\0\0\0",6);
-    memcpy(thunk+6,&fn,sizeof(fn));
-    // The frame already has outgoing argument space. R12 and R14 are equal
-    // indices. RCX=scene, EDX=current index, R8D=view mask. EAX returns either
-    // the first eligible index or -1. Keep the saved index at [rsp+50h] in sync.
+    render::WriteJmpAbs(thunk, reinterpret_cast<const void*>(&Next));
     site.Read(base+Loop,38);
     auto* p=site.code.data();
     memcpy(p,"\x49\x8b\xcd\x41\x8b\xd4\x44\x8b\x85\x20\x01\0\0\xe8",14);
@@ -680,18 +469,8 @@ void SetVtPrimitiveScan(int mode)
 {
     using namespace vtscan;
     if (!installed) return;
-#if OPF_VT_VALIDATION
-    if (mode<0 || mode>2) mode=0;
-#else
     mode=mode==1?1:0;
-#endif
     const int old=selected.exchange(mode,std::memory_order_relaxed);
-#if OPF_VT_VALIDATION
-    auto& s=stats[old];LARGE_INTEGER hz;
-    QueryPerformanceFrequency(&hz);
-    Log("[vtmesh] mode=%d calls=%llu matched=%llu visited=%llu verified=%llu errors=%llu ms=%.3f",
-        old,s.calls.load(),s.matches.load(),s.visited.load(),s.verified.load(),s.failed.load(),1000.0*s.elapsed.load()/hz.QuadPart);
-#endif
     if (old!=mode) Log("[vtmesh] VtPrimitiveScan=%d",mode);
 }
 bool InstallVtPrimitiveScan(bool beforeGameCode,int mode)
@@ -706,6 +485,7 @@ bool InstallVtPrimitiveScan(bool beforeGameCode,int mode)
     return true;
 }
 
+#ifdef OPF_SELFTEST
 bool TestVtPrimitiveScan()
 {
     using namespace vtscan;
@@ -728,4 +508,5 @@ bool TestVtPrimitiveScan()
     SetVtPrimitiveScan(0);
     return true;
 }
+#endif  // OPF_SELFTEST
 } // namespace opf

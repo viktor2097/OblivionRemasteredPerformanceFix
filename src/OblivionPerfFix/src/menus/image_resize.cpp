@@ -16,7 +16,9 @@
 // redirected at its one call site in the TArray version; the self-test compares the result with the game's own
 // function, byte for byte, on many images.
 #include "common.h"
+#include "detour.h"
 #include "rollback_safe.h"
+#include "util.h"
 
 #include <emmintrin.h>
 
@@ -56,13 +58,6 @@ ViewResizeFn g_original = nullptr;
 std::atomic<bool> g_enabled{true};
 std::atomic<uint64_t> g_fast{0}, g_passed{0}, g_fastTicks{0}, g_fastPixels{0};
 uint64_t g_fastLogged = 0, g_passedLogged = 0;
-
-uint64_t Ticks()
-{
-    LARGE_INTEGER t;
-    QueryPerformanceCounter(&t);
-    return static_cast<uint64_t>(t.QuadPart);
-}
 
 }  // namespace
 
@@ -146,7 +141,7 @@ void ResizeHook(int32_t srcW, int32_t srcH, const ColorView* src, int32_t dstW, 
         const uintptr_t s0 = reinterpret_cast<uintptr_t>(src->data), d0 = reinterpret_cast<uintptr_t>(dst->data);
         const uintptr_t bytes = static_cast<uintptr_t>(n) * 4;
         if (n <= src->num && n <= dst->num && (s0 + bytes <= d0 || d0 + bytes <= s0)) {
-            const uint64_t t0 = Ticks();
+            const uint64_t t0 = util::NowTicks();
             // ScreenshotParallel on: row bands on its helper threads (same bytes); else all rows here
             struct Ctx {
                 int32_t w, h;
@@ -158,7 +153,7 @@ void ResizeHook(int32_t srcW, int32_t srcH, const ColorView* src, int32_t dstW, 
                 const auto* x = static_cast<const Ctx*>(c);
                 BoxFilter2x2Rows(x->w, x->h, x->src, x->dst, x->forceOpaque, static_cast<int32_t>(y0), static_cast<int32_t>(y1));
             }, &ctx);
-            g_fastTicks.fetch_add(Ticks() - t0, std::memory_order_relaxed);
+            g_fastTicks.fetch_add(util::NowTicks() - t0, std::memory_order_relaxed);
             g_fastPixels.fetch_add(static_cast<uint64_t>(n), std::memory_order_relaxed);
             g_fast.fetch_add(1, std::memory_order_relaxed);
             return;
@@ -166,31 +161,6 @@ void ResizeHook(int32_t srcW, int32_t srcH, const ColorView* src, int32_t dstW, 
     }
     g_passed.fetch_add(1, std::memory_order_relaxed);
     g_original(srcW, srcH, src, dstW, dstH, dst, linear, forceOpaque);
-}
-
-// A free region within rel32 reach of the game's code.
-uint8_t* AllocNearImage(size_t size)
-{
-    SYSTEM_INFO si;
-    GetSystemInfo(&si);
-    const uintptr_t gran = si.dwAllocationGranularity;
-    const GameModule& game = Game();
-    const uintptr_t base = reinterpret_cast<uintptr_t>(game.base);
-    const uintptr_t end = base + game.sizeOfImage;
-    constexpr uintptr_t kReach = 0x70000000;
-    for (uintptr_t a = (end + gran - 1) & ~(gran - 1); a + size < base + kReach;) {
-        MEMORY_BASIC_INFORMATION mbi;
-        if (!VirtualQuery(reinterpret_cast<void*>(a), &mbi, sizeof mbi)) break;
-        const uintptr_t regionEnd = reinterpret_cast<uintptr_t>(mbi.BaseAddress) + mbi.RegionSize;
-        if (mbi.State == MEM_FREE && a + size <= regionEnd)
-            if (void* p = VirtualAlloc(reinterpret_cast<void*>(a), size, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE))
-                return static_cast<uint8_t*>(RegisterOwnCode(p));
-        a = (regionEnd + gran - 1) & ~(gran - 1);
-    }
-    for (uintptr_t a = (base & ~(gran - 1)) - gran; a > gran && end - a < kReach; a -= gran)
-        if (void* p = VirtualAlloc(reinterpret_cast<void*>(a), size, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE))
-            return static_cast<uint8_t*>(RegisterOwnCode(p));
-    return nullptr;
 }
 
 }  // namespace
@@ -214,32 +184,26 @@ bool ApplyImageResizeFix(bool beforeGameCode)
     // A stub "jmp [rip+0]; dq hook" at the target's address modulo 64 KB, so the call's new rel32 keeps its low 16 bits
     // and only two bytes of the instruction change: one atomic write when they lie in one aligned qword.
     constexpr size_t kRegion = 0x20000;
-    uint8_t* const region = AllocNearImage(kRegion);
+    uint8_t* const region = AllocNearGame(kRegion);
     if (!region) {
         Log("[resize] no free memory near the game's code for the call stub: fix not installed");
         return false;
     }
     uint8_t* const stub = region + (reinterpret_cast<uintptr_t>(target) & 0xFFFF);
-    const int64_t rel = stub - (call + 5);
-    if (rel != static_cast<int32_t>(rel)) {
+    if (!util::FitsRel32(call + 5, stub)) {
         FreeOwnCode(region);
         Log("[resize] call stub out of reach: fix not installed");
         return false;
     }
-    const uint8_t jmp[6] = {0xFF, 0x25, 0, 0, 0, 0};
-    void* const hook = reinterpret_cast<void*>(&ResizeHook);
-    memcpy(stub, jmp, sizeof jmp);
-    memcpy(stub + sizeof jmp, &hook, sizeof hook);
-    if (!rollback::SealExecMemoryOrFree(region, kRegion, "resize", {}, nullptr, stub, 14)) {
+    x64::Emitter em(stub, 16);
+    em.jmpAbs(reinterpret_cast<void*>(&ResizeHook));
+    if (!em.ok() || !rollback::SealExecMemoryOrFree(region, kRegion, "resize", {}, nullptr, stub, 14)) {
         Log("[resize] could not make call stub executable: fix not installed");
         return false;
     }
-    uint8_t origExpected[5] = {0xE8};
-    const int32_t origRel32 = static_cast<int32_t>(target - (call + 5));
-    memcpy(origExpected + 1, &origRel32, sizeof origRel32);
-    uint8_t insn[5] = {0xE8};
-    const int32_t rel32 = static_cast<int32_t>(rel);
-    memcpy(insn + 1, &rel32, sizeof rel32);
+    uint8_t origExpected[5] = {0xE8}, insn[5] = {0xE8};
+    util::WriteUnaligned<int32_t>(origExpected + 1, static_cast<int32_t>(target - (call + 5)));
+    util::WriteUnaligned<int32_t>(insn + 1, static_cast<int32_t>(stub - (call + 5)));
     const ViewResizeFn prevOriginal = g_original;
     g_original = reinterpret_cast<ViewResizeFn>(target);
     const rollback::RollbackOutcome outcome = rollback::CommitSingleSiteAtomic(
@@ -266,13 +230,11 @@ void LogImageResizeStats()
     if (!g_call || (fast == g_fastLogged && passed == g_passedLogged)) return;
     g_fastLogged = fast;
     g_passedLogged = passed;
-    LARGE_INTEGER f;
-    QueryPerformanceFrequency(&f);
     const uint64_t px = g_fastPixels.load();
     Log("[resize] same-size image filters done the fast way: %llu (%.1f Mpixel, %.2f ms each on average); other ImageResize "
         "calls left to the game: %llu",
         static_cast<unsigned long long>(fast), static_cast<double>(px) / 1e6,
-        fast ? 1000.0 * static_cast<double>(g_fastTicks.load()) / static_cast<double>(f.QuadPart) / static_cast<double>(fast) : 0.0,
+        fast ? util::TicksToMs(g_fastTicks.load()) / static_cast<double>(fast) : 0.0,
         static_cast<unsigned long long>(passed));
 }
 

@@ -40,7 +40,9 @@
 //
 // Installed only in DllMain (LoadStage::InDllMain) before any game code or threads execute.
 #include "common.h"
-#include "../core/rollback_safe.h"
+#include "pattern.h"
+#include "rollback_safe.h"
+#include "util.h"
 
 #include <cstring>
 
@@ -180,8 +182,10 @@ constexpr size_t kOomStubLen = 40;
 constexpr size_t kOomStubRuntimeFnOff = 0x30;
 constexpr size_t kOomStubUnwindInfoOff = 0x40;
 constexpr size_t kOomStubRegionSize = 0x80;  // 128B: 40B stub + 8B CC + 12B RUNTIME_FUNCTION + 4B CC + 24B UNWIND_INFO + CC
+#ifdef OPF_SELFTEST
 constexpr uint8_t kOomOrigJe[2] = {0x74, 0x13};
 constexpr uint8_t kOomOrigCave[11] = {0x66, 0x66, 0x66, 0x0F, 0x1F, 0x84, 0x00, 0x00, 0x00, 0x00, 0x00};
+#endif
 
 // Exact Win64 UNWIND_INFO mirroring AllocateImpl (exe+0xDF1AE0..0xDF1C50, unwind RVA 0x882090C) with Version=2,
 // SizeOfProlog=0, and CodeOffset=0 because 0xDF1B75 jumps (not calls) into this external 40-byte stub with
@@ -217,17 +221,12 @@ constexpr char kFreeImplUnlock[] =
 bool g_installed = false;
 Binned2UnlockInfoOut g_info{};
 
-uint8_t* FindUnique(const char* pat, const char* what)
+uint8_t* FindUniqueLogged(const char* pat, const char* what)
 {
-    const auto hits = FindAll(Game().text, ParsePattern(pat));
-    if (hits.size() != 1) {
-        Log("[binned2] %s not found uniquely (%zu matches)", what, hits.size());
-        return nullptr;
-    }
-    return hits[0];
+    uint8_t* const hit = pat::FindUnique(Game().text, pat);
+    if (!hit) Log("[binned2] %s not found uniquely", what);
+    return hit;
 }
-
-bool Rel32Fits(int64_t rel) { return rel == static_cast<int32_t>(rel); }
 
 bool VerifyUnlockSnippet(const uint8_t* fn, size_t maxScan, const Pattern& pat, const void* impLeave, const void* impEnter,
                          size_t leaveOff, size_t enterOff)
@@ -274,8 +273,7 @@ bool InstallOomStubAndPatch(uint8_t* jeSite, uint8_t* caveSite, const uint8_t* l
         Log("[binned2] no near executable memory for AllocateImpl OOM stub: OOM repair not installed");
         return false;
     }
-    const int64_t caveRel = stub - (caveSite + 5);
-    if (!Rel32Fits(caveRel)) {
+    if (!util::FitsRel32(caveSite + 5, stub)) {
         (void)freeFn(stub);
         Log("[binned2] AllocateImpl OOM stub rel32 out of range: OOM repair not installed");
         return false;
@@ -297,8 +295,7 @@ bool InstallOomStubAndPatch(uint8_t* jeSite, uint8_t* caveSite, const uint8_t* l
     }
 
     uint8_t caveCode[11] = {0xE9, 0, 0, 0, 0, 0x66, 0x0F, 0x1F, 0x44, 0x00, 0x00};
-    const int32_t cr32 = static_cast<int32_t>(caveRel);
-    memcpy(caveCode + 1, &cr32, 4);
+    util::WriteUnaligned<int32_t>(caveCode + 1, static_cast<int32_t>(stub - (caveSite + 5)));
     const uint8_t jeCode[2] = {0x74, 0x08};  // je +8 -> caveSite (0xDF1B75)
 
     const rollback::PatchSite sites[2] = {
@@ -378,9 +375,7 @@ bool PatchSite1(uint8_t* hit, const void* impLeave, const uint8_t* expectedAlloc
         return false;
     }
     uint8_t* const site = hit + kReallocPatchOff;
-    const int64_t newLeaveRel = static_cast<const uint8_t*>(impLeave) - (site + 13);
-    const int64_t newMallocRel = mallocLarge - (site + 27);
-    if (!Rel32Fits(newLeaveRel) || !Rel32Fits(newMallocRel)) {
+    if (!util::FitsRel32(site + 13, impLeave) || !util::FitsRel32(site + 27, mallocLarge)) {
         Log("[binned2] ReallocExternal site 1 rel32 out of range: not patched");
         return false;
     }
@@ -393,10 +388,8 @@ bool PatchSite1(uint8_t* hit, const void* impLeave, const uint8_t* expectedAlloc
         0xE8, 0, 0, 0, 0,                          // +16: call MallocExternalLarge
         0x48, 0x8B, 0xE8,                          // +1B: mov rbp, rax
     };
-    const int32_t lr32 = static_cast<int32_t>(newLeaveRel);
-    const int32_t mr32 = static_cast<int32_t>(newMallocRel);
-    memcpy(code + 9, &lr32, 4);
-    memcpy(code + 23, &mr32, 4);
+    util::WriteUnaligned<int32_t>(code + 9, static_cast<int32_t>(static_cast<const uint8_t*>(impLeave) - (site + 13)));
+    util::WriteUnaligned<int32_t>(code + 23, static_cast<int32_t>(mallocLarge - (site + 27)));
     const rollback::PatchSite ps = rollback::PatchSite::MakeCode(site, code, sizeof code);
     const rollback::RollbackOutcome ro = rollback::ApplyPatchTransaction(
         std::span<const rollback::PatchSite>(&ps, 1), nullptr, {}, /*liveExposed=*/false, "binned2");
@@ -461,8 +454,7 @@ bool PatchSite3(uint8_t* hit, const void* impLeave, const void* impEnter, const 
     }
     uint8_t* const site = hit + kFreeBundlesPatchOff;
     // Moved `mov r8d, [OsAllocGran]` lands at site + 10 (length 7 -> RIP after = site + 17).
-    const int64_t newGranRel = osGran - (site + 10 + 7);
-    if (!Rel32Fits(newGranRel)) {
+    if (!util::FitsRel32(site + 17, osGran)) {
         Log("[binned2] FreeBundles OsAllocationGranularity rel32 out of range: not patched");
         return false;
     }
@@ -476,8 +468,7 @@ bool PatchSite3(uint8_t* hit, const void* impLeave, const void* impEnter, const 
         0x48, 0x83, 0xC0, 0x10,                    // +24: add rax, 10h  (r13 + 0xC88 = &FMallocBinned2::Mutex)
         0x48, 0x89, 0x44, 0x24, 0x40,              // +28: mov qword ptr [rsp+40h], rax
     };
-    const int32_t gr32 = static_cast<int32_t>(newGranRel);
-    memcpy(code + 13, &gr32, 4);
+    util::WriteUnaligned<int32_t>(code + 13, static_cast<int32_t>(osGran - (site + 17)));
     const rollback::PatchSite ps = rollback::PatchSite::MakeCode(site, code, sizeof code);
     const rollback::RollbackOutcome ro = rollback::ApplyPatchTransaction(
         std::span<const rollback::PatchSite>(&ps, 1), nullptr, {}, /*liveExposed=*/false, "binned2");
@@ -504,9 +495,9 @@ bool InstallBinned2Unlock(bool beforeGameCode)
         Log("[binned2] LeaveCriticalSection / EnterCriticalSection imports not found: not installed");
         return false;
     }
-    uint8_t* const h1 = FindUnique(kReallocPat, "FMallocBinned2::ReallocExternal large move");
-    uint8_t* const h2 = FindUnique(kMallocSmallPat, "FMallocBinned2::MallocExternalSmall OsGran anchor");
-    uint8_t* const h3 = FindUnique(kFreeBundlesPat, "FMallocBinned2::FreeBundles FreeImpl call");
+    uint8_t* const h1 = FindUniqueLogged(kReallocPat, "FMallocBinned2::ReallocExternal large move");
+    uint8_t* const h2 = FindUniqueLogged(kMallocSmallPat, "FMallocBinned2::MallocExternalSmall OsGran anchor");
+    uint8_t* const h3 = FindUniqueLogged(kFreeBundlesPat, "FMallocBinned2::FreeBundles FreeImpl call");
     Binned2UnlockInfoOut info{};
     uint8_t* osGran = nullptr;
     uint8_t* allocateImpl = nullptr;
@@ -538,19 +529,10 @@ bool InstallBinned2Unlock(bool beforeGameCode)
     return true;
 }
 
-bool Binned2UnlockInfo(Binned2UnlockInfoOut* out)
-{
-    if (!g_installed || !out) return false;
-    *out = g_info;
-    return true;
-}
-
 size_t Binned2UnlockBuildOomStub(uint8_t* out, const uint8_t* loopHead, const uint8_t* zeroStore)
 {
     if (!out || !loopHead || !zeroStore) return 0;
-    const int64_t relZero = zeroStore - (out + 0x0F);
-    const int64_t relLoop = loopHead - (out + kOomStubLen);
-    if (!Rel32Fits(relZero) || !Rel32Fits(relLoop)) return 0;
+    if (!util::FitsRel32(out + 0x0F, zeroStore) || !util::FitsRel32(out + kOomStubLen, loopHead)) return 0;
     uint8_t code[kOomStubLen] = {
         0x48, 0x8B, 0x44, 0x24, 0x58,        // +00: mov rax, [rsp+58h]   (&FreedPageBlocksNum)
         0x8B, 0x00,                          // +05: mov eax, [rax]       (liveCount, zero-extended to rax)
@@ -563,12 +545,18 @@ size_t Binned2UnlockBuildOomStub(uint8_t* out, const uint8_t* loopHead, const ui
         0x48, 0x8D, 0x34, 0x03,              // +1F: lea rsi, [rbx+rax]   (rsi = First + liveCount * 16)
         0xE9, 0, 0, 0, 0,                    // +23: jmp loopHead         (0xDF1B80)
     };
-    const int32_t rz = static_cast<int32_t>(relZero);
-    const int32_t rl = static_cast<int32_t>(relLoop);
-    memcpy(code + 0x0B, &rz, 4);
-    memcpy(code + 0x24, &rl, 4);
+    util::WriteUnaligned<int32_t>(code + 0x0B, static_cast<int32_t>(zeroStore - (out + 0x0F)));
+    util::WriteUnaligned<int32_t>(code + 0x24, static_cast<int32_t>(loopHead - (out + kOomStubLen)));
     memcpy(out, code, kOomStubLen);
     return kOomStubLen;
+}
+
+#ifdef OPF_SELFTEST
+bool Binned2UnlockInfo(Binned2UnlockInfoOut* out)
+{
+    if (!g_installed || !out) return false;
+    *out = g_info;
+    return true;
 }
 
 // Self-test helper: verify Site 1/2/3 and OOM repair reject mutated bytes (fail-closed) on a synthetic buffer.
@@ -819,5 +807,6 @@ bool Binned2UnlockTestOomHardening()
     VirtualFree(page, 0, MEM_RELEASE);
     return ok;
 }
+#endif
 
 }  // namespace opf

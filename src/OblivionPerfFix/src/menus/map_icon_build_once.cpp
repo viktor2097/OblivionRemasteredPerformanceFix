@@ -88,7 +88,9 @@
 // switch takes effect at the next interface update). When the fourth build's sites are not found, only the block's builds
 // take part (one log line); a phase-b site that cannot be written is rolled back alone (phase a stays).
 #include "common.h"
+#include "detour.h"
 #include "rollback_safe.h"
+#include "util.h"
 
 #include <intrin.h>
 #include <map>
@@ -212,7 +214,10 @@ PostFn g_postFn = nullptr;
 SetFFn g_setF = nullptr;  // the float trait setter's trampoline (phase b)
 SetSFn g_setS = nullptr;  // the string trait setter's trampoline (phase b)
 uint8_t* g_mem = nullptr;
-bool g_installed = false, g_searched = false, g_testing = false;
+bool g_installed = false, g_searched = false;
+#ifdef OPF_SELFTEST
+bool g_testing = false;
+#endif
 bool g_fourthOn = false;                     // phase b installed: both setters hooked, the fourth build's call redirected
 const uint8_t* g_buildLo = nullptr;          // the build's main body [lo, hi): its own trait writes' return addresses
 const uint8_t* g_buildHi = nullptr;
@@ -325,17 +330,7 @@ uint64_t g_logged = 0, g_fallbackLogged = 0, g_shapeLogged = 0;
 uint8_t* At(const uint8_t* p, size_t off) { return *reinterpret_cast<uint8_t* const*>(p + off); }
 uint32_t Count(const uint8_t* parent) { return *reinterpret_cast<const uint32_t*>(parent + kCount); }
 bool SameName(const char* a, const char* b) { return a == b || (a && b && strcmp(a, b) == 0); }
-uint64_t NowUs()
-{
-    static const uint64_t f = [] {
-        LARGE_INTEGER q;
-        QueryPerformanceFrequency(&q);
-        return static_cast<uint64_t>(q.QuadPart);
-    }();
-    LARGE_INTEGER c;
-    QueryPerformanceCounter(&c);
-    return QpcToMicroseconds(static_cast<uint64_t>(c.QuadPart), f);
-}
+uint64_t NowUs() { return util::NowUs(); }
 
 uint32_t Tid() { return GetCurrentThreadId(); }
 bool CtxMine() { return g_ctxTid.load(std::memory_order_relaxed) == Tid(); }
@@ -675,7 +670,15 @@ int FourthCheck(uint8_t* menu, uint8_t* parent, const char* what = "fourth build
 // ---- hooks (the old-engine thread) ----
 bool Mine() { return GetCurrentThreadId() == g_owner.load(std::memory_order_relaxed); }
 
-int Mode() { return g_installed || g_testing ? g_mode.load(std::memory_order_relaxed) : 0; }
+int Mode()
+{
+#ifdef OPF_SELFTEST
+    const bool active = g_installed || g_testing;
+#else
+    const bool active = g_installed;
+#endif
+    return active ? g_mode.load(std::memory_order_relaxed) : 0;
+}
 
 // The interface update (entry detour): one call = one window for the block. The record lives on past it only for the
 // fourth build (phase b), within its age.
@@ -841,7 +844,9 @@ uint64_t PostHook(uint64_t q, uint64_t h, uint64_t id, uint64_t name, uint64_t f
 // ---- phase b: the build's own trait writes (both trait setters, entry detours) ----
 bool InBuild(const uint8_t* ret)
 {
+#ifdef OPF_SELFTEST
     if (g_testing) return true;
+#endif
     if (ret >= g_buildLo && ret < g_buildHi) return true;
     return g_buildLo && PrimaryFunction(Game(), ret) == g_buildLo;  // a separated chunk of the build
 }
@@ -1144,42 +1149,29 @@ bool CommitMapIconBuildOncePatch(const MapIconBuildOnceSites& s, const rollback:
     const auto freeFn = ops.freeCode ? ops.freeCode : &FreeOwnCode;
     BuildTearThunk(t, reinterpret_cast<const void*>(&Decide), s.resume);
     uint8_t* const tramp = t + 64;
-    memcpy(tramp, s.ui, 7);
-    const uint8_t jmpAbs[6] = {0xFF, 0x25, 0, 0, 0, 0};
-    memcpy(tramp + 7, jmpAbs, 6);
-    uint8_t* const back = s.ui + 7;
-    memcpy(tramp + 13, &back, 8);
+    x64::Emitter emUi(tramp, 32), emA(t + 96, 16 * 7);
+    emUi.bytes(s.ui, 7).jmpAbs(s.ui + 7).alignCC(32);  // +64..+95
     void* const hooks[7] = {reinterpret_cast<void*>(&UiHook),    reinterpret_cast<void*>(&ShowHook), reinterpret_cast<void*>(&PageHook),
                             reinterpret_cast<void*>(&AllHook),   reinterpret_cast<void*>(&BuildHook), reinterpret_cast<void*>(&InstHook),
                             reinterpret_cast<void*>(&PostHook)};
-    for (int i = 0; i < 7; ++i) {
-        memcpy(t + 96 + 16 * i, jmpAbs, 6);
-        memcpy(t + 96 + 16 * i + 6, &hooks[i], 8);
-    }
+    for (int i = 0; i < 7; ++i) emA.jmpAbs(hooks[i]).alignCC(16);
     bool fourth = s.fourth;  // false again if a phase-b site cannot be written
+    bool emOk = emUi.ok() && emA.ok();
     if (fourth) {
-        uint8_t* const fn[2] = {s.setF, s.setS};
-        for (int i = 0; i < 2; ++i) {  // the setters' first 6 bytes (push rbx; sub rsp,imm8: no rip-relative operand), then back
-            uint8_t* const tr = t + 208 + 32 * i;
-            memcpy(tr, fn[i], 6);
-            memcpy(tr + 6, jmpAbs, 6);
-            uint8_t* const ret = fn[i] + 6;
-            memcpy(tr + 12, &ret, 8);
-        }
+        // +208 float setter trampoline (6 + 14), +240 string setter trampoline, +272 stubs UpdHook, SetFHook, SetSHook
+        x64::Emitter emF(t + 208, 32), emS(t + 240, 32), emB(t + 272, 16 * 3);
+        emF.bytes(s.setF, 6).jmpAbs(s.setF + 6).alignCC(32);
+        emS.bytes(s.setS, 6).jmpAbs(s.setS + 6).alignCC(32);
         void* const hooksB[3] = {reinterpret_cast<void*>(&UpdHook), reinterpret_cast<void*>(&SetFHook), reinterpret_cast<void*>(&SetSHook)};
-        for (int i = 0; i < 3; ++i) {
-            memcpy(t + 272 + 16 * i, jmpAbs, 6);
-            memcpy(t + 272 + 16 * i + 6, &hooksB[i], 8);
-        }
+        for (int i = 0; i < 3; ++i) emB.jmpAbs(hooksB[i]).alignCC(16);
+        emOk = emOk && emF.ok() && emS.ok() && emB.ok();
     }
 
     auto makeRelSite = [](rollback::PatchSite& dst, uint8_t* at, uint8_t* to, uint8_t op, size_t len) -> bool {
-        const int64_t d = to - (at + 5);
-        const int32_t r = static_cast<int32_t>(d);
-        if (d != r) return false;
+        if (!util::FitsRel32(at + 5, to)) return false;
         uint8_t bytes[7]{};
         bytes[0] = op;
-        memcpy(bytes + 1, &r, 4);
+        util::WriteUnaligned<int32_t>(bytes + 1, static_cast<int32_t>(to - (at + 5)));
         if (len == 7) bytes[5] = 0x66, bytes[6] = 0x90;  // nop
         if (len == 6) bytes[5] = 0x90;
         dst = rollback::PatchSite::MakeCode(at, bytes, len);
@@ -1190,7 +1182,7 @@ bool CommitMapIconBuildOncePatch(const MapIconBuildOnceSites& s, const rollback:
     // window's entry last.
     rollback::PatchSite baseSites[13];
     size_t nBase = 0;
-    bool ok = true;
+    bool ok = emOk;
     for (int i = 0; i < 4; ++i) ok = ok && makeRelSite(baseSites[nBase++], s.inst[i], t + 96 + 16 * 5, 0xE8, 5);
     ok = ok && makeRelSite(baseSites[nBase++], s.post, t + 96 + 16 * 6, 0xE8, 5);
     ok = ok && makeRelSite(baseSites[nBase++], s.buildPage, t + 96 + 16 * 4, 0xE8, 5);
@@ -1378,7 +1370,11 @@ bool InstallMapIconBuildOnce(bool beforeGameCode)
 
 void SetMapIconBuildOnce(int mode)
 {
+#ifdef OPF_SELFTEST
     if (!g_installed && !g_testing) return;
+#else
+    if (!g_installed) return;
+#endif
     if (mode > 1) mode = 1;
     if (mode < 0 || mode > 3) mode = 1;
     if (g_mode.exchange(mode) != mode && g_installed) Log("[mapbuild] MapIconBuildOnce %d", mode);
@@ -1449,6 +1445,7 @@ void LogMapIconBuildOnceStats()
             g_carryVerifyMaxHop.load(), static_cast<unsigned long long>(g_carryVerifyDiffs.load()));
 }
 
+#ifdef OPF_SELFTEST
 // ---------------------------------------------------------------------------------------------------------------------------
 // Self-test: a fake menu with a fake marker build that does what the game's does (teardown unless Decide says keep,
 // template calls through InstHook, the icon list through PostHook), driven through the hooks as the old engine calls them.
@@ -2733,5 +2730,6 @@ const char* MapIconBuildOnceTestRollback()
     g_fourthOn = savedFourthOn;
     return fail;
 }
+#endif
 
 }  // namespace opf

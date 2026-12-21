@@ -28,6 +28,7 @@
 // Found by bytes: the deferred renderer's call (the capture flag of the view, the scene's manager, the call) and, inside
 // the called function, the pool's field with the vtable slots of AddRef. Start-up install, then live.
 #include "common.h"
+#include "render_common.h"
 #include "rollback_safe.h"
 
 #include <atomic>
@@ -80,26 +81,19 @@ std::atomic<uint64_t> g_kept{0}, g_back{0};
 void* PoolOf(void* manager) { return manager ? *reinterpret_cast<void**>(static_cast<uint8_t*>(manager) + g_field) : nullptr; }
 void Ref(void* target, size_t slot) { (*reinterpret_cast<RefFn**>(target))[slot](target); }
 
-int64_t Now()
-{
-    LARGE_INTEGER t;
-    QueryPerformanceCounter(&t);
-    return t.QuadPart;
-}
 // render or game thread; nullptr = nothing was held (any more)
 void* GiveBack()
 {
     if (!g_held.load(std::memory_order_relaxed)) return nullptr;
     const uint32_t frames = g_frame.load(std::memory_order_relaxed) - g_heldFrame.load(std::memory_order_relaxed);
-    const int64_t ticks = Now() - g_heldAt.load(std::memory_order_relaxed);
+    const int64_t ticks = static_cast<int64_t>(util::NowTicks()) - g_heldAt.load(std::memory_order_relaxed);
     void* const held = g_held.exchange(nullptr, std::memory_order_acq_rel);
     if (!held) return nullptr;
     Ref(held, kRelease);
-    if (frames > g_longFrames.load(std::memory_order_relaxed)) g_longFrames.store(frames, std::memory_order_relaxed);
-    if (ticks > g_longTicks.load(std::memory_order_relaxed)) g_longTicks.store(ticks, std::memory_order_relaxed);
+    util::AtomicMax(g_longFrames, frames);
+    util::AtomicMax(g_longTicks, ticks);
     return held;
 }
-
 
 void InitializeHook(void* array, void* graph, void* manager, bool enabled, bool capture)
 {
@@ -109,7 +103,7 @@ void InitializeHook(void* array, void* graph, void* manager, bool enabled, bool 
             if (!g_held.load(std::memory_order_relaxed) && g_mode.load(std::memory_order_relaxed)) {
                 Ref(g_pool, kAddRef);
                 g_heldFrame.store(g_frame.load(std::memory_order_relaxed), std::memory_order_relaxed);
-                g_heldAt.store(Now(), std::memory_order_relaxed);
+                g_heldAt.store(static_cast<int64_t>(util::NowTicks()), std::memory_order_relaxed);
                 g_held.store(g_pool, std::memory_order_release);
                 g_kept.fetch_add(1, std::memory_order_relaxed);
             }
@@ -120,11 +114,11 @@ void InitializeHook(void* array, void* graph, void* manager, bool enabled, bool 
     void* const held = GiveBack();  // also with the key switched off meanwhile
     if (g_changed) {
         g_changed = false;
-        const int64_t t0 = Now();
+        const uint64_t t0 = util::NowTicks();
         g_orig(array, graph, manager, enabled, capture);
-        const int64_t t1 = Now();
+        const uint64_t t1 = util::NowTicks();
         g_calls[held ? 1 : 0].fetch_add(1, std::memory_order_relaxed);
-        g_ticks[held ? 1 : 0].fetch_add(static_cast<uint64_t>(t1 - t0), std::memory_order_relaxed);
+        g_ticks[held ? 1 : 0].fetch_add(t1 - t0, std::memory_order_relaxed);
     } else {
         g_orig(array, graph, manager, enabled, capture);
     }
@@ -135,25 +129,11 @@ void InitializeHook(void* array, void* graph, void* manager, bool enabled, bool 
 
 double MeanMs(int k)
 {
-    LARGE_INTEGER f;
-    QueryPerformanceFrequency(&f);
     const uint64_t n = g_calls[k].load();
-    return n ? 1000.0 * static_cast<double>(g_ticks[k].load()) / static_cast<double>(f.QuadPart) / static_cast<double>(n) : 0.0;
+    return n ? util::TicksToMs(g_ticks[k].load()) / static_cast<double>(n) : 0.0;
 }
 
-double TicksMs(int64_t ticks)
-{
-    LARGE_INTEGER f;
-    QueryPerformanceFrequency(&f);
-    return 1000.0 * static_cast<double>(ticks) / static_cast<double>(f.QuadPart);
-}
-
-uint32_t Disp32(const uint8_t* p)
-{
-    uint32_t v;
-    memcpy(&v, p, 4);
-    return v;
-}
+uint32_t Disp32(const uint8_t* p) { return util::ReadUnaligned<uint32_t>(p); }
 
 bool CommitCaptureShadowPoolPatch(const CaptureShadowPoolSites& s, const rollback::RollbackOps& ops = {},
                                   rollback::RollbackOutcome* outRo = nullptr, const char** errOut = nullptr)
@@ -163,13 +143,8 @@ bool CommitCaptureShadowPoolPatch(const CaptureShadowPoolSites& s, const rollbac
         if (errOut) *errOut = "no free memory near the game's code";
         return false;
     }
-    const uint8_t jmp[6] = {0xFF, 0x25, 0, 0, 0, 0};
-    void* const hook = reinterpret_cast<void*>(&InitializeHook);
-    memcpy(thunk, jmp, sizeof jmp);
-    memcpy(thunk + 6, &hook, sizeof hook);
-    const int64_t rel = thunk - (s.call + 5);
-    const int32_t rel32 = static_cast<int32_t>(rel);
-    if (rel != rel32) {
+    render::WriteJmpAbs(thunk, reinterpret_cast<const void*>(&InitializeHook));
+    if (!util::FitsRel32(s.call + 5, thunk)) {
         const auto freeFn = ops.freeCode ? ops.freeCode : &FreeOwnCode;
         (void)freeFn(thunk);
         if (errOut) *errOut = "thunk out of reach";
@@ -182,7 +157,7 @@ bool CommitCaptureShadowPoolPatch(const CaptureShadowPoolSites& s, const rollbac
     g_orig = reinterpret_cast<InitializeFn>(s.initialize);
     g_field = s.field;
     uint8_t patch[5]{0xE8};
-    memcpy(patch + 1, &rel32, 4);
+    util::WriteUnaligned<int32_t>(patch + 1, static_cast<int32_t>(thunk - (s.call + 5)));
     const rollback::PatchSite site = rollback::PatchSite::MakeCode(s.call, patch, sizeof patch);
     const rollback::RollbackOutcome ro = rollback::ApplyPatchTransaction(
         std::span<const rollback::PatchSite>(&site, 1), thunk, {}, /*liveExposed=*/false, "capshadow", ops);
@@ -203,9 +178,9 @@ bool CommitCaptureShadowPoolPatch(const CaptureShadowPoolSites& s, const rollbac
 const char* CaptureShadowPoolFind(const GameModule& game, CaptureShadowPoolSites* out)
 {
     *out = {};
-    const auto calls = FindAll(game.text, ParsePattern(kCall));
-    if (calls.size() != 1) return "the deferred renderer's call of the shadow map set-up not found once";
-    uint8_t* const site = calls[0] + kCallSite;
+    uint8_t* const callHit = pat::FindUnique(game.text, kCall);
+    if (!callHit) return "the deferred renderer's call of the shadow map set-up not found once";
+    uint8_t* const site = callHit + kCallSite;
     uint8_t* const target = RipTarget(site, 1, 5);
     if (!game.text.Contains(target)) return "the call's target is not the game's code";
     const auto pools = FindAll(game.text, ParsePattern(kPool));
@@ -227,9 +202,9 @@ const char* CaptureShadowPoolFind(const GameModule& game, CaptureShadowPoolSites
 // the byte of a view that says it is a scene capture's (UE 5.3 FSceneView::bIsSceneCapture), from the same call: movzx edi,[rdx+disp32]
 bool SceneCaptureFlagOffset(const GameModule& game, uint32_t* out)
 {
-    const auto hits = FindAll(game.text, ParsePattern(kCall));
-    if (hits.size() != 1) return false;
-    *out = *reinterpret_cast<const uint32_t*>(hits[0] + 3);
+    uint8_t* const hit = pat::FindUnique(game.text, kCall);
+    if (!hit) return false;
+    *out = Disp32(hit + 3);
     return true;
 }
 
@@ -288,10 +263,11 @@ void LogCaptureShadowPoolStats()
         "no world view in %u frames %llu x, a loading screen %llu x",
         static_cast<unsigned long long>(g_kept.load()), static_cast<unsigned long long>(g_back.load()), MeanMs(1),
         static_cast<unsigned long long>(g_calls[1].load()), MeanMs(0), static_cast<unsigned long long>(g_calls[0].load()),
-        g_longFrames.load(), TicksMs(g_longTicks.load()), kMaxHoldFrames, static_cast<unsigned long long>(g_early.load()),
+        g_longFrames.load(), util::TicksToMs(static_cast<uint64_t>(g_longTicks.load())), kMaxHoldFrames, static_cast<unsigned long long>(g_early.load()),
         static_cast<unsigned long long>(g_earlyLoad.load()));
 }
 
+#ifdef OPF_SELFTEST
 // ---- self-test: the wrapper on a fake engine pool (nothing installed) ----
 namespace {
 
@@ -447,5 +423,6 @@ int CaptureShadowPoolTestLogic()
     g_field = 0;
     return fail;
 }
+#endif
 
 }  // namespace opf

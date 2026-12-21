@@ -43,7 +43,9 @@
 // preview box opened) and sets the variable; a render-thread-safe change takes effect in render-command order, i.e. from
 // the next frame. Start-up only (the version.dll route; needs MenuOpenFlashFix's hooks), then live.
 #include "common.h"
+#include "detour.h"
 #include "rollback_safe.h"
+#include "util.h"
 
 #include <algorithm>
 #include <atomic>
@@ -113,7 +115,6 @@ using SetFn = void (*)(void*, const wchar_t*, uint32_t);
 using FindCvarFn = void* (*)(void* manager, const wchar_t* name, bool trackFrequentCalls);
 
 alignas(64) volatile uint64_t g_sig[kMenuGpuWarmSignals] = {};  // written by the entry stubs (lock inc); [3] = g_press.press
-const char* const kSigName[kMenuGpuWarmSignals] = {"close", "pause", "legacy", "press", "exit", "book"};
 constexpr uint32_t kCloseMsgMask = 1u | 2u | 16u | 32u;  // the old engine's close messages (player menu, pause, exit, book)
 uint8_t* g_sites[kMenuGpuWarmSignals] = {};
 // read and written by the input stub: the close actions' FNames (ComparisonIndex, Number; all ones = none), a press of one
@@ -250,30 +251,7 @@ struct St {
     uint64_t logged = 0;
 } g;
 
-void LogClose(const Close& c, const float* gpu, int n)
-{
-    float first = 0;
-    for (int i = 0; i < std::min(n, 8); ++i) first = std::max(first, gpu[i]);
-    float steady = 0;
-    if (n >= kPostFrames) {
-        float tmp[kPostFrames - 40];
-        int m = 0;
-        for (int i = 40; i < kPostFrames; ++i) tmp[m++] = gpu[i];
-        std::sort(tmp, tmp + m);
-        steady = tmp[m / 2];
-    }
-    char sig[200];
-    int k = 0;
-    for (int i = 0; i < kMenuGpuWarmSignals && k < static_cast<int>(sizeof sig) - 32; ++i) {
-        if (c.sigUs[i]) k += snprintf(sig + k, sizeof sig - k, "%s%s %.0f ms", i ? ", " : "", kSigName[i], (c.playUs - c.sigUs[i]) / 1000.0);
-        else k += snprintf(sig + k, sizeof sig - k, "%s%s -", i ? ", " : "", kSigName[i]);
-    }
-    (void)c;
-    (void)first;
-    (void)steady;
-    (void)sig;
-    (void)k;
-}
+inline void LogClose(const Close&, const float*, int) {}
 
 bool SetWarm(bool on)
 {
@@ -431,23 +409,12 @@ void Step(int64_t nowUs, int state, int named, const uint64_t* sig, uint64_t inp
 // function's entry: no argument, no return value yet)
 size_t BuildStub(uint8_t* out, volatile uint64_t* counter, const uint8_t* moved, size_t movedLen, const void* resume)
 {
-    size_t n = 0;
-    out[n++] = 0x48;
-    out[n++] = 0xB8;
-    const uint64_t c = reinterpret_cast<uint64_t>(counter);
-    memcpy(out + n, &c, 8);
-    n += 8;
-    static const uint8_t inc[] = {0xF0, 0x48, 0xFF, 0x00};
-    memcpy(out + n, inc, sizeof inc);
-    n += sizeof inc;
-    memcpy(out + n, moved, movedLen);
-    n += movedLen;
-    static const uint8_t jmp[] = {0xFF, 0x25, 0, 0, 0, 0};
-    memcpy(out + n, jmp, sizeof jmp);
-    n += sizeof jmp;
-    memcpy(out + n, &resume, 8);
-    n += 8;
-    return n;
+    x64::Emitter em(out, 64);
+    em.movRax(reinterpret_cast<uint64_t>(counter))
+        .bytes({0xF0, 0x48, 0xFF, 0x00})
+        .bytes(moved, movedLen)
+        .jmpAbs(resume);
+    return em.ok() ? em.size() : 65;
 }
 
 // The input stub at ProcessActionMappingEvent's entry (rcx this, rdx Action, [rsp+28h] const FInputActionValue*, byte
@@ -719,9 +686,7 @@ bool InstallMenuGpuWarm(bool beforeGameCode, bool perFrameHook)
             g_fname ? "found" : "not found");
     }
     g_gpuCycles = FindGpuFrameTime();
-    LARGE_INTEGER f;
-    QueryPerformanceFrequency(&f);
-    g_cycleMs = 1000.0 / static_cast<double>(f.QuadPart);
+    g_cycleMs = 1000.0 / static_cast<double>(util::QpcFreq());
     g_installed = true;
     Log("[gpuwarm] close handlers exe+0x%llX (player menu) and exe+0x%llX (pause menu) counted%s; input actions' update "
         "exe+0x%llX%s; GPU frame time %s: r.AOGlobalDistanceFieldForceFullUpdate held while a player menu is open or closes (MenuGpuWarm)",
@@ -772,14 +737,7 @@ void MenuGpuWarmGameThreadFrame()
     if (g_gpuCycles) {
         __try { gpu = static_cast<float>(*g_gpuCycles * g_cycleMs); } __except (EXCEPTION_EXECUTE_HANDLER) { gpu = -1; }
     }
-    LARGE_INTEGER t;
-    QueryPerformanceCounter(&t);
-    static double usPerTick = 0;
-    if (usPerTick == 0) {
-        LARGE_INTEGER f;
-        QueryPerformanceFrequency(&f);
-        usPerTick = 1e6 / static_cast<double>(f.QuadPart);
-    }
+    const int64_t nowUs = static_cast<int64_t>(util::NowUs());
     // the close actions' names, once they exist (FNAME_Find; the input assets load with the first map)
     if (g_inputHooked && g_namesFound < kPressNameCount && g_nameTries == 36000)  // about 10 min of frames
         Log("[gpuwarm] close press: %d of %d input action names not found (a game update renamed them?): those keys start no load",
@@ -800,7 +758,7 @@ void MenuGpuWarmGameThreadFrame()
     for (int i = 0; i < kMenuGpuWarmSignals; ++i) sig[i] = g_sig[i];
     sig[3] = g_press.press;
     __try {
-        Step(static_cast<int64_t>(t.QuadPart * usPerTick), state, named, sig, g_press.input, g_boxOpens.load(std::memory_order_relaxed),
+        Step(nowUs, state, named, sig, g_press.input, g_boxOpens.load(std::memory_order_relaxed),
              gpu, key, g_sigMask.load(std::memory_order_relaxed));
     } __except (EXCEPTION_EXECUTE_HANDLER) {
         Log("[gpuwarm] fault while setting the console variable: MenuGpuWarm off");
@@ -826,6 +784,7 @@ void LogMenuGpuWarmStats()
         static_cast<unsigned long long>(g_sig[5]), static_cast<unsigned long long>(g_press.press));
 }
 
+#ifdef OPF_SELFTEST
 // ---- self-test
 size_t MenuGpuWarmTestBuildStub(uint8_t* out, volatile uint64_t* counter, const uint8_t* moved, size_t movedLen, const void* resume)
 {
@@ -886,5 +845,6 @@ void MenuGpuWarmTestReset()
     g_installed = false;
     g_inputHooked = false;
 }
+#endif
 
 }  // namespace opf

@@ -48,7 +48,9 @@
 // refuses with a log line), then live (a switch takes effect at the next list build). Shares the build's begin and end
 // calls with ItemSortMemo (container_list_window.cpp).
 #include "common.h"
+#include "detour.h"
 #include "rollback_safe.h"
+#include "util.h"
 
 #include <atomic>
 #include <cstddef>
@@ -111,6 +113,7 @@ struct Ctl {
 };
 static_assert(offsetof(Ctl, armed) == 4 && offsetof(Ctl, children) == 8 && offsetof(Ctl, walks) == 0x10 && offsetof(Ctl, skipped) == 0x18);
 Ctl g_ctl{};
+#ifdef OPF_SELFTEST
 void ClearCtl()
 {
     g_ctl.owner = 0;
@@ -119,13 +122,17 @@ void ClearCtl()
     g_ctl.walks = 0;
     g_ctl.skipped = 0;
 }
+#endif
 
 using DfsFn = uint8_t* (*)(uint8_t* root, const char* query);
 using Fn4 = uint64_t (*)(uint64_t, uint64_t, uint64_t, uint64_t);
 DfsFn g_dfs = nullptr;   // exe+0x66F5550 (or a fake in the self-test)
 Fn4 g_instFn = nullptr;  // exe+0x66F9590 (or a fake)
 uint8_t* g_thunks = nullptr;
-bool g_installed = false, g_searched = false, g_testing = false;
+bool g_installed = false, g_searched = false;
+#ifdef OPF_SELFTEST
+bool g_testing = false;
+#endif
 std::atomic<int> g_mode{0};
 
 // One build's state: only the build's (owner) thread reads or writes it.
@@ -289,7 +296,12 @@ void BuildBegins(DWORD tid)
     g_inInst = g_broken = false;
     g_creates = 0;
     g_items = 0;
-    g_buildMode = g_installed || g_testing ? g_mode.load(std::memory_order_relaxed) : 0;
+#ifdef OPF_SELFTEST
+    const bool active = g_installed || g_testing;
+#else
+    const bool active = g_installed;
+#endif
+    g_buildMode = active ? g_mode.load(std::memory_order_relaxed) : 0;
     g_ctl.children = 0;
     g_ctl.walks = 0;
     g_ctl.skipped = 0;
@@ -425,13 +437,9 @@ bool InstallItemTileFast(bool beforeGameCode)
     if (!t) return Fail("no free memory near the game's code");
     BuildCountThunk(t, &g_ctl, s.hasTrait);
     BuildWalkThunk(t + 64, &g_ctl);
-    void* const hooks[2] = {reinterpret_cast<void*>(&InstHook), reinterpret_cast<void*>(&DfsHook)};
-    for (int i = 0; i < 2; ++i) {
-        const uint8_t jmp[6] = {0xFF, 0x25, 0, 0, 0, 0};
-        memcpy(t + 128 + 16 * i, jmp, sizeof jmp);
-        memcpy(t + 128 + 16 * i + 6, &hooks[i], 8);
-    }
-    if (!rollback::SealExecMemoryOrFree(t, 192, "tilefast")) {
+    x64::Emitter em(t + 128, 64);
+    em.jmpAbs(reinterpret_cast<void*>(&InstHook)).alignCC(16).jmpAbs(reinterpret_cast<void*>(&DfsHook));
+    if (!em.ok() || !rollback::SealExecMemoryOrFree(t, 192, "tilefast")) {
         return Fail("thunk protection");
     }
     g_dfs = reinterpret_cast<DfsFn>(s.dfsFn);
@@ -446,11 +454,9 @@ bool InstallItemTileFast(bool beforeGameCode)
     auto call = [&](Site& x, uint8_t* at, uint8_t* to, size_t len) {
         x.at = at;
         x.len = len;
-        const int64_t rel = to - (at + 5);
-        if (rel != static_cast<int32_t>(rel)) return false;
+        if (!util::FitsRel32(at + 5, to)) return false;
         x.bytes[0] = 0xE8;
-        const int32_t r = static_cast<int32_t>(rel);
-        memcpy(x.bytes + 1, &r, 4);
+        util::WriteUnaligned<int32_t>(x.bytes + 1, static_cast<int32_t>(to - (at + 5)));
         if (len == 7) x.bytes[5] = 0x66, x.bytes[6] = 0x90;  // nop
         return true;
     };
@@ -510,6 +516,7 @@ void LogItemTileFastStats()
         static_cast<unsigned long long>(g_verified.load()), static_cast<unsigned long long>(g_mismatch.load()));
 }
 
+#ifdef OPF_SELFTEST
 // ---- self-test: a fake tile tree with the game's layout, the game's search re-written as the fake, and the thunks run ----
 namespace {
 struct FakeTile {
@@ -814,5 +821,6 @@ int ItemTileFastTestThunks()
     VirtualFree(mem, 0, MEM_RELEASE);
     return fail;
 }
+#endif
 
 }  // namespace opf
