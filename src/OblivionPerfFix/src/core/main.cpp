@@ -175,7 +175,7 @@ DWORD WINAPI MonitorThread(LPVOID)
         // upload hand-back only in loading frames). The loading state is read by the frame hook only while a reader key is on.
         SetLoadingStateWanted(cfg.loadPeakKeepsBack != 0 || cfg.rtSceneGrowToPeak != 0 || cfg.loadPeakDrain != 0 ||
                               cfg.uploadPagePreGrow != 0 || cfg.uploadPageScreenRelease != 0 || cfg.dfMappingReserve != 0 ||
-                              cfg.loadStagingRam != 0);
+                              cfg.loadStagingRam != 0 || cfg.d3dShaderCacheAsyncFlush);
         SetLoadPeakDrain(cfg.loadPeakDrain != 0);  // LoadPeakDrain: live (the page part only does something once installed)
         SetLoadPeakDrainPages(cfg.loadPeakDrainPages);
         SetUploadPageScreenRelease(cfg.uploadPageScreenRelease != 0, cfg.uploadPageScreenReleaseMs);  // live once its stub is installed
@@ -267,6 +267,9 @@ DWORD WINAPI MonitorThread(LPVOID)
         SetFrameGenCrashGuardEnabled(cfg.frameGenCrashGuard);
         SetObjectReplaceGuardMode(cfg.objectReplaceGuard);
         SetTaskWaitGuardMode(cfg.taskWaitDeadlockGuard);  // no-op unless installed at start-up
+        SetD3dShaderCacheFast(cfg.d3dShaderCacheNoCompress, cfg.d3dShaderCacheAsyncFlush);
+        D3dShaderCacheFastTick();
+        SetPsoWaitNoSpin(cfg.psoWaitNoSpin);
         PsoCompileThreadPoolTick(cfg.psoCompileThreadPool, cfg.psoCompileThreadPoolPriority);  // start-up only: later changes are only logged
         IndirectArgBufferPoolTick(cfg.indirectArgBufferPool);  // start-up only: later changes are only logged
         SetParallelFileReads(cfg.parallelFileReads);  // ParallelFileReads: live once installed at start-up
@@ -684,6 +687,8 @@ DWORD WINAPI MonitorThread(LPVOID)
             LogTickQueuePrefetchStats();
             LogChaosPushKeepStats();
             LogPsoFirstBindWarmStats();
+            LogD3dShaderCacheFastStats();
+            LogPsoWaitNoSpinStats();
             LogEngineThreadCachesStats();
             LogControlRigInitFastStats();
             LogStreamChurnStats();
@@ -1989,6 +1994,12 @@ void Init(const char* loadedVia, bool proxyOk, LoadStage requested)
     // PsoFirstBindWarm: single BELOW_NORMAL worker thread pre-materializes newly
     // created D3D12 PSOs on one private native scratch command list (never submitted), eliminating first-bind stalls.
     OPF_INSTALL("PsoFirstBindWarm", InstallPsoFirstBindWarm(beforeGameCode));
+    // D3dShaderCacheFast: swallows FSCTL_SET_COMPRESSION on D3DSCache.dll (.dxcache/.val) and moves
+    // SQLite WAL checkpoint FlushFileBuffers off D3DSCache's exclusive SRW lock onto OPF-SCacheFlush.
+    OPF_INSTALL("D3dShaderCacheFast", InstallD3dShaderCacheFast(cfg.d3dShaderCacheNoCompress, cfg.d3dShaderCacheAsyncFlush));
+    // PsoWaitNoSpin: eliminates UE 5.3's tight QueryPerformanceCounter spin under per-PSO SRW lock in
+    // FD3D12PipelineState::InternalGetPipelineState (with reserve-worker handoff on TaskGraph workers).
+    OPF_INSTALL("PsoWaitNoSpin", InstallPsoWaitNoSpin(beforeGameCode, cfg.psoWaitNoSpin));
     // EngineThreadCaches: enable stock FMallocBinned2::SetupTLSCachesOnCurrentThread on
     // OblivionThread, FD3D12Thread (RHISubmissionThread + RHIInterruptThread), and all 14 UE 5.3 Reserve Workers.
     OPF_INSTALL("EngineThreadCaches", InstallEngineThreadCaches(beforeGameCode));
@@ -2093,6 +2104,7 @@ BOOL WINAPI DllMain(HMODULE module, DWORD reason, LPVOID reserved)
     if (reason == DLL_PROCESS_DETACH) {
         // the game's normal end (ExitProcess, reserved != null: every other thread has ended): a crash record still pending
         // (CrashReport), then the log's last lines
+        opf::ShutdownD3dShaderCacheFast(reserved != nullptr);
         opf::ShutdownPsoFirstBindWarm(reserved != nullptr);
         opf::ShutdownEngineThreadCaches(reserved != nullptr);
         opf::CrashReportProcessExit(reserved != nullptr);

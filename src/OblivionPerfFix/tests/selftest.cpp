@@ -656,6 +656,8 @@ static uint64_t HashWords(uint64_t seed, const void* data, size_t bytes)
 #include "selftest_oscache_bucketing.h"  // Provenance-safe OsPageCache bucketing + 64 KiB floor + Binned2 Site 2
 #include "selftest_chaos_push_keep.h"    // ChaosPushKeep bounded push-array capacity retention
 #include "selftest_pso_first_bind_warm.h"     // PsoFirstBindWarm native D3D12 scratch-list pre-materialization
+#include "selftest_d3d_scache.h"              // D3dShaderCacheFast (NoCompress + AsyncFlush)
+#include "selftest_pso_wait.h"                // PsoWaitNoSpin (FD3D12PipelineState::InternalGetPipelineState)
 #include "selftest_engine_thread_caches.h"    // EngineThreadCaches (OblivionThread + Reserve Workers + FD3D12Thread)
 #include "selftest_rt_upload_spare.h"    // RT InstanceUploadBuffer stepped growth + upload pool spare-ahead
 #include "selftest_control_rig_init.h"   // ControlRigInitFast (CacheBones + ResolveFunctions + ForceSingleThread)
@@ -9853,6 +9855,8 @@ int wmain(int argc, wchar_t** argv)
     oscache_bucketing::Run(game);        // Provenance-safe OsPageCache bucketing + 64 KiB floor + Binned2 Site 2
     chaos_push_keep::Run(game);          // ChaosPushKeep bounded push-array capacity retention
     pso_first_bind_warm::Run(game);      // PsoFirstBindWarm native D3D12 scratch-list pre-materialization
+    d3d_scache_fast::Run();              // D3dShaderCacheFast (NoCompress + AsyncFlush)
+    pso_wait_fix::Run(game);             // PsoWaitNoSpin (FD3D12PipelineState off-lock wait + reserve handoff)
     engine_thread_caches::Run(game);     // EngineThreadCaches
     rt_upload_spare::Run(game);          // RT InstanceUploadBuffer + Upload Pool Spare-Ahead
     control_rig_init::Run(game);         // ControlRigInitFast (CacheBones + ResolveFunctions + ForceSingleThread)

@@ -377,6 +377,7 @@ static TerminateProcessFn g_realTerminate = nullptr;
 
 void LogBeforeExit()
 {
+    FlushD3dShaderCacheBeforeExit(500);
     g_sync.store(true);
     Flush(kCrashWaitMs);
 }

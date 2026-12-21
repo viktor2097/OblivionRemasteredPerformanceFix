@@ -80,6 +80,12 @@ void BlockOnWord(volatile void* word, const void* seen, size_t size)
     else Sleep(0);
 }
 
+void BlockOnWordFor(volatile void* word, const void* seen, size_t size, uint32_t timeoutMs)
+{
+    if (const auto wait = Aw().wait) wait(word, const_cast<void*>(seen), size, timeoutMs);
+    else Sleep(timeoutMs ? 1 : 0);
+}
+
 void WakeWordAll(volatile void* word)
 {
     if (const auto wake = Aw().wakeAll) wake(const_cast<void*>(word));

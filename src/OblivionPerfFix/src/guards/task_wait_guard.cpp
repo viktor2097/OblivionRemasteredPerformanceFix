@@ -114,6 +114,7 @@ ReserveFn g_doReserve = nullptr;
 TriggerFn g_trigger = nullptr;
 std::atomic<int> g_mode{0};
 bool g_installed = false;
+std::atomic<bool> g_testForceWorker{false};
 
 // ---- statistics
 std::atomic<uint64_t> g_waits{0}, g_fallbacks{0}, g_rescues{0}, g_lateTriggers{0}, g_lag100{0}, g_lag1000{0}, g_lagMaxUs{0},
@@ -361,6 +362,8 @@ bool ReserveWait(void* self, const void* tasks, int mode)
 
 bool IsTaskWorker()
 {
+    if (g_testForceWorker.load(std::memory_order_relaxed)) return true;
+    if (!g_found.tlsIndex) return false;
     const auto* tlsArray = reinterpret_cast<uint8_t* const*>(__readgsqword(0x58));
     const uint8_t* block = tlsArray[*g_found.tlsIndex];
     if (!block) return false;
@@ -368,6 +371,76 @@ bool IsTaskWorker()
     const void* active = *reinterpret_cast<const void* const*>(block + 0x50);
     return workerType != 0 && (active == g_found.scheduler || active == g_found.reserveScheduler);
 }
+
+// Generic reserve-worker condition wait (used by PsoWaitNoSpin to hand off a UE5 TaskGraph worker's
+// slot to a reserve worker while waiting off-lock for inline PSO creation).
+// Uses the same kWaiting <-> kReading -> kWoken CAS handshake as WaitCtx so `isDone(userCtx)` is
+// mathematically guaranteed never to run after TaskWaitGuardReserveWhile() returns.
+struct GenWaitCtx {
+    std::atomic<uint32_t> state{kWaiting};
+    std::atomic<int> refs{2};
+    bool (*isDone)(void*) = nullptr;
+    void* userCtx = nullptr;
+    GenWaitCtx() { g_liveCtx.fetch_add(1, std::memory_order_relaxed); }
+    ~GenWaitCtx() { g_liveCtx.fetch_sub(1, std::memory_order_relaxed); }
+};
+void ReleaseGen(GenWaitCtx* c)
+{
+    if (c->refs.fetch_sub(1, std::memory_order_acq_rel) == 1) delete c;
+}
+extern const void* const g_genCondVtable[7];
+struct GenCondition {
+    GenWaitCtx* ctx;
+    const void* const* vtable;
+};
+void __fastcall GenCondMove(void*, void* dstWrapper, void* dstData, void* srcData, uint32_t)
+{
+    *static_cast<const void* const**>(dstWrapper) = g_genCondVtable;
+    memcpy(dstData, srcData, sizeof(GenWaitCtx*));
+    memset(srcData, 0, sizeof(GenWaitCtx*));
+}
+bool __fastcall GenCondCall(const void*, void* data)
+{
+    GenWaitCtx* c;
+    memcpy(&c, data, sizeof c);
+    if (!c) return true;
+    uint32_t expected = kWaiting;
+    if (!c->state.compare_exchange_strong(expected, kReading, std::memory_order_acq_rel)) {
+        memset(data, 0, sizeof c);
+        ReleaseGen(c);
+        return true;
+    }
+    const bool done = c->isDone(c->userCtx);
+    if (done) {
+        c->state.store(kWoken, std::memory_order_seq_cst);
+        WakeWordAll(&c->state);
+        memset(data, 0, sizeof c);
+        ReleaseGen(c);
+        return true;
+    }
+    c->state.store(kWaiting, std::memory_order_release);
+    return false;
+}
+bool __fastcall GenCondCallAndMove(void* self, uint8_t* dst, void* data, uint32_t dstInlineSize)
+{
+    const bool r = GenCondCall(self, data);
+    GenCondMove(self, dst + dstInlineSize, dst, data, dstInlineSize);
+    return r;
+}
+void __fastcall GenCondDestroy(void*, void* data)
+{
+    GenWaitCtx* c;
+    memcpy(&c, data, sizeof c);
+    if (c) {
+        memset(data, 0, sizeof c);
+        ReleaseGen(c);
+    }
+}
+const void* const g_genCondVtable[7] = {
+    reinterpret_cast<const void*>(&GenCondMove),       reinterpret_cast<const void*>(&GenCondCall),
+    reinterpret_cast<const void*>(&GenCondCallAndMove), reinterpret_cast<const void*>(&GenCondDestroy),
+    reinterpret_cast<const void*>(&CondIsHeapAllocated), reinterpret_cast<const void*>(&CondIsSet),
+    reinterpret_cast<const void*>(&CondDelegateSize)};
 
 void WaitHook(void* self, const void* tasks, uint32_t currentThreadIfKnown)
 {
@@ -590,6 +663,42 @@ bool TaskWaitGuardTestConditionCheck(uint8_t** call)
     if (call) *call = g_lastCondCall;
     return ok;
 }
+
+bool TaskWaitGuardReserveWhile(bool (*isDone)(void* ctx), void* ctx, uint32_t pollMs)
+{
+    if (!isDone || !g_doReserve || !g_found.reserveScheduler) return false;
+    if (!g_installed && !g_testForceWorker.load(std::memory_order_relaxed)) return false;
+    if (!IsTaskWorker()) return false;
+
+    GenWaitCtx* c = new (std::nothrow) GenWaitCtx;
+    if (!c) return false;
+    c->isDone = isDone;
+    c->userCtx = ctx;
+    GenCondition cond{c, g_genCondVtable};
+    if (!g_doReserve(g_found.reserveScheduler, &cond)) {
+        delete c;
+        return false;
+    }
+
+    while (!isDone(ctx)) {
+        uint32_t st = c->state.load(std::memory_order_acquire);
+        if (st == kWoken) break;
+        if (st == kWaiting) BlockOnWordFor(&c->state, &st, sizeof st, pollMs ? pollMs : 1u);
+        else _mm_pause();
+    }
+
+    for (int spins = 0;; ++spins) {
+        uint32_t expected = kWaiting;
+        if (c->state.compare_exchange_strong(expected, kWoken, std::memory_order_acq_rel)) break;
+        if (expected == kWoken) break;
+        if (spins < 64) _mm_pause();
+        else SwitchToThread();
+    }
+    ReleaseGen(c);
+    return true;
+}
+
+void TaskWaitGuardTestSetForceWorker(bool force) { g_testForceWorker.store(force, std::memory_order_relaxed); }
 
 int64_t TaskWaitGuardTestLiveWaits() { return g_liveCtx.load(); }
 

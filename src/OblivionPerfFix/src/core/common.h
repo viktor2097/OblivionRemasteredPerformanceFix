@@ -35,6 +35,7 @@ struct WaitGate {
 };
 bool SpinPhase(int& spin, uint64_t& deadline);                      // true while the spin phase lasts (pauses once)
 void BlockOnWord(volatile void* word, const void* seen, size_t size);  // returns when *word may differ from *seen
+void BlockOnWordFor(volatile void* word, const void* seen, size_t size, uint32_t timeoutMs);
 void WakeWordAll(volatile void* word);
 template <class T> void WakeWord(std::atomic<T>& word, WaitGate& gate)
 {
@@ -941,6 +942,9 @@ struct Config {
                                        // allocator made ahead on our thread (needs GpuPoolKeepMB; start-up install, then live). 0 until the release
     bool gpuPoolSpareUploadStream = true;  // GpuPoolSpareUploadStream: memory/gpu_pool_spare.cpp, streaming overflow UPLOAD spares (16/32/64 MiB)
                                            // on BigBlockAllocator (requires embedded non-deleting destructor hook; bounded & relief-aware; live)
+    bool d3dShaderCacheNoCompress = true;  // D3dShaderCacheNoCompress: render/d3d_scache_fast.cpp, swallow FSCTL_SET_COMPRESSION on D3DSCache.dll
+    bool d3dShaderCacheAsyncFlush = true;  // D3dShaderCacheAsyncFlush: render/d3d_scache_fast.cpp, move .dxcache FlushFileBuffers off D3DSCache lock
+    bool psoWaitNoSpin = true;             // PsoWaitNoSpin: loading/pso_wait_fix.cpp, off-lock blocking/reserve wait in FD3D12PipelineState::InternalGetPipelineState
     int residencyFreshNew = 1;         // ResidencyFreshNew: memory/residency_fresh.cpp, a newly tracked D3D12 heap / resource counts as
                                        // just used in UE's residency manager (start-up install, then live). 0 until the release
     int gpuPoolSpareQuietMs = 0;       // not in the shipped ini: GpuPoolSpareAhead makes a spare only once no video-memory pool was
@@ -1540,6 +1544,8 @@ bool TaskWaitGuardTestWait(void* self, const void* tasks, int mode);  // self-te
 TaskWaitGuardCounters TaskWaitGuardTestCounters();                    // self-test only (resets the counters it returns)
 bool TaskWaitGuardTestConditionCheck(uint8_t** call);                  // self-test only: the stock-condition layout check again (call: the stock Call)
 int64_t TaskWaitGuardTestLiveWaits();                                 // self-test only: wait objects alive (0 when every wait is over)
+bool TaskWaitGuardReserveWhile(bool (*isDone)(void* ctx), void* ctx, uint32_t pollMs = 1);
+void TaskWaitGuardTestSetForceWorker(bool force);                     // self-test only
 
 
 // trap_guard.cpp (TrapCrashGuard: crash guard for the old engine's trap listener, a destroyed actor still in a trap's list)
@@ -5992,5 +5998,52 @@ const char* BodySpreadTestRollback();
 const char* FlowOverlapsOnceTestRollback();
 const char* FrameGenPacingTestExportPair();
 const char* RdgParallelTranslateTestSwitchHardening();
+
+// ---- render/d3d_scache_fast.cpp (D3dShaderCacheFast) ----
+struct D3dShaderCacheStats {
+    uint64_t trackedOpens = 0;
+    uint64_t trackedCloses = 0;
+    int activeSlots = 0;
+    uint64_t compressSwallowed = 0;
+    uint64_t flushesDeferred = 0;
+    uint64_t flushesCompleted = 0;
+    uint64_t flushesOnClose = 0;
+    uint64_t flushesPassthrough = 0;
+    uint64_t tableFull = 0;
+    uint64_t dupFailed = 0;
+};
+bool InstallD3dShaderCacheFast(bool noCompress, bool asyncFlush);
+void SetD3dShaderCacheFast(bool noCompress, bool asyncFlush);
+void D3dShaderCacheFastTick();
+void LogD3dShaderCacheFastStats();
+void FlushD3dShaderCacheBeforeExit(uint32_t timeoutMs = 500);
+void ShutdownD3dShaderCacheFast(bool otherThreadsEnded);
+bool D3dShaderCacheTestIsDbPath(const wchar_t* path);
+bool D3dShaderCacheTestScanPe(uint8_t* modBase, uint32_t* outSlotMask);
+void D3dShaderCacheTestReset(void* origCreateW, void* origCreate2, void* origFlush, void* origDevIo, void* origClose,
+                             void* dupOverride, DWORD debounceMs = 20, DWORD maxAgeMs = 100);
+HANDLE D3dShaderCacheTestCreateFileW(LPCWSTR path, DWORD access, DWORD share, DWORD disp, DWORD flags);
+HANDLE D3dShaderCacheTestCreateFile2(LPCWSTR path, DWORD access, DWORD share, DWORD disp, DWORD flags);
+BOOL D3dShaderCacheTestFlush(HANDLE h);
+BOOL D3dShaderCacheTestDeviceIoControl(HANDLE h, DWORD code, LPVOID inBuf, DWORD inSz, LPDWORD bytesRet, LPOVERLAPPED ov);
+BOOL D3dShaderCacheTestClose(HANDLE h);
+void D3dShaderCacheTestSetCompressedAndLoading(DWORD (*attrFn)(HANDLE), int loadingOverride);
+void D3dShaderCacheTestGetStats(D3dShaderCacheStats* out);
+
+// ---- loading/pso_wait_fix.cpp (PsoWaitNoSpin) ----
+struct PsoWaitNoSpinStats {
+    uint64_t calls = 0;
+    uint64_t workerDelegates = 0;
+    uint64_t offLockWaits = 0;
+    uint64_t reserveHandoffs = 0;
+    uint64_t wordBlocks = 0;
+};
+bool InstallPsoWaitNoSpin(bool beforeGameCode, bool enabled);
+void SetPsoWaitNoSpin(bool enabled);
+void LogPsoWaitNoSpinStats();
+bool PsoWaitNoSpinTestDiscover(const GameModule& game, uint32_t* outRva, const char** why = nullptr);
+void PsoWaitNoSpinTestSetOrig(void* origFn, bool enabled);
+void* PsoWaitNoSpinTestCall(void* psoEntry);
+void PsoWaitNoSpinTestGetStats(PsoWaitNoSpinStats* out);
 
 }  // namespace opf
