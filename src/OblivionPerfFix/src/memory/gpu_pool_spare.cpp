@@ -95,24 +95,37 @@ constexpr char kAllocDtor[] = "48 89 5C 24 08 57 48 83 EC 20 48 8D 05 ?? ?? ?? ?
 // ... then FRHIPoolAllocator::Destroy (its pools: Destroy + delete each), the members, and: test dil,1 (delete this)
 constexpr char kAllocDtorDelete[] = "40 F6 C7 01";
 constexpr size_t kAllocDtorBody = 0xA0;  // 0x78 in build 19115871
+// FD3D12PoolAllocator::~FD3D12PoolAllocator (non-deleting destructor, exe+0x2515230 in build 19115871):
+// push rbx; sub rsp,20h; lea rax,[rip+vtbl]; mov rbx,rcx; mov [rcx],rax; lea rax,[rip+baseVtbl]; mov [rcx+80h],rax; call
+// Used by embedded FD3D12PoolAllocator members (FD3D12UploadHeapAllocator::BigBlockAllocator at [owner+0xE8], single E8 call
+// site exe+0x24EFA87 in build 19115871, zero E9 callers and zero .rdata refs).
+constexpr char kAllocNonDelDtor[] =
+    "40 53 48 83 EC 20 48 8D 05 ?? ?? ?? ?? 48 8B D9 48 89 01 48 8D 05 ?? ?? ?? ?? 48 89 81 80 00 00 00 E8";
 
 // allocator (FRHIPoolAllocator + FD3D12PoolAllocator) and pool (FRHIMemoryPool + FD3D12MemoryPool) fields, build 19115871
 constexpr uint32_t kDefaultPoolSize = 0x08, kHeapType = 0x98;
 constexpr uint32_t kPoolIndex = 0x08, kPoolSize = 0x10, kPoolTypes = 0x1C, kFreeSize = 0x28, kWaste = 0x30, kAllocated = 0x38,
                    kHead = 0x40, kFreeBlocks = 0x70, kFreeBlocksNum = 0x78, kLastUsed = 0xD8;
 constexpr uint32_t kBlkSize = 0x00, kBlkOffset = 0x08, kBlkBits = 0x0C, kBlkPrev = 0x10, kBlkNext = 0x18;
-constexpr uint32_t kHeapDefault = 1;  // D3D12_HEAP_TYPE_DEFAULT: video memory (ONLY admitted heap type)
+constexpr uint32_t kHeapDefault = 1;  // D3D12_HEAP_TYPE_DEFAULT: video memory
 constexpr uint16_t kSpareIndex = 0x7FFF;  // our "not placed yet" index (the game's indices are Pools.Num() at most)
 constexpr int kMaxSpares = 64;
+constexpr int kMaxUpStream = 8;
+constexpr int kMaxEndRetire = kMaxSpares + kMaxUpStream + 4;
 
 using CreateFn = void* (*)(void* allocator, uint16_t index, uint32_t minSize, uint32_t type);
 using DestroyFn = void (*)(void* pool);
 using DeleteFn = void* (*)(void* pool, uint32_t flags);
+using NonDelDtorFn = void (*)(void* allocator);
 
 CreateFn g_orig = nullptr;
 CreateFn g_testOrig = nullptr;  // self-test only
 DeleteFn g_origDtor = nullptr;
 DeleteFn g_testOrigDtor = nullptr;  // self-test only
+NonDelDtorFn g_origNonDelDtor = nullptr;
+NonDelDtorFn g_testOrigNonDelDtor = nullptr;  // self-test only
+bool g_nonDeletingDtorHooked = false;         // exe+0x24EFA87 -> 0x2515230 call patched (required for streaming UPLOAD spares)
+bool g_testNonDeletingDtor = false;           // self-test only: simulates g_nonDeletingDtorHooked
 const void* g_poolVtbl = nullptr;
 bool g_installed = false;      // the CreateNewPool slot is ours (GpuPoolSpareAhead)
 bool g_hostInstalled = false;  // the OPF-PoolAhead thread and the allocator destructor's end hook (also UploadPagePreGrow's host)
@@ -139,7 +152,7 @@ SRWLOCK g_lock = SRWLOCK_INIT;  // taken inside an allocator's CS by the hook; u
                                 // (ResidencyFreshNew's stamp of held spares), which the game itself takes inside an allocator's CS
 CONDITION_VARIABLE g_cv = CONDITION_VARIABLE_INIT;  // unconditional quiescence for DtorHook (zero timeout-to-free race)
 Spare g_sp[kMaxSpares];
-void* g_endRetire[kMaxSpares] = {};  // under g_lock: valid fresh pools finished after g_ending, retired by DtorHook before OrigDtor
+void* g_endRetire[kMaxEndRetire] = {};  // under g_lock: valid fresh pools finished after g_ending, retired before OrigDtor
 int g_endRetireCount = 0;
 uint64_t g_growth = 0;
 uint32_t g_inFlightCount = 0;  // under g_lock: active OPF-PoolAhead game calls (OrigCreate, DestroyPool, or PoolAheadEnterGame)
@@ -210,6 +223,8 @@ void DestroyPool(void* pool)
 
 CreateFn Orig() { return g_testOrig ? g_testOrig : g_orig; }
 DeleteFn OrigDtor() { return g_testOrigDtor ? g_testOrigDtor : g_origDtor; }
+NonDelDtorFn OrigNonDelDtor() { return g_testOrigNonDelDtor ? g_testOrigNonDelDtor : g_origNonDelDtor; }
+bool NonDeletingDtorCovered() { return g_nonDeletingDtorHooked || g_testNonDeletingDtor; }
 
 // Exact size rule of FD3D12PoolAllocator::CreateNewPool (exe+0x251FAE0..0x251FB2C):
 // DefaultPoolSize when minSize <= DefaultPoolSize, else min(MaxAllocationSize, RoundUpToPowerOfTwo(minSize)).
@@ -387,6 +402,128 @@ std::atomic<uint64_t> g_upTakeAt{0}, g_upTakeMadeAt{0}, g_upTakeMadeUs{0}, g_upT
 std::atomic<uint64_t> g_upUnderAt{0}, g_upUnderUs{0}, g_upUnderSize{0}, g_upUnderWhy{0};
 std::atomic<uint64_t> s_upTaken{0}, s_upUnder{0}, s_upMade{0}, s_upBack{0}, s_upScreenMade{0};
 
+// ---- Streaming overflow UPLOAD pool spares (BigBlockAllocator: 16/32/64 MiB overflow pools) ----
+// Standard UE 5.3 D3D12 RHI FD3D12UploadHeapAllocator::BigBlockAllocator (DefaultPoolSize 8 MiB, MaxAllocationSize 64 MiB)
+// creates 16/32/64 MiB committed UPLOAD pools synchronously under its allocator CS on RenderThread whenever a streamed mesh,
+// texture upload, or FRayTracingScene::InstanceUploadBuffer exceeds 8 MiB, blocking in D3D12/dxgmms2.sys (~8-31 ms on NVIDIA,
+// ~35-40 ms on AMD SAM/ReBAR). Enabled ONLY when the embedded non-deleting destructor call site (exe+0x24EFA87 -> 0x2515230)
+// is verified and hooked so teardown quiescence covers 100% of FD3D12PoolAllocator destruction paths.
+// Bounded strictly to min(GpuPoolKeepMB / 2, 128 MiB), drops to 0 immediately on MemoryRelief / VramDemote / LoadPeakKeepsBack /
+// LoadPeakDrainNow(), and expires unused spares automatically after kUpStreamIdleTtlMs.
+constexpr uint32_t kUpStreamMaxPoolSize = 64u << 20;
+constexpr uint64_t kUpStreamCapMax = 128ull << 20;
+constexpr uint64_t kUpStreamIdleTtlMs = 180000;  // 3 minutes idle TTL
+
+struct UpStreamSpare {
+    void* alloc;
+    uint32_t type, minSize, size;
+    void* pool;
+    uint64_t touched;  // QPC of last request/ready/refresh (for LRU eviction and idle TTL)
+    State state;
+    bool cancel;
+};
+struct UpStreamLearned {
+    void* alloc;
+    uint32_t type, defSize, maxAlloc;
+};
+UpStreamSpare g_upStream[kMaxUpStream] = {};     // under g_lock
+UpStreamLearned g_upStreamLearned = {};          // under g_lock: learned BigBlockAllocator for proactive hints
+std::atomic<bool> g_upStreamOn{false};           // GpuPoolSpareUploadStream (live; off by default in self-test until enabled)
+std::atomic<bool> g_upStreamRelief{false};       // MemoryRelief / VramDemote / LoadPeakKeepsBack -> cap 0, drain immediately
+std::atomic<uint64_t> g_upStreamCap{0};          // bytes streaming upload spares may hold now
+std::atomic<uint64_t> g_upStreamBytes{0};        // bytes held or pending/making (excluding cancelled slots)
+std::atomic<uint64_t> s_upStreamTaken{0}, s_upStreamMade{0}, s_upStreamMadeUs{0}, s_upStreamMadeMaxUs{0};
+std::atomic<uint64_t> s_upStreamUnder{0}, s_upStreamUnderUs{0}, s_upStreamUnderMaxUs{0};
+std::atomic<uint64_t> s_upStreamBack{0}, s_upStreamHints{0}, s_upStreamNoRoom{0};
+
+bool UpStreamEnabled()
+{
+    return g_on.load(std::memory_order_relaxed) && !g_broken.load(std::memory_order_relaxed) &&
+           !g_ending.load(std::memory_order_acquire) && g_upStreamOn.load(std::memory_order_relaxed) &&
+           NonDeletingDtorCovered();
+}
+
+int UpStreamTargetDepth(uint32_t want, uint64_t cap)
+{
+    if (want == 0 || want > kUpStreamMaxPoolSize || cap < want) return 0;
+    if (want <= (16u << 20)) return cap >= (96ull << 20) ? 2 : 1;
+    if (want <= (32u << 20)) return cap >= (80ull << 20) ? 2 : 1;
+    return 1;  // 64 MiB: depth 1 only (reactive)
+}
+
+// Under g_lock: count active (pending/making/ready, non-cancelled) spares of (alloc, type, size).
+int UpStreamCountLocked(const void* alloc, uint32_t type, uint32_t size)
+{
+    int n = 0;
+    for (const UpStreamSpare& s : g_upStream)
+        if (s.state != kFree && !s.cancel && s.alloc == alloc && s.type == type && s.size == size) ++n;
+    return n;
+}
+
+// Under g_lock: make room for `need` bytes by cancelling oldest ready spares of OTHER sizes (never cancelling same bucket or in-flight).
+bool UpStreamMakeRoomLocked(uint64_t need, uint32_t keepSize, bool* evicted)
+{
+    const uint64_t cap = g_upStreamCap.load(std::memory_order_relaxed);
+    if (need == 0 || need > cap) return false;
+    uint64_t pinned = 0;
+    for (const UpStreamSpare& s : g_upStream) {
+        if (s.state == kFree || s.cancel) continue;
+        const bool evictable = (s.state == kReady && s.size != keepSize);
+        if (!evictable) pinned += s.size;
+    }
+    if (pinned + need > cap) return false;
+    while (g_upStreamBytes.load(std::memory_order_relaxed) + need > cap) {
+        int old = -1;
+        for (int i = 0; i < kMaxUpStream; ++i) {
+            const UpStreamSpare& s = g_upStream[i];
+            if (s.state != kReady || s.cancel || s.size == keepSize) continue;
+            if (old < 0 || s.touched < g_upStream[old].touched) old = i;
+        }
+        if (old < 0) return false;
+        g_upStreamBytes.fetch_sub(g_upStream[old].size, std::memory_order_relaxed);
+        g_upStream[old].cancel = true;
+        g_upStream[old].size = 0;
+        if (evicted) *evicted = true;
+    }
+    return true;
+}
+
+// Under g_lock: queue streaming overflow upload spares of (alloc, type, size) up to `targetDepth`.
+bool UpStreamQueueLocked(void* alloc, uint32_t type, uint32_t size, int targetDepth, bool countNoRoom, bool* wake)
+{
+    if (g_ending.load(std::memory_order_acquire) || g_upStreamRelief.load(std::memory_order_relaxed) || LoadPeakDrainNow())
+        return false;
+    if (!alloc || !size || size > kUpStreamMaxPoolSize || targetDepth <= 0) return false;
+    const uint64_t now = Now();
+    // Refresh timestamp of existing spares of this bucket so active buckets stay warm against TTL and LRU.
+    for (UpStreamSpare& s : g_upStream)
+        if (s.state != kFree && !s.cancel && s.alloc == alloc && s.type == type && s.size == size) s.touched = now;
+    bool queuedAny = false;
+    while (UpStreamCountLocked(alloc, type, size) < targetDepth) {
+        bool evicted = false;
+        if (!UpStreamMakeRoomLocked(size, size, &evicted)) {
+            if (evicted && wake) *wake = true;
+            if (countNoRoom && !queuedAny) s_upStreamNoRoom.fetch_add(1, std::memory_order_relaxed);
+            break;
+        }
+        int freeIdx = -1;
+        for (int i = 0; i < kMaxUpStream; ++i)
+            if (g_upStream[i].state == kFree) {
+                freeIdx = i;
+                break;
+            }
+        if (freeIdx < 0) {
+            if (evicted && wake) *wake = true;
+            break;
+        }
+        g_upStream[freeIdx] = {alloc, type, size, size, nullptr, now, kPending, false};
+        g_upStreamBytes.fetch_add(size, std::memory_order_relaxed);
+        queuedAny = true;
+        if (wake) *wake = true;
+    }
+    return queuedAny;
+}
+
 uint32_t PoolSizeFor(const void* alloc, uint32_t minSize)
 {
     const uint32_t def = F<uint32_t>(const_cast<void*>(alloc), kDefaultPoolSize);
@@ -430,17 +567,25 @@ void UpHave(void* alloc, uint32_t size)
     g_upHaveMark = n;
 }
 
-// The hook's path for a big upload pool (larger than the allocator's default): our ready spare of the same pool, or the game's call.
+// The hook's path for a big upload pool (larger than the allocator's default): our ready menu spare, or a ready
+// streaming overflow upload spare, or the game's call.
 // why codes for the log: 1 none made ahead, 2 ours of another allocator / type / size, 3 ours still being made,
 // 4 GpuMenuShotSpareUploadAhead off, 5 GpuPoolSpareAhead off (no log for 4 and 5: review S3-3)
 void* UpHook(void* self, uint16_t index, uint32_t minSize, uint32_t type, bool on)
 {
     const bool upOn = on && g_upOn.load(std::memory_order_relaxed);
+    const bool streamOn = on && g_upStreamOn.load(std::memory_order_relaxed) && NonDeletingDtorCovered();
+    const uint32_t defSize = F<uint32_t>(self, kDefaultPoolSize);
+    const uint32_t maxAlloc = F<uint32_t>(self, kMaxAllocSize);
     const uint32_t want = PoolSizeFor(self, minSize);
     void* pool = nullptr;
+    bool fromMenuSpare = false;
+    bool fromStreamSpare = false;
     uint64_t madeAt = 0, madeUs = 0, why = upOn ? 1 : on ? 4 : 5;
     AcquireSRWLockExclusive(&g_lock);
     UpLearn(self, type, minSize);
+    if (streamOn && want > defSize && maxAlloc > defSize && want <= kUpStreamMaxPoolSize)
+        g_upStreamLearned = {self, type, defSize, maxAlloc};
     if (upOn && g_up.state == kReady) {
         if (g_up.alloc == self && g_up.type == type && g_up.size == want) {
             pool = g_up.pool;
@@ -448,44 +593,93 @@ void* UpHook(void* self, uint16_t index, uint32_t minSize, uint32_t type, bool o
             madeUs = g_up.madeUs;
             g_up = {};
             g_upPrefer = {self, type, minSize};  // review4 S3-6: the kind a make of ours was taken by: asked first from now on
+            fromMenuSpare = true;
         } else why = 2;
     } else if (upOn && (g_up.state == kPending || g_up.state == kMaking)) why = 3;
+    if (!pool && streamOn && !g_ending.load(std::memory_order_acquire)) {
+        int best = -1;
+        for (int i = 0; i < kMaxUpStream; ++i) {
+            const UpStreamSpare& s = g_upStream[i];
+            if (s.state == kReady && !s.cancel && s.alloc == self && s.type == type && s.size == want) {
+                if (best < 0 || s.touched < g_upStream[best].touched) best = i;
+            }
+        }
+        if (best >= 0) {
+            pool = g_upStream[best].pool;
+            g_upStreamBytes.fetch_sub(g_upStream[best].size, std::memory_order_relaxed);
+            g_upStream[best] = {};
+            fromStreamSpare = true;
+        }
+    }
     ReleaseSRWLockExclusive(&g_lock);
     if (pool && !Untouched(pool, want, type)) {  // never seen: left alone, the key goes off (as for the video spares)
         g_bad.fetch_add(1, std::memory_order_relaxed);
         g_broken.store(true, std::memory_order_relaxed);
         pool = nullptr;
+        fromMenuSpare = false;
+        fromStreamSpare = false;
     }
+    bool wake = false;
     if (pool) {
         Place(pool, index);
         AcquireSRWLockExclusive(&g_lock);
         UpHave(self, want);
+        if (streamOn && !g_broken.load(std::memory_order_relaxed) && !g_ending.load(std::memory_order_acquire) &&
+            !g_upStreamRelief.load(std::memory_order_relaxed) && want > defSize && want <= maxAlloc &&
+            want <= kUpStreamMaxPoolSize) {
+            const uint64_t cap = g_upStreamCap.load(std::memory_order_relaxed);
+            UpStreamQueueLocked(self, type, want, UpStreamTargetDepth(want, cap), true, &wake);
+            // Proactive ladder: seeing a 16 MiB upload surge warms 1x 32 MiB so even the first 32 MiB surge is 0 ms.
+            if (want == (16u << 20) && (32u << 20) <= maxAlloc && cap >= (64ull << 20) &&
+                UpStreamCountLocked(self, type, 32u << 20) == 0) {
+                UpStreamQueueLocked(self, type, 32u << 20, 1, false, &wake);
+            }
+        }
         ReleaseSRWLockExclusive(&g_lock);
-        g_upTakeMadeAt.store(madeAt, std::memory_order_relaxed);
-        g_upTakeMadeUs.store(madeUs, std::memory_order_relaxed);
-        g_upTakeSize.store(want, std::memory_order_relaxed);
-        g_upTakeAt.store(Now(), std::memory_order_release);
-        s_upTaken.fetch_add(1, std::memory_order_relaxed);
-        UpWake();
+        if (fromMenuSpare) {
+            g_upTakeMadeAt.store(madeAt, std::memory_order_relaxed);
+            g_upTakeMadeUs.store(madeUs, std::memory_order_relaxed);
+            g_upTakeSize.store(want, std::memory_order_relaxed);
+            g_upTakeAt.store(Now(), std::memory_order_release);
+            s_upTaken.fetch_add(1, std::memory_order_relaxed);
+            wake = true;
+        } else if (fromStreamSpare) {
+            s_upStreamTaken.fetch_add(1, std::memory_order_relaxed);
+        }
+        if (wake) UpWake();
         return pool;
     }
     const uint64_t t0 = Now();
     pool = Orig()(self, index, minSize, type);
     const uint64_t t1 = Now();
     const uint64_t us = Us(t1 - t0);
-    if (pool) {
-        AcquireSRWLockExclusive(&g_lock);
-        UpHave(self, want);
-        ReleaseSRWLockExclusive(&g_lock);
+    AcquireSRWLockExclusive(&g_lock);
+    if (pool) UpHave(self, want);
+    if (streamOn && !g_broken.load(std::memory_order_relaxed) && !g_ending.load(std::memory_order_acquire) &&
+        !g_upStreamRelief.load(std::memory_order_relaxed) && want > defSize && want <= maxAlloc &&
+        want <= kUpStreamMaxPoolSize) {
+        const uint64_t cap = g_upStreamCap.load(std::memory_order_relaxed);
+        UpStreamQueueLocked(self, type, want, UpStreamTargetDepth(want, cap), true, &wake);
+        if (want == (16u << 20) && (32u << 20) <= maxAlloc && cap >= (64ull << 20) &&
+            UpStreamCountLocked(self, type, 32u << 20) == 0) {
+            UpStreamQueueLocked(self, type, 32u << 20, 1, false, &wake);
+        }
     }
+    ReleaseSRWLockExclusive(&g_lock);
     s_upUnder.fetch_add(1, std::memory_order_relaxed);
+    if (streamOn) {
+        s_upStreamUnder.fetch_add(1, std::memory_order_relaxed);
+        s_upStreamUnderUs.fetch_add(us, std::memory_order_relaxed);
+        Max(s_upStreamUnderMaxUs, us);
+    }
     if (upOn) {  // review S3-3: logged (and our thread woken) only while the switch is on
         g_upUnderUs.store(us, std::memory_order_relaxed);
         g_upUnderSize.store(want, std::memory_order_relaxed);
         g_upUnderWhy.store(why, std::memory_order_relaxed);
         g_upUnderAt.store(Now(), std::memory_order_release);
-        UpWake();
+        wake = true;
     }
+    if (wake) UpWake();
     return pool;
 }
 
@@ -628,7 +822,7 @@ bool UpWork(DWORD* retryMs)
     }
     bool destroy2 = false;
     if (pool && fresh && !keep) {
-        if (ending && g_endRetireCount < kMaxSpares) {
+        if (ending && g_endRetireCount < kMaxEndRetire) {
             g_endRetire[g_endRetireCount++] = pool;
         } else {
             destroy2 = true;
@@ -664,6 +858,152 @@ bool UpWork(DWORD* retryMs)
         Log("[poolspare] upload pool for the menu spare made ahead %son OPF-PoolAhead (tid %lu): %u MB in %.1f ms (minimum %u bytes, as "
             "the game's own call); ready for the spare's upload", wasScreen ? "behind the loading screen " : "", GetCurrentThreadId(),
             size >> 20, us / 1000.0, minSize);
+    }
+    return true;
+}
+
+// Our thread: retire cancelled / over-cap / relief / idle-expired streaming overflow UPLOAD spares first,
+// then make one pending spare outside every allocator lock. True: did something (call again).
+bool UpStreamWork(DWORD* retryMs)
+{
+    void* toDestroy = nullptr;
+    void* alloc = nullptr;
+    uint32_t type = 0, minSize = 0, size = 0;
+    int slot = -1;
+    AcquireSRWLockExclusive(&g_lock);
+    if (g_ending.load(std::memory_order_acquire)) {
+        ReleaseSRWLockExclusive(&g_lock);
+        return false;
+    }
+    const bool effOn = g_on.load(std::memory_order_relaxed) && !g_broken.load(std::memory_order_relaxed) &&
+                       g_upStreamOn.load(std::memory_order_relaxed) && NonDeletingDtorCovered() &&
+                       !g_upStreamRelief.load(std::memory_order_relaxed);
+    const bool drain = LoadPeakDrainNow();
+    const uint64_t effCap = (effOn && !drain) ? g_upStreamCap.load(std::memory_order_relaxed) : 0;
+    const uint64_t now = Now();
+    const uint64_t ttlTicks = kUpStreamIdleTtlMs * (g_qpf / 1000);
+
+    // Pass 1: drop cancelled/disabled/draining pending slots, destroy cancelled or idle-expired ready slots.
+    for (int i = 0; i < kMaxUpStream && !toDestroy; ++i) {
+        UpStreamSpare& s = g_upStream[i];
+        if (s.state == kPending && (s.cancel || !effOn || drain)) {
+            if (!s.cancel) g_upStreamBytes.fetch_sub(s.size, std::memory_order_relaxed);
+            s = {};
+        } else if (s.state == kReady && s.cancel) {
+            toDestroy = s.pool;
+            s = {};
+        } else if (s.state == kReady && (!effOn || drain || (ttlTicks > 0 && now >= s.touched + ttlTicks))) {
+            g_upStreamBytes.fetch_sub(s.size, std::memory_order_relaxed);
+            toDestroy = s.pool;
+            s = {};
+        }
+    }
+    // Pass 2: enforce effCap (oldest touched first).
+    while (!toDestroy && g_upStreamBytes.load(std::memory_order_relaxed) > effCap) {
+        int old = -1;
+        for (int i = 0; i < kMaxUpStream; ++i) {
+            const UpStreamSpare& s = g_upStream[i];
+            if ((s.state == kReady || s.state == kPending) && !s.cancel && (old < 0 || s.touched < g_upStream[old].touched))
+                old = i;
+        }
+        if (old < 0) break;  // only in-flight kMaking slots left; discarded when Orig() returns
+        g_upStreamBytes.fetch_sub(g_upStream[old].size, std::memory_order_relaxed);
+        if (g_upStream[old].state == kReady) toDestroy = g_upStream[old].pool;
+        g_upStream[old] = {};
+    }
+    // Schedule wake for idle TTL if any ready spare remains.
+    if (!toDestroy && retryMs && ttlTicks > 0) {
+        for (const UpStreamSpare& s : g_upStream) {
+            if (s.state == kReady && !s.cancel) {
+                const uint64_t expAt = s.touched + ttlTicks;
+                const uint64_t leftMs = expAt > now ? Us(expAt - now) / 1000 + 1 : 1;
+                if (*retryMs > leftMs) *retryMs = static_cast<DWORD>(leftMs);
+            }
+        }
+    }
+    // Pass 3: pick one pending spare to make (only after all destroys/evictions so memory never overshoots cap).
+    if (!toDestroy && effOn && !drain) {
+        for (int i = 0; i < kMaxUpStream; ++i) {
+            if (g_upStream[i].state == kPending && !g_upStream[i].cancel) {
+                g_upStream[i].state = kMaking;
+                slot = i;
+                alloc = g_upStream[i].alloc;
+                type = g_upStream[i].type;
+                minSize = g_upStream[i].minSize;
+                size = g_upStream[i].size;
+                break;
+            }
+        }
+    }
+    if (toDestroy || slot >= 0) ++g_inFlightCount;  // QuiesceAndDrainAtEnd waits unconditionally until g_inFlightCount == 0
+    ReleaseSRWLockExclusive(&g_lock);
+
+    if (toDestroy) {
+        DestroyPool(toDestroy);
+        s_upStreamBack.fetch_add(1, std::memory_order_relaxed);
+        AcquireSRWLockExclusive(&g_lock);
+        if (g_inFlightCount > 0) --g_inFlightCount;
+        const bool wakeEnd = (g_inFlightCount == 0);
+        ReleaseSRWLockExclusive(&g_lock);
+        if (wakeEnd) WakeAllConditionVariable(&g_cv);
+        return true;
+    }
+    if (slot < 0) return false;
+
+    const uint64_t t0 = Now();
+    void* const pool = Orig()(alloc, kSpareIndex, minSize, type);
+    const uint64_t us = Us(Now() - t0);
+    const bool fresh = pool && Untouched(pool, size, type);
+    bool keep = false;
+    bool destroyNow = false;
+    bool wakeEnd = false;
+    AcquireSRWLockExclusive(&g_lock);
+    UpStreamSpare& s = g_upStream[slot];
+    const bool ending = g_ending.load(std::memory_order_acquire);
+    const bool curOn = g_on.load(std::memory_order_relaxed) && !g_broken.load(std::memory_order_relaxed) &&
+                       g_upStreamOn.load(std::memory_order_relaxed) && NonDeletingDtorCovered() &&
+                       !g_upStreamRelief.load(std::memory_order_relaxed);
+    const uint64_t curCap = (curOn && !LoadPeakDrainNow()) ? g_upStreamCap.load(std::memory_order_relaxed) : 0;
+    if (s.state == kMaking && s.alloc == alloc && s.type == type && s.size == size) {
+        keep = fresh && !ending && !s.cancel && curOn && curCap >= size &&
+               g_upStreamBytes.load(std::memory_order_relaxed) <= curCap;
+        if (keep) {
+            s.pool = pool;
+            s.state = kReady;
+            s.touched = Now();
+        } else {
+            if (!s.cancel) g_upStreamBytes.fetch_sub(s.size, std::memory_order_relaxed);
+            s = {};
+        }
+    }
+    if (pool && fresh && !keep) {
+        if (ending && g_endRetireCount < kMaxEndRetire) {
+            g_endRetire[g_endRetireCount++] = pool;
+        } else {
+            destroyNow = true;
+        }
+    }
+    if (!destroyNow) {
+        if (g_inFlightCount > 0) --g_inFlightCount;
+        wakeEnd = (g_inFlightCount == 0);
+    }
+    ReleaseSRWLockExclusive(&g_lock);
+    if (wakeEnd) WakeAllConditionVariable(&g_cv);
+    if (pool && !fresh) {
+        g_bad.fetch_add(1, std::memory_order_relaxed);
+        g_broken.store(true, std::memory_order_relaxed);
+    } else if (destroyNow) {
+        DestroyPool(pool);
+        s_upStreamBack.fetch_add(1, std::memory_order_relaxed);
+        AcquireSRWLockExclusive(&g_lock);
+        if (g_inFlightCount > 0) --g_inFlightCount;
+        const bool wakeAfter = (g_inFlightCount == 0);
+        ReleaseSRWLockExclusive(&g_lock);
+        if (wakeAfter) WakeAllConditionVariable(&g_cv);
+    } else if (keep) {
+        s_upStreamMade.fetch_add(1, std::memory_order_relaxed);
+        s_upStreamMadeUs.fetch_add(us, std::memory_order_relaxed);
+        Max(s_upStreamMadeMaxUs, us);
     }
     return true;
 }
@@ -732,7 +1072,8 @@ void* Hook(void* self, uint16_t index, uint32_t minSize, uint32_t type)
 // *retryMs: a spare waits for the quiet time; wake again after this many ms (else unchanged).
 bool Work(DWORD* retryMs)
 {
-    if (UpWork(retryMs)) return true;  // spareup: the menu spare's upload pool first (requested ~0.3 s before it is needed)
+    if (UpWork(retryMs)) return true;        // spareup: the menu spare's upload pool first (requested ~0.3 s before it is needed)
+    if (UpStreamWork(retryMs)) return true;  // streaming overflow UPLOAD spares (16/32/64 MiB) before DEFAULT spares
     void* toDestroy = nullptr;
     void* alloc = nullptr;
     uint32_t type = 0, size = 0;
@@ -834,7 +1175,7 @@ bool Work(DWORD* retryMs)
     // - On ending: queued onto g_endRetire so the blocked DtorHook destroys it on the deleting thread before OrigDtor.
     // - Otherwise (cap-zero / MemoryRelief / off / cancelled): destroyed right now while g_inFlightCount stays held.
     if (pool && fresh && !keep) {
-        if (ending && g_endRetireCount < kMaxSpares) {
+        if (ending && g_endRetireCount < kMaxEndRetire) {
             g_endRetire[g_endRetireCount++] = pool;
         } else {
             destroyNow = true;
@@ -862,12 +1203,12 @@ bool Work(DWORD* retryMs)
     return true;
 }
 
-// The allocator's deleting destructor (vtable slot 0): every DEFAULT FD3D12PoolAllocator is destroyed through here.
+// Shared unconditional teardown barrier invoked by BOTH vtable slot 0 (DtorHook, heap-allocated DEFAULT allocators)
+// and the patched non-deleting destructor call site (NonDeletingDtorHook, embedded BigBlockAllocator at [owner+0xE8]).
 // ZERO timeout-to-free race. Waits unconditionally on g_cv until every in-flight worker call has completed,
-// then drains and retires ALL pending, ready, and g_endRetire spares across ALL allocators BEFORE calling OrigDtor.
-void* DtorHook(void* self, uint32_t flags)
+// then drains and retires ALL pending, ready, and g_endRetire spares across ALL allocators BEFORE OrigDtor/OrigNonDelDtor.
+void QuiesceAndDrainAtEnd(void* self, const char* pathTag)
 {
-    if (!g_hostInstalled && !g_testNoThread) return OrigDtor()(self, flags);
     bool waited = false;
     AcquireSRWLockExclusive(&g_lock);
     const bool first = !g_ending.exchange(true, std::memory_order_acq_rel);
@@ -876,7 +1217,7 @@ void* DtorHook(void* self, uint32_t flags)
             waited = true;
             SleepConditionVariableSRW(&g_cv, &g_lock, INFINITE, 0);
         }
-        void* mine[kMaxSpares * 2 + 1];
+        void* mine[kMaxSpares + kMaxUpStream + kMaxEndRetire + 4];
         int n = 0;
         for (Spare& s : g_sp) {
             if (s.state == kFree) continue;
@@ -887,6 +1228,12 @@ void* DtorHook(void* self, uint32_t flags)
         if (g_up.state != kFree) {
             if (g_up.state == kReady && g_up.pool) mine[n++] = g_up.pool;
             g_up = {};
+        }
+        for (UpStreamSpare& s : g_upStream) {
+            if (s.state == kFree) continue;
+            if (s.state == kReady && s.pool) mine[n++] = s.pool;
+            if (!s.cancel && s.size) g_upStreamBytes.fetch_sub(s.size, std::memory_order_relaxed);
+            s = {};
         }
         for (int i = 0; i < g_endRetireCount; ++i) {
             if (g_endRetire[i]) {
@@ -916,11 +1263,28 @@ void* DtorHook(void* self, uint32_t flags)
         if (u.alloc == self) u = {};  // a deleted allocator is never requested again
     if (g_upPrefer.alloc == self) g_upPrefer = {};
     if (g_upHaveAlloc == self) g_upHaveAlloc = nullptr;
+    if (g_upStreamLearned.alloc == self) g_upStreamLearned = {};
     ReleaseSRWLockExclusive(&g_lock);
     if (first)
-        Log("[poolspare] the game is ending (a pool allocator is deleted): no more spares; %s",
+        Log("[poolspare] the game is ending (%s): no more spares; %s", pathTag,
             waited ? "waited for our thread to finish and drained all spares" : "our thread was idle");
+}
+
+void* DtorHook(void* self, uint32_t flags)
+{
+    if (!g_hostInstalled && !g_testNoThread) return OrigDtor()(self, flags);
+    QuiesceAndDrainAtEnd(self, "pool allocator deleting destructor");
     return OrigDtor()(self, flags);
+}
+
+void NonDeletingDtorHook(void* self)
+{
+    if (!g_hostInstalled && !g_testNoThread) {
+        if (NonDelDtorFn fn = OrigNonDelDtor()) fn(self);
+        return;
+    }
+    QuiesceAndDrainAtEnd(self, "embedded pool allocator non-deleting destructor");
+    if (NonDelDtorFn fn = OrigNonDelDtor()) fn(self);
 }
 
 // ResidencyFreshNew (s089fix): the ready spares count as used now, so the residency manager's trim (grace 1 s at the full budget)
@@ -959,7 +1323,44 @@ struct Found {
     uint8_t* poolInit = nullptr;
     uint8_t* tryAlloc = nullptr;
     uint8_t* dtor = nullptr;
+    uint8_t* nonDelDtor = nullptr;
+    uint8_t* nonDelDtorCall = nullptr;
 };
+
+bool DiscoverNonDeletingDtor(const GameModule& game, void** vtblBase, uint8_t** outDtor, uint8_t** outCallSite)
+{
+    if (outDtor) *outDtor = nullptr;
+    if (outCallSite) *outCallSite = nullptr;
+    const auto matches = FindAll(game.text, ParsePattern(kAllocNonDelDtor));
+    uint8_t* nonDel = nullptr;
+    int vtblHits = 0;
+    for (uint8_t* m : matches) {
+        if (RipTarget(m + 6, 3, 7) == reinterpret_cast<uint8_t*>(vtblBase)) {
+            nonDel = m;
+            ++vtblHits;
+        }
+    }
+    if (vtblHits != 1 || !nonDel) return false;
+    // Verify EVERY direct caller in .text (must be exactly 1 E8 call, 0 E9 tail jumps) and 0 .rdata pointer refs.
+    uint8_t* callSite = nullptr;
+    int e8Count = 0;
+    int e9Count = 0;
+    for (uint8_t* q = game.text.begin; q + 5 <= game.text.end; ++q) {
+        if (q[0] == 0xE8 && RipTarget(q, 1, 5) == nonDel) {
+            callSite = q;
+            ++e8Count;
+        } else if (q[0] == 0xE9 && RipTarget(q, 1, 5) == nonDel) {
+            ++e9Count;
+        }
+    }
+    if (e8Count != 1 || e9Count != 0 || !callSite) return false;
+    for (uint8_t* q = game.rdata.begin; q + 8 <= game.rdata.end; q += 8) {
+        if (*reinterpret_cast<uint8_t**>(q) == nonDel) return false;
+    }
+    if (outDtor) *outDtor = nonDel;
+    if (outCallSite) *outCallSite = callSite;
+    return true;
+}
 
 bool Within(uint8_t* fn, size_t span, const char* pattern, uint8_t** at = nullptr)
 {
@@ -1029,6 +1430,7 @@ bool Discover(const GameModule& game, Found* f, const char** why)
     f->poolInit = pi[0];
     f->tryAlloc = ta[0];
     f->dtor = dtor;
+    DiscoverNonDeletingDtor(game, slot - 1, &f->nonDelDtor, &f->nonDelDtorCall);  // optional: enables streaming UPLOAD spares
     return true;
 }
 
@@ -1069,6 +1471,38 @@ bool InstallPoolAheadHost(bool beforeGameCode, const char* who)
         Log("[poolspare] %s: could not write the allocator destructor's vtable slot (%s): not installed (our thread stays idle)",
             who, dtorOutcome.allRestored ? "verified rolled back" : "rollback INCOMPLETE");
         return false;  // the thread waits for requests that never come
+    }
+    // Also hook the unique non-deleting destructor call site (embedded BigBlockAllocator in ~FD3D12UploadHeapAllocator)
+    // before CreateNewPool is exposed. Optional for DEFAULT spares; required for streaming overflow UPLOAD spares.
+    if (f.nonDelDtor && f.nonDelDtorCall && f.nonDelDtorCall[0] == 0xE8) {
+        uint8_t* const stub = AllocNearGame(16);
+        if (stub) {
+            const int64_t rel = stub - (f.nonDelDtorCall + 5);
+            if (rel == static_cast<int32_t>(rel)) {
+                const uint8_t jmp[6] = {0xFF, 0x25, 0, 0, 0, 0};
+                void* const target = reinterpret_cast<void*>(&NonDeletingDtorHook);
+                memcpy(stub, jmp, sizeof jmp);
+                memcpy(stub + 6, &target, sizeof target);
+                if (rollback::SealExecMemoryOrFree(stub, 16, "poolspare")) {
+                    g_origNonDelDtor = reinterpret_cast<NonDelDtorFn>(f.nonDelDtor);
+                    uint8_t patch[5]{0xE8};
+                    const int32_t r32 = static_cast<int32_t>(rel);
+                    memcpy(patch + 1, &r32, 4);
+                    const rollback::PatchSite ndSite = rollback::PatchSite::MakeCode(f.nonDelDtorCall, patch, 5);
+                    const rollback::RollbackOutcome ndOutcome = rollback::ApplyPatchTransaction(
+                        std::span<const rollback::PatchSite>(&ndSite, 1), stub, {}, /*liveExposed=*/!beforeGameCode, "poolspare");
+                    if (ndOutcome.applied) {
+                        g_nonDeletingDtorHooked = true;
+                    } else {
+                        if (ndOutcome.canClearOriginals) g_origNonDelDtor = nullptr;
+                        Log("[poolspare] %s: could not patch embedded allocator non-deleting destructor call (%s): streaming upload spares disabled",
+                            who, ndOutcome.allRestored ? "verified rolled back" : "rollback INCOMPLETE");
+                    }
+                }
+            } else {
+                FreeOwnCode(stub);
+            }
+        }
     }
     g_found = f;
     g_hostInstalled = true;
@@ -1122,11 +1556,21 @@ bool InstallGpuPoolSpare(bool beforeGameCode)
         return false;  // the destructor hook only runs the end protocol (nothing is ever requested)
     }
     g_installed = true;
-    Log("[poolspare] GpuPoolSpareAhead installed: CreateNewPool exe+0x%X (vtable slot exe+0x%X), the allocator's destructor exe+0x%X, "
-        "FRHIMemoryPool::Init exe+0x%X, TryAllocateInternal exe+0x%X; DEFAULT spare pools made ahead on OPF-PoolAhead",
-        static_cast<unsigned>(f.create - game.base), static_cast<unsigned>(reinterpret_cast<uint8_t*>(f.slot) - game.base),
-        static_cast<unsigned>(f.dtor - game.base), static_cast<unsigned>(f.poolInit - game.base),
-        static_cast<unsigned>(f.tryAlloc - game.base));
+    if (g_nonDeletingDtorHooked) {
+        Log("[poolspare] GpuPoolSpareAhead installed: CreateNewPool exe+0x%X (vtable slot exe+0x%X), deleting dtor exe+0x%X, "
+            "embedded non-deleting dtor exe+0x%X (call exe+0x%X), FRHIMemoryPool::Init exe+0x%X, TryAllocateInternal exe+0x%X; "
+            "DEFAULT + streaming UPLOAD spare pools made ahead on OPF-PoolAhead",
+            static_cast<unsigned>(f.create - game.base), static_cast<unsigned>(reinterpret_cast<uint8_t*>(f.slot) - game.base),
+            static_cast<unsigned>(f.dtor - game.base), static_cast<unsigned>(f.nonDelDtor - game.base),
+            static_cast<unsigned>(f.nonDelDtorCall - game.base), static_cast<unsigned>(f.poolInit - game.base),
+            static_cast<unsigned>(f.tryAlloc - game.base));
+    } else {
+        Log("[poolspare] GpuPoolSpareAhead installed: CreateNewPool exe+0x%X (vtable slot exe+0x%X), the allocator's destructor exe+0x%X, "
+            "FRHIMemoryPool::Init exe+0x%X, TryAllocateInternal exe+0x%X; DEFAULT spare pools made ahead on OPF-PoolAhead (embedded dtor not hooked)",
+            static_cast<unsigned>(f.create - game.base), static_cast<unsigned>(reinterpret_cast<uint8_t*>(f.slot) - game.base),
+            static_cast<unsigned>(f.dtor - game.base), static_cast<unsigned>(f.poolInit - game.base),
+            static_cast<unsigned>(f.tryAlloc - game.base));
+    }
     return true;
 }
 
@@ -1274,11 +1718,57 @@ void GpuPoolSpareTestUpMaking(bool making)
     ReleaseSRWLockExclusive(&g_lock);
 }
 
-// Growable UPLOAD spare-ahead disabled (BigBlockAllocator is embedded at [owner+0xE8] and torn down via
-// direct non-deleting call exe+0x24EFA87 -> 0x2515230 bypassing DtorHook). Kept as a clean no-op for rt_scene_keep.cpp.
+void SetGpuPoolSpareUploadStream(bool on, int keepBudgetMB, bool relief)
+{
+    static int logged = -1;
+    const bool usable = on && NonDeletingDtorCovered() && !relief && keepBudgetMB > 0;
+    uint64_t cap = usable ? (static_cast<uint64_t>(keepBudgetMB) << 20) / 2 : 0;
+    if (cap > kUpStreamCapMax) cap = kUpStreamCapMax;
+    const bool wasOn = g_upStreamOn.exchange(on);
+    const bool wasRelief = g_upStreamRelief.exchange(relief);
+    const uint64_t oldCap = g_upStreamCap.exchange(cap);
+    if ((wasOn && !on) || (relief && !wasRelief) || cap < oldCap) UpWake();
+    if (g_installed && logged != static_cast<int>(on)) {
+        logged = on ? 1 : 0;
+        Log("[poolspare] GpuPoolSpareUploadStream %d (streaming overflow UPLOAD spares up to %.0f MB, capped by GpuPoolKeepMB/2 and MemoryRelief%s)",
+            logged, cap / 1048576.0, g_nonDeletingDtorHooked ? "" : "; embedded dtor not hooked: disabled");
+    }
+}
+
+// Proactive upload-pool hint from FRayTracingScene::InstanceUploadBuffer stepped growth.
+// Pre-warms the matching overflow bucket (and the next rung up to 32 MiB once >= 75% of the current bucket)
+// ONLY when streaming upload spares and the non-deleting destructor hook are active and healthy.
 void GpuPoolSpareHintUpload(uint32_t bytes)
 {
-    (void)bytes;
+    if ((!g_installed && !g_testNoThread) || !bytes || !UpStreamEnabled() || g_upStreamRelief.load(std::memory_order_relaxed) ||
+        LoadPeakDrainNow())
+        return;
+    bool wake = false;
+    bool hinted = false;
+    AcquireSRWLockExclusive(&g_lock);
+    if (!g_ending.load(std::memory_order_acquire) && g_upStreamLearned.alloc) {
+        void* const alloc = g_upStreamLearned.alloc;
+        const uint32_t type = g_upStreamLearned.type;
+        const uint32_t defSize = g_upStreamLearned.defSize;
+        const uint32_t maxAlloc = g_upStreamLearned.maxAlloc;
+        const uint32_t want = PoolSizeFor(defSize, maxAlloc, bytes);
+        const uint64_t cap = g_upStreamCap.load(std::memory_order_relaxed);
+        if (want > defSize && want <= (32u << 20) && want <= maxAlloc) {
+            hinted = true;
+            UpStreamQueueLocked(alloc, type, want, UpStreamTargetDepth(want, cap), false, &wake);
+            if (bytes >= (want / 4) * 3 && want <= (16u << 20) && (want * 2) <= maxAlloc && cap >= (64ull << 20) &&
+                UpStreamCountLocked(alloc, type, want * 2) == 0) {
+                UpStreamQueueLocked(alloc, type, want * 2, 1, false, &wake);
+            }
+        } else if (want == defSize && bytes >= (defSize / 4) * 3 && (defSize * 2) <= maxAlloc && (defSize * 2) <= (32u << 20)) {
+            hinted = true;
+            if (UpStreamCountLocked(alloc, type, defSize * 2) == 0)
+                UpStreamQueueLocked(alloc, type, defSize * 2, 1, false, &wake);
+        }
+    }
+    ReleaseSRWLockExclusive(&g_lock);
+    if (hinted) s_upStreamHints.fetch_add(1, std::memory_order_relaxed);
+    if (wake) UpWake();
 }
 
 // Relief-aware throttle query for rt_scene_keep.cpp's stepped InstanceUploadBuffer sizing:
@@ -1312,12 +1802,39 @@ void LogGpuPoolSpareStats()
             static_cast<unsigned long long>(big), static_cast<unsigned long long>(made), madeUs / 1000.0, madeMax / 1000.0, ready,
             g_bytes.load() / 1048576.0, g_cap.load() / 1048576.0, static_cast<unsigned long long>(back), static_cast<unsigned long long>(noRoom));
     }
+    const uint64_t uTaken = s_upStreamTaken.exchange(0), uMade = s_upStreamMade.exchange(0),
+                   uMadeUs = s_upStreamMadeUs.exchange(0), uMadeMax = s_upStreamMadeMaxUs.exchange(0),
+                   uUnder = s_upStreamUnder.exchange(0), uUnderUs = s_upStreamUnderUs.exchange(0),
+                   uUnderMax = s_upStreamUnderMaxUs.exchange(0), uBack = s_upStreamBack.exchange(0),
+                   uHints = s_upStreamHints.exchange(0), uNoRoom = s_upStreamNoRoom.exchange(0);
+    if (uTaken || uMade || uUnder || uBack || uNoRoom) {
+        int uReady = 0;
+        AcquireSRWLockShared(&g_lock);
+        for (const UpStreamSpare& s : g_upStream) uReady += s.state == kReady && !s.cancel;
+        ReleaseSRWLockShared(&g_lock);
+        Log("[poolspare] upload stream: %llu overflow pools taken from a spare (0 ms under lock); %llu made under lock, "
+            "%.1f ms waited (longest %.1f); %llu spares made ahead, %.1f ms on our thread (longest %.1f); %d ready, %.0f MB (cap %.0f MB); "
+            "%llu given back; %llu hints; %llu without room",
+            static_cast<unsigned long long>(uTaken), static_cast<unsigned long long>(uUnder), uUnderUs / 1000.0, uUnderMax / 1000.0,
+            static_cast<unsigned long long>(uMade), uMadeUs / 1000.0, uMadeMax / 1000.0, uReady,
+            g_upStreamBytes.load() / 1048576.0, g_upStreamCap.load() / 1048576.0,
+            static_cast<unsigned long long>(uBack), static_cast<unsigned long long>(uHints), static_cast<unsigned long long>(uNoRoom));
+    }
 }
 
 // ---- self-test ----
 uint32_t GpuPoolSparePoolSizeFor(uint32_t defSize, uint32_t maxAlloc, uint32_t minSize) { return PoolSizeFor(defSize, maxAlloc, minSize); }
-uint64_t GpuPoolSpareUploadBytes() { return 0; }
-uint64_t GpuPoolSpareUploadCap() { return 0; }
+uint64_t GpuPoolSpareUploadBytes() { return g_upStreamBytes.load(std::memory_order_relaxed); }
+uint64_t GpuPoolSpareUploadCap() { return g_upStreamCap.load(std::memory_order_relaxed); }
+bool GpuPoolSpareTestDiscoverNonDeletingDtor(const GameModule& game, uint32_t* nonDelDtor, uint32_t* callSite)
+{
+    Found f;
+    const char* why = "";
+    if (!Discover(game, &f, &why) || !f.nonDelDtor || !f.nonDelDtorCall) return false;
+    if (nonDelDtor) *nonDelDtor = static_cast<uint32_t>(f.nonDelDtor - game.base);
+    if (callSite) *callSite = static_cast<uint32_t>(f.nonDelDtorCall - game.base);
+    return true;
+}
 bool GpuPoolSpareTestDiscover(const GameModule& game, uint32_t* create, uint32_t* slot, uint32_t* poolVtbl, uint32_t* poolInit,
                               uint32_t* tryAlloc, uint32_t* dtor)
 {
@@ -1338,6 +1855,8 @@ void GpuPoolSpareTestSetup(void* orig, const void* vtbl, void* origDtor)
 {
     AcquireSRWLockExclusive(&g_lock);
     for (Spare& s : g_sp) s = {};
+    for (UpStreamSpare& s : g_upStream) s = {};
+    g_upStreamLearned = {};
     g_up = {};
     for (UpSeen& u : g_upSeen) u = {};
     g_upSeenAt = 0;
@@ -1361,6 +1880,15 @@ void GpuPoolSpareTestSetup(void* orig, const void* vtbl, void* origDtor)
     g_testBusyFlag = false;
     ReleaseSRWLockExclusive(&g_lock);
     s_upTaken = 0; s_upUnder = 0; s_upMade = 0; s_upBack = 0; s_upScreenMade = 0;
+    g_upStreamOn = false;
+    g_upStreamRelief = false;
+    g_upStreamCap = 0;
+    g_upStreamBytes = 0;
+    s_upStreamTaken = 0; s_upStreamMade = 0; s_upStreamMadeUs = 0; s_upStreamMadeMaxUs = 0;
+    s_upStreamUnder = 0; s_upStreamUnderUs = 0; s_upStreamUnderMaxUs = 0;
+    s_upStreamBack = 0; s_upStreamHints = 0; s_upStreamNoRoom = 0;
+    g_testOrigNonDelDtor = nullptr;
+    g_testNonDeletingDtor = false;
     g_ending = false;
     g_quietMs = 0;
     g_lastGrowth = 0;
@@ -1382,6 +1910,29 @@ bool GpuPoolSpareTestWork(uint32_t* retryMs)
     return more;
 }
 void* GpuPoolSpareTestDtor(void* allocator, uint32_t flags) { return DtorHook(allocator, flags); }
+void GpuPoolSpareTestNonDeletingDtor(void* allocator) { NonDeletingDtorHook(allocator); }
+void GpuPoolSpareTestSetNonDeletingDtor(void* origNonDelDtor, bool hooked)
+{
+    g_testOrigNonDelDtor = reinterpret_cast<NonDelDtorFn>(origNonDelDtor);
+    g_testNonDeletingDtor = hooked;
+}
+void GpuPoolSpareTestUploadStreamAge(uint64_t ms)
+{
+    AcquireSRWLockExclusive(&g_lock);
+    const uint64_t ticks = ms * (g_qpf / 1000);
+    for (UpStreamSpare& s : g_upStream)
+        if (s.state != kFree) s.touched -= ticks;
+    ReleaseSRWLockExclusive(&g_lock);
+}
+int GpuPoolSpareTestUploadReady(const void* allocator, uint32_t size)
+{
+    int n = 0;
+    AcquireSRWLockShared(&g_lock);
+    for (const UpStreamSpare& s : g_upStream)
+        n += s.state == kReady && !s.cancel && (!allocator || s.alloc == allocator) && (!size || s.size == size);
+    ReleaseSRWLockShared(&g_lock);
+    return n;
+}
 void GpuPoolSpareTestBusy(bool busy)
 {
     bool wake = false;
@@ -1408,7 +1959,8 @@ void GpuPoolSpareTestCounts(uint64_t* taken, uint64_t* made, uint64_t* under, ui
 }
 void GpuPoolSpareTestUploadCounts(uint64_t* taken, uint64_t* made, uint64_t* under, uint64_t* back, uint64_t* hints)
 {
-    *taken = 0; *made = 0; *under = 0; *back = 0; *hints = 0;
+    *taken = s_upStreamTaken.load(); *made = s_upStreamMade.load(); *under = s_upStreamUnder.load();
+    *back = s_upStreamBack.load(); *hints = s_upStreamHints.load();
 }
 int GpuPoolSpareTestReady(const void* allocator)
 {
@@ -1429,18 +1981,25 @@ int GpuPoolSpareTestReadySize(const void* allocator, uint32_t size)
 void GpuPoolSpareTestEnd()
 {
     g_upOn = false;
+    g_upStreamOn = false;
+    g_upStreamCap = 0;
     g_on = false;
     g_cap = 0;
     while (Work(nullptr)) {}
     AcquireSRWLockExclusive(&g_lock);
+    for (UpStreamSpare& s : g_upStream) s = {};
+    g_upStreamLearned = {};
     for (void*& p : g_endRetire) p = nullptr;
     g_endRetireCount = 0;
     g_inFlightCount = 0;
     g_endDestroying = 0;
     g_testBusyFlag = false;
     ReleaseSRWLockExclusive(&g_lock);
+    g_upStreamBytes = 0;
     g_testOrig = nullptr;
     g_testOrigDtor = nullptr;
+    g_testOrigNonDelDtor = nullptr;
+    g_testNonDeletingDtor = false;
     g_ending = false;
     g_quietMs = 0;
     g_testNoThread = false;

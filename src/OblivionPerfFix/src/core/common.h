@@ -939,6 +939,8 @@ struct Config {
     int allocatorTrimHeadroomMB = 2048; // not in the shipped ini: CommandAllocatorTrim trims the copy pool only within this much of the budget (0 = always)
     bool gpuPoolSpareAhead = true;    // GpuPoolSpareAhead: memory/gpu_pool_spare.cpp, one spare D3D12 video-memory pool per growing
                                        // allocator made ahead on our thread (needs GpuPoolKeepMB; start-up install, then live). 0 until the release
+    bool gpuPoolSpareUploadStream = true;  // GpuPoolSpareUploadStream: memory/gpu_pool_spare.cpp, streaming overflow UPLOAD spares (16/32/64 MiB)
+                                           // on BigBlockAllocator (requires embedded non-deleting destructor hook; bounded & relief-aware; live)
     int residencyFreshNew = 1;         // ResidencyFreshNew: memory/residency_fresh.cpp, a newly tracked D3D12 heap / resource counts as
                                        // just used in UE's residency manager (start-up install, then live). 0 until the release
     int gpuPoolSpareQuietMs = 0;       // not in the shipped ini: GpuPoolSpareAhead makes a spare only once no video-memory pool was
@@ -4044,7 +4046,20 @@ void GpuPoolSpareTestUpKeep(int hooked, uint32_t freeing);  // self-test only: U
 void GpuPoolSpareTestUpMaking(bool making);              // self-test only: a pending upload spare as if being made
 void GpuPoolSpareTestUpScreen(int64_t sinceMs, int keepSession);  // self-test only: loading screen up since (ms; 0 none; -1 real); keep 0/1/-1
 uint64_t GpuPoolSpareTestUpScreenMade();                  // self-test only: pools made behind a loading screen
+void SetGpuPoolSpareUploadStream(bool on, int keepBudgetMB, bool relief);  // monitor thread: live switch for streaming overflow UPLOAD spares
+void GpuPoolSpareHintUpload(uint32_t bytes);
+bool GpuPoolSpareUploadThrottled();
+uint32_t GpuPoolSparePoolSizeFor(uint32_t defSize, uint32_t maxAlloc, uint32_t minSize);
+uint64_t GpuPoolSpareUploadBytes();
+uint64_t GpuPoolSpareUploadCap();
+bool GpuPoolSpareTestDiscoverNonDeletingDtor(const GameModule& game, uint32_t* nonDelDtor, uint32_t* callSite);  // self-test only
+void GpuPoolSpareTestNonDeletingDtor(void* allocator);                                                            // self-test only
+void GpuPoolSpareTestSetNonDeletingDtor(void* origNonDelDtor, bool hooked);                                       // self-test only
+void GpuPoolSpareTestUploadStreamAge(uint64_t ms);                                                                // self-test only
+int GpuPoolSpareTestUploadReady(const void* allocator, uint32_t size);                                            // self-test only
+void GpuPoolSpareTestUploadCounts(uint64_t* taken, uint64_t* made, uint64_t* under, uint64_t* back, uint64_t* hints);
 int GpuPoolSpareTestReady(const void* allocator);  // self-test only: ready spares (nullptr = all)
+int GpuPoolSpareTestReadySize(const void* allocator, uint32_t size);  // self-test only: ready spares of size
 void GpuPoolSpareTestEnd();                      // self-test only
 void SetAllocatorTrimCopyFloor(int floor);            // copy pool kept at >= floor outside over-budget mode; 0 = off; live
 void SetImmediateAllocatorLists(int lists);           // part 2, switchable live; 0/1 = off

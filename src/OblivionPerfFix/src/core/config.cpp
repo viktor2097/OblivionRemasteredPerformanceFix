@@ -495,6 +495,7 @@ Config LoadConfig(const wchar_t* iniPath)
     if (c.gpuPoolKeepMB > 4096) c.gpuPoolKeepMB = 4096;
     c.residencyFreshNew = get(L"Fixes", L"ResidencyFreshNew", c.residencyFreshNew) != 0 ? 1 : 0;
     c.gpuPoolSpareAhead = get(L"Fixes", L"GpuPoolSpareAhead", c.gpuPoolSpareAhead ? 1 : 0) != 0;
+    c.gpuPoolSpareUploadStream = get(L"Fixes", L"GpuPoolSpareUploadStream", c.gpuPoolSpareUploadStream ? 1 : 0) != 0;
     c.gpuPoolSpareQuietMs = get(L"Fixes", L"GpuPoolSpareQuietMs", c.gpuPoolSpareQuietMs);
     if (c.gpuPoolSpareQuietMs < 0) c.gpuPoolSpareQuietMs = 0;
     if (c.gpuPoolSpareQuietMs > 2000) c.gpuPoolSpareQuietMs = 2000;

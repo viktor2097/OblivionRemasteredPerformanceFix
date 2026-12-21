@@ -488,7 +488,10 @@ DWORD WINAPI MonitorThread(LPVOID)
         if (g_poolKeepHooked) {  // GpuPoolKeepMB: live; MemoryRelief / VRAM tight = give back
             const int keepNow = GpuPoolKeepBudgetNow(cfg.gpuPoolKeepMB, relief.upload);
             SetGpuPoolKeep(keepNow);
-            if (g_poolSpareHooked) SetGpuPoolSpare(cfg.gpuPoolSpareAhead, keepNow, cfg.gpuPoolSpareQuietMs);  // live, inside the keep's budget
+            if (g_poolSpareHooked) {
+                SetGpuPoolSpare(cfg.gpuPoolSpareAhead, keepNow, cfg.gpuPoolSpareQuietMs);  // live, inside the keep's budget
+                SetGpuPoolSpareUploadStream(cfg.gpuPoolSpareUploadStream, keepNow, relief.upload);  // live, bounded & relief-aware
+            }
         }
         if (g_allocTrimHooked) {
             SetAllocatorTrim(cfg.commandAllocatorTrim, cfg.allocatorTrimWindowSeconds);
@@ -1135,7 +1138,10 @@ void Init(const char* loadedVia, bool proxyOk, LoadStage requested)
     // GpuPoolSpareAhead: CreateNewPool's vtable slot, only if on at start-up and GpuPoolKeepMB is installed (its budget); then live.
     if (cfg.gpuPoolSpareAhead && g_poolKeepHooked) {
         g_poolSpareHooked = OPF_INSTALL("GpuPoolSpareAhead", InstallGpuPoolSpare(beforeGameCode));
-        if (g_poolSpareHooked) SetGpuPoolSpare(true, cfg.gpuPoolKeepMB, cfg.gpuPoolSpareQuietMs);
+        if (g_poolSpareHooked) {
+            SetGpuPoolSpare(true, cfg.gpuPoolKeepMB, cfg.gpuPoolSpareQuietMs);
+            SetGpuPoolSpareUploadStream(cfg.gpuPoolSpareUploadStream, cfg.gpuPoolKeepMB, false);
+        }
     } else if (cfg.gpuPoolSpareAhead) Log("[poolspare] GpuPoolSpareAhead needs GpuPoolKeepMB (its budget): not installed");
     else Log("[poolspare] GpuPoolSpareAhead=0 in OblivionPerfFix.ini (takes a restart to switch on)");
     // LoadPeakDrain / UploadPageScreenRelease: the fast allocator's page release in RHIEndFrame, only if on at start-up (then live)

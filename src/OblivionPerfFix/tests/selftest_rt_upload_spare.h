@@ -23,11 +23,18 @@ uint64_t GpuPoolSpareUploadBytes();
 uint64_t GpuPoolSpareUploadCap();
 int GpuPoolSpareTestReadySize(const void* allocator, uint32_t size);
 void GpuPoolSpareTestUploadCounts(uint64_t* taken, uint64_t* made, uint64_t* under, uint64_t* back, uint64_t* hints);
+void SetGpuPoolSpareUploadStream(bool on, int keepBudgetMB, bool relief);
+bool GpuPoolSpareTestDiscoverNonDeletingDtor(const GameModule& game, uint32_t* nonDelDtor, uint32_t* callSite);
+void GpuPoolSpareTestNonDeletingDtor(void* allocator);
+void GpuPoolSpareTestSetNonDeletingDtor(void* origNonDelDtor, bool hooked);
+void GpuPoolSpareTestUploadStreamAge(uint64_t ms);
+int GpuPoolSpareTestUploadReady(const void* allocator, uint32_t size);
 }  // namespace opf
 
 namespace rt_upload_spare {
 
-static std::atomic<int> g_destroyCalls{0}, g_deleteCalls{0}, g_createCalls{0}, g_live{0}, g_liveBacking{0}, g_allocDtorCalls{0};
+static std::atomic<int> g_destroyCalls{0}, g_deleteCalls{0}, g_createCalls{0}, g_live{0}, g_liveBacking{0}, g_allocDtorCalls{0},
+    g_nonDelDtorCalls{0};
 static std::atomic<bool> g_pauseNextCreate{false};
 static HANDLE g_evEntered = nullptr;
 static HANDLE g_evRelease = nullptr;
@@ -36,6 +43,11 @@ static void* FakeAllocDtor(void* allocator, uint32_t)
 {
     g_allocDtorCalls.fetch_add(1, std::memory_order_acq_rel);
     return allocator;
+}
+
+static void FakeNonDelDtor(void*)
+{
+    g_nonDelDtorCalls.fetch_add(1, std::memory_order_acq_rel);
 }
 
 static void FakeDestroy(void*) { g_destroyCalls.fetch_add(1, std::memory_order_acq_rel); }
@@ -106,6 +118,7 @@ static void ResetCounters()
     g_live.store(0, std::memory_order_relaxed);
     g_liveBacking.store(0, std::memory_order_relaxed);
     g_allocDtorCalls.store(0, std::memory_order_relaxed);
+    g_nonDelDtorCalls.store(0, std::memory_order_relaxed);
     g_pauseNextCreate.store(false, std::memory_order_relaxed);
 }
 
@@ -150,6 +163,12 @@ inline void Run(const opf::GameModule& game)
         uint32_t c = 0, s = 0, v = 0, pi = 0, ta = 0, dt = 0;
         Check(GpuPoolSpareTestDiscover(game, &c, &s, &v, &pi, &ta, &dt) && c == 0x251FAE0 && s == 0x725D268 && dt == 0x25172A0,
               "rtupload PE: FD3D12PoolAllocator::CreateNewPool & DtorHook slots match");
+        uint32_t nd = 0, ndCall = 0;
+        const bool ndOk = GpuPoolSpareTestDiscoverNonDeletingDtor(game, &nd, &ndCall);
+        Check(ndOk && nd == 0x2515230 && ndCall == 0x24EFA87 && game.base[0x24EFA87] == 0xE8 &&
+                  game.base[0x24EFA80] == 0x48 && game.base[0x24EFA81] == 0x8D && game.base[0x24EFA82] == 0x8B &&
+                  game.base[0x24EFA83] == 0xE8,
+              "rtupload PE: ~FD3D12PoolAllocator non-deleting dtor (exe+0x2515230) & unique embedded BigBlockAllocator call (exe+0x24EFA87) match");
         Check(FindRtSceneKeep(), "rtupload PE: FindRtSceneKeep locates InstanceUploadBuffer RHICreateBuffer site");
     }
 
@@ -398,6 +417,193 @@ inline void Run(const opf::GameModule& game)
 
         Check(discardedCleanly && g_live.load() == 0 && g_liveBacking.load() == 0,
               "cap-zero during in-flight make: freshly created pool is discarded cleanly (pools=0, backing=0)");
+    }
+
+    // 9. Streaming overflow UPLOAD spares: requires embedded non-deleting dtor hook; reactive take + depth-2 bursts +
+    //    proactive 16->32 MiB ladder + 64 MiB LRU eviction + hints + precedence with menu spare + relief + idle TTL.
+    ResetCounters();
+    {
+        FakeAlloc bigBlock(8 * M, 64 * M, 2);
+        void* got[24] = {};
+        int n = 0;
+
+        GpuPoolSpareTestSetup(reinterpret_cast<void*>(&FakeCreate), g_vtbl, reinterpret_cast<void*>(&FakeAllocDtor));
+        SetGpuPoolSpare(true, 384, 0);
+
+        // 9a. Safety gate: without embedded non-deleting dtor hooked, upload stream MUST stay disabled.
+        SetGpuPoolSpareUploadStream(true, 384, false);
+        Check(GpuPoolSpareUploadCap() == 0 && GpuPoolSpareUploadBytes() == 0,
+              "up-stream gate: refused when embedded non-deleting dtor is not hooked");
+        got[n++] = GpuPoolSpareTestCall(bigBlock.b, 0, 12 * M, 1);
+        Drain();
+        Check(GpuPoolSpareTestUploadReady(nullptr, 0) == 0 && GpuPoolSpareUploadBytes() == 0,
+              "up-stream gate: zero upload spares made without embedded non-deleting dtor coverage");
+
+        // 9b. Enable embedded non-deleting dtor coverage -> cap = min(384/2, 128) = 128 MiB.
+        GpuPoolSpareTestSetNonDeletingDtor(reinterpret_cast<void*>(&FakeNonDelDtor), true);
+        SetGpuPoolSpareUploadStream(true, 384, false);
+        Check(GpuPoolSpareUploadCap() == 128ull * M && GpuPoolSpareUploadBytes() == 0,
+              "up-stream cap: min(GpuPoolKeepMB/2, 128 MiB) once non-deleting dtor is covered");
+
+        // First 16 MiB miss -> queues 2x 16 MiB + proactive 1x 32 MiB = 64 MiB.
+        got[n++] = GpuPoolSpareTestCall(bigBlock.b, 1, 12 * M, 1);
+        Drain();
+        uint64_t uTaken = 0, uMade = 0, uUnder = 0, uBack = 0, uHints = 0;
+        GpuPoolSpareTestUploadCounts(&uTaken, &uMade, &uUnder, &uBack, &uHints);
+        Check(uUnder == 1 && uTaken == 0 && uMade == 3 &&
+                  GpuPoolSpareTestUploadReady(bigBlock.b, 16 * M) == 2 &&
+                  GpuPoolSpareTestUploadReady(bigBlock.b, 32 * M) == 1 &&
+                  GpuPoolSpareUploadBytes() == 64ull * M && GpuPoolSpareBytes() == 0,
+              "up-stream ladder: first 16 MiB call warms 2x 16 MiB + proactive 1x 32 MiB (64 MiB, separate from DEFAULT bytes)");
+
+        // Back-to-back 16 MiB burst (2 takes without calling Drain in between) + first 32 MiB call: ALL 3 hit 0 creates under lock!
+        const int createsBeforeBurst = g_createCalls.load();
+        got[n++] = GpuPoolSpareTestCall(bigBlock.b, 2, 12 * M, 1);
+        got[n++] = GpuPoolSpareTestCall(bigBlock.b, 3, 14 * M, 1);
+        got[n++] = GpuPoolSpareTestCall(bigBlock.b, 4, 23 * M, 1);
+        GpuPoolSpareTestUploadCounts(&uTaken, &uMade, &uUnder, &uBack, &uHints);
+        Check(g_createCalls.load() == createsBeforeBurst && uTaken == 3 && uUnder == 1 &&
+                  Indexed(got[n - 3], 2, 16 * M) && Indexed(got[n - 2], 3, 16 * M) && Indexed(got[n - 1], 4, 32 * M),
+              "up-stream burst: back-to-back 16 MiB burst + first 32 MiB surge served at 0 creates under lock");
+
+        // Replenishes 2x 16 MiB + 2x 32 MiB = 96 MiB <= 128 MiB cap.
+        Drain();
+        Check(GpuPoolSpareTestUploadReady(bigBlock.b, 16 * M) == 2 &&
+                  GpuPoolSpareTestUploadReady(bigBlock.b, 32 * M) == 2 &&
+                  GpuPoolSpareUploadBytes() == 96ull * M,
+              "up-stream replenish: restores 2x 16 MiB + 2x 32 MiB (96 MiB <= 128 MiB cap)");
+
+        // 9c. 64 MiB surge: first runs under lock, evicts oldest 16 MiB spares so 2x32 + 1x64 = 128 MiB fits cleanly!
+        GpuPoolSpareTestUploadStreamAge(1000);  // make existing 16/32 MiB older
+        got[n++] = GpuPoolSpareTestCall(bigBlock.b, 5, 40 * M, 1);
+        Drain();
+        Check(GpuPoolSpareTestUploadReady(bigBlock.b, 64 * M) == 1 && GpuPoolSpareUploadBytes() <= 128ull * M,
+              "up-stream 64 MiB: reactive 64 MiB spare evicts older spares cleanly within 128 MiB cap");
+        const int createsBefore64 = g_createCalls.load();
+        got[n++] = GpuPoolSpareTestCall(bigBlock.b, 6, 48 * M, 1);
+        Check(g_createCalls.load() == createsBefore64 && Indexed(got[n - 1], 6, 64 * M),
+              "up-stream 64 MiB: second 64 MiB call taken from spare at 0 creates under lock");
+        Drain();
+
+        // 9d. Precedence with g_up (menu spare): menu spare taken FIRST, streaming spare serves second call immediately.
+        SetGpuPoolSpareUploadAhead(true, false, false);
+        GpuPoolSpareTestUpKeep(0, 0);
+        const uint32_t menuBytes = 3840u * 2160u * 4u;  // 32 MiB bucket
+        const int menuReq = GpuPoolSpareUploadAhead(menuBytes);
+        Drain();
+        uint64_t mt0 = 0, mu0 = 0, mm0 = 0, mb0 = 0;
+        GpuPoolSpareTestUpCounts(&mt0, &mu0, &mm0, &mb0);
+        const uint64_t stBeforeMenu = uTaken;
+        GpuPoolSpareTestUploadCounts(&uTaken, &uMade, &uUnder, &uBack, &uHints);
+        const uint64_t st0 = uTaken;
+        const int createsBeforePrec = g_createCalls.load();
+        got[n++] = GpuPoolSpareTestCall(bigBlock.b, 7, menuBytes, 1);  // takes menu spare g_up first
+        got[n++] = GpuPoolSpareTestCall(bigBlock.b, 8, menuBytes, 1);  // takes streaming spare g_upStream second
+        uint64_t mt1 = 0, mu1 = 0, mm1 = 0, mb1 = 0;
+        GpuPoolSpareTestUpCounts(&mt1, &mu1, &mm1, &mb1);
+        GpuPoolSpareTestUploadCounts(&uTaken, &uMade, &uUnder, &uBack, &uHints);
+        (void)stBeforeMenu;
+        Check(menuReq == 0 && g_createCalls.load() == createsBeforePrec && mt1 == mt0 + 1 && uTaken == st0 + 1 &&
+                  GpuPoolSpareUploadState() == 0,
+              "up-stream precedence: menu spare g_up served first, streaming spare serves immediate follow-up at 0 creates");
+        SetGpuPoolSpareUploadAhead(false, false, false);
+        Drain();
+
+        // 9e. Relief / LoadPeakKeepsBack immediately zeroes cap and returns every spare; hints work after recovery.
+        SetGpuPoolSpareUploadStream(true, 384, true);
+        Drain();
+        Check(GpuPoolSpareUploadCap() == 0 && GpuPoolSpareUploadBytes() == 0 &&
+                  GpuPoolSpareTestUploadReady(nullptr, 0) == 0,
+              "up-stream relief: MemoryRelief / LoadPeakKeepsBack immediately returns all upload spares (0 MB)");
+        GpuPoolSpareHintUpload(13 * M);
+        Drain();
+        Check(GpuPoolSpareUploadBytes() == 0, "up-stream relief: hints ignored while under relief");
+
+        // Recover from relief and verify proactive hint warms both 16 MiB and 32 MiB rungs!
+        SetGpuPoolSpareUploadStream(true, 384, false);
+        const uint64_t hintsBefore = uHints;
+        GpuPoolSpareHintUpload(13 * M);  // >= 75% of 16 MiB -> warms 16 MiB + next rung 32 MiB
+        Drain();
+        GpuPoolSpareTestUploadCounts(&uTaken, &uMade, &uUnder, &uBack, &uHints);
+        Check(uHints == hintsBefore + 1 && GpuPoolSpareTestUploadReady(bigBlock.b, 16 * M) == 2 &&
+                  GpuPoolSpareTestUploadReady(bigBlock.b, 32 * M) == 1 && GpuPoolSpareUploadBytes() == 64ull * M,
+              "up-stream hint: InstanceUploadBuffer 13 MiB hint warms 2x 16 MiB + 1x 32 MiB ahead of miss");
+
+        // 9f. 3-minute idle TTL returns unused spares automatically.
+        GpuPoolSpareTestUploadStreamAge(179000);
+        Drain();
+        const int stillWarm = GpuPoolSpareTestUploadReady(bigBlock.b, 0);
+        GpuPoolSpareTestUploadStreamAge(2000);
+        Drain();
+        Check(stillWarm == 3 && GpuPoolSpareTestUploadReady(nullptr, 0) == 0 && GpuPoolSpareUploadBytes() == 0,
+              "up-stream TTL: spares stay warm at 179 s and expire cleanly after 180 s idle");
+
+        GpuPoolSpareTestEnd();
+        for (int i = 0; i < n; ++i)
+            if (got[i]) FakeDelete(got[i], 1);
+        Check(g_live.load() == 0 && g_liveBacking.load() == 0,
+              "up-stream cleanup: zero pools or backing allocations leaked");
+    }
+
+    // 10. Two-thread embedded teardown via NonDeletingDtorHook while OPF-PoolAhead is mid-Orig() on BigBlockAllocator:
+    //     NonDeletingDtorHook waits unconditionally until Orig() returns, retires BOTH ready and in-flight upload spares
+    //     BEFORE invoking OrigNonDelDtor, and subsequent DtorHook calls perform 0 duplicate destroys.
+    ResetCounters();
+    {
+        FakeAlloc bigBlock(8 * M, 64 * M, 2);
+        FakeAlloc defAlloc(32 * M, 32 * M, 1);
+        GpuPoolSpareTestSetup(reinterpret_cast<void*>(&FakeCreate), g_vtbl, reinterpret_cast<void*>(&FakeAllocDtor));
+        GpuPoolSpareTestSetNonDeletingDtor(reinterpret_cast<void*>(&FakeNonDelDtor), true);
+        SetGpuPoolSpare(true, 384, 0);
+        SetGpuPoolSpareUploadStream(true, 384, false);
+
+        void* const p0 = GpuPoolSpareTestCall(bigBlock.b, 0, 12 * M, 1);  // queues 2x 16 + 1x 32 MiB
+        // Make first spare ready synchronously, then pause worker inside second Orig().
+        Check(GpuPoolSpareTestWork(), "up-stream teardown prep: first spare created");
+        const bool oneReadyBefore = (GpuPoolSpareTestUploadReady(bigBlock.b, 16 * M) == 1);
+
+        g_evEntered = CreateEventW(nullptr, TRUE, FALSE, nullptr);
+        g_evRelease = CreateEventW(nullptr, TRUE, FALSE, nullptr);
+        g_pauseNextCreate.store(true, std::memory_order_release);
+
+        std::thread worker([] { while (GpuPoolSpareTestWork()) {} });
+        const bool entered = g_evEntered && WaitForSingleObject(g_evEntered, 5000) == WAIT_OBJECT_0;
+
+        std::atomic<bool> nonDelCalledWhileActive{false};
+        std::thread releaser([&] {
+            Sleep(80);
+            if (g_nonDelDtorCalls.load(std::memory_order_acquire) != 0)
+                nonDelCalledWhileActive.store(true, std::memory_order_release);
+            if (g_evRelease) SetEvent(g_evRelease);
+        });
+
+        const uint64_t t0 = GetTickCount64();
+        if (entered) GpuPoolSpareTestNonDeletingDtor(bigBlock.b);
+        const uint64_t waitedMs = GetTickCount64() - t0;
+
+        if (!entered && g_evRelease) SetEvent(g_evRelease);
+        releaser.join();
+        worker.join();
+        if (g_evEntered) { CloseHandle(g_evEntered); g_evEntered = nullptr; }
+        if (g_evRelease) { CloseHandle(g_evRelease); g_evRelease = nullptr; }
+
+        const int destroyAfterNonDel = g_destroyCalls.load();
+        const bool endingAfterNonDel = GpuPoolSpareTestEnding();
+        const bool noWorkAfterEnd = !GpuPoolSpareTestWork();
+        const int readyAfterNonDel = GpuPoolSpareTestUploadReady(nullptr, 0);
+        const uint64_t bytesAfterNonDel = GpuPoolSpareUploadBytes();
+        void* const rDef = GpuPoolSpareTestDtor(defAlloc.b, 1);
+
+        GpuPoolSpareTestEnd();
+        if (p0) FakeDelete(p0, 1);
+
+        Check(oneReadyBefore && entered && waitedMs >= 60 && !nonDelCalledWhileActive.load() &&
+                  endingAfterNonDel && g_nonDelDtorCalls.load() == 1 && rDef == defAlloc.b &&
+                  destroyAfterNonDel == 2 && g_destroyCalls.load() == 2 &&
+                  readyAfterNonDel == 0 && bytesAfterNonDel == 0 &&
+                  noWorkAfterEnd && g_live.load() == 0 && g_liveBacking.load() == 0,
+              "up-stream non-deleting dtor teardown: waits unconditionally for mid-Orig() upload spare, retires ready+in-flight spares "
+              "before OrigNonDelDtor, 0 duplicate destroys on subsequent DtorHook (pools=0, backing=0)");
     }
 }
 
