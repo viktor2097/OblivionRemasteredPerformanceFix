@@ -1430,7 +1430,7 @@ bool VerifyLumenArenaInvariants(const uint8_t* allocFn, const uint8_t* freeFn, c
     InitArenaSystemInfo();
     if (g_pageSize < 4096 || (g_pageSize & (g_pageSize - 1)) != 0) return false;
     if (g_allocGran < 65536 || (kArenaDefaultReserveBytes % g_allocGran) != 0) return false;
-    if (kArenaDefaultMinBytes <= (kBinned2CacheLimit >> 2)) return false;
+    if constexpr (kArenaDefaultMinBytes <= (kBinned2CacheLimit >> 2)) return false;
 
     const Section& text = Game().text;
     // 1. AllocateImpl entry + >16 MiB bypass + both direct OS alloc call return addresses

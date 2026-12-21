@@ -81,11 +81,10 @@ Measured at **4K (3840×2160) · All Max (Ultra) · Hardware Lumen · DLSS Perfo
 
 ## Install (Two Minutes)
 
-1. Download the latest beta zip from **[Releases](https://github.com/viktor2097/OblivionRemasteredPerformanceFix/releases)**:
-   - **Steam:** `OblivionPerfFix-<version>.zip`
-   - **Xbox / PC Game Pass:** `OblivionPerfFix-<version>-GamePass.zip`
-   - **OBSE64 plugin layout** (if another mod uses `version.dll`): `OblivionPerfFix-<version>-OBSE.zip`
-2. Extract into your `Oblivion Remastered` game folder so `version.dll` and `OblivionPerfFix.ini` land in `OblivionRemastered\Binaries\Win64\` (or `WinGDK\` / `Win64\OBSE\Plugins\`).
+1. Download `OblivionPerfFix-<version>.zip` from **[Releases](https://github.com/viktor2097/OblivionRemasteredPerformanceFix/releases)**.
+2. Extract into your `Oblivion Remastered` game folder so `version.dll` and `OblivionPerfFix.ini` land in `OblivionRemastered\Binaries\Win64\`.
+   - *Xbox / PC Game Pass:* place `version.dll` and `OblivionPerfFix.ini` in `OblivionRemastered\Binaries\WinGDK\`.
+   - *OBSE64 / another `version.dll` mod:* rename `version.dll` to `OblivionPerfFix.dll` and place both files in `OblivionRemastered\Binaries\Win64\OBSE\Plugins\`.
    - *Linux / Steam Deck:* add `WINEDLLOVERRIDES="version=n,b" %command%` to Steam launch options.
 3. Launch the game and verify `OblivionPerfFix.log` is created next to the DLL.
 

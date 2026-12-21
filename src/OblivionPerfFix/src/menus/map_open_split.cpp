@@ -738,11 +738,10 @@ bool Decide(void* sub, const uint64_t* ti, int* why)
     void* const widget = reinterpret_cast<void*>(ti[0]);
     if (!widget) return *why = kWhyNoWidget, false;
 #ifdef OPF_SELFTEST
-    const int testId = g.testIdentity;
-#else
-    constexpr int testId = -1;
+    if (g.testIdentity == 0) return *why = kWhyClass, false;
+    if (g.testIdentity < 0)
 #endif
-    if (testId < 0) {
+    {
         if (!NamesReady()) return *why = kWhyNames, false;
         const uint8_t* const cls = Ptr(widget, kObjClass);
         if (!(NameAt(cls + kObjName) == g.nShell)) return *why = kWhyClass, false;
@@ -755,8 +754,6 @@ bool Decide(void* sub, const uint64_t* ti, int* why)
         r.pagePrint = page ? ClassPrint(Ptr(page, kObjClass)) : 0;
         r.mapPrint = page ? MapPrint(page) : 0;
         if (mode == 1 && !PrintAllowed(r.shellPrint, r.pagePrint, r.mapPrint)) return *why = kWhyPrint, false;
-    } else if (testId == 0) {
-        return *why = kWhyClass, false;
     }
     // lab verify: odd opens split; MapOpenSplitMarginMs=9 = even ones (the session's first open then runs as stock)
     if (mode == 3 && (g.opens % 2) == (g_marginUs.load(std::memory_order_relaxed) == 9000 ? 1u : 0u)) return *why = kWhyAlternate, false;
