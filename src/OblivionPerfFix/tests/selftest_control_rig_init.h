@@ -69,9 +69,6 @@ struct ControlRigInitFastStats {
 #endif
 
 bool ControlRigInitFastDiscover(const GameModule& game, ControlRigInitFastInfo* out, const char** why);
-bool InstallControlRigInitFast(bool beforeGameCode);
-void SetControlRigInitFast(bool enabled);
-void LogControlRigInitFastStats();
 bool ControlRigInitFastInstalled();
 void ControlRigInitFastGetStats(ControlRigInitFastStats* out);
 
@@ -127,11 +124,7 @@ struct FakeRefSkeleton {
     int32_t finalRefBoneInfoMax;                 // +0x2C
 };
 
-struct FakeTArray64 {
-    uint64_t* data;
-    int32_t num;
-    int32_t max;
-};
+using FakeTArray64 = opf_test::FakeTArrayT<uint64_t>;
 
 struct G3MapLog {
     std::vector<std::pair<uint64_t, uint16_t>> entries;

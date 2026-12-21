@@ -483,6 +483,26 @@ static BOOL TestRollbackFreeRelay(void* base)
     return FreeOwnCode(base);
 }
 
+static void SetupNativeDevice(MockDevice& dev, uint32_t idleMs = 5000, bool recordEv = false)
+{
+    PsoFirstBindWarmTestReset(true, idleMs);
+    PsoFirstBindWarmTestSetVerifier(&VerifyNativeOk, &VerifyNativeOk);
+    InitMockDevice(dev, recordEv);
+}
+
+static void EnqueuePso(MockPso& p, MockDevice& dev)
+{
+    InitMockPso(p, &dev);
+    PsoFirstBindWarmTestEnqueue(&p);
+    MockPsoRelease(&p);
+}
+
+template <size_t N>
+static void EnqueuePsos(MockPso (&psos)[N], MockDevice& dev)
+{
+    for (size_t i = 0; i < N; ++i) EnqueuePso(psos[i], dev);
+}
+
 static void Run(const GameModule& game)
 {
     printf("\nPsoFirstBindWarm\n");
@@ -747,10 +767,8 @@ static void Run(const GameModule& game)
 
     // 4. Unit Test 2: Real 4096-slot queue-full overflow drops cleanly without leaking refcounts
     {
-        PsoFirstBindWarmTestReset(true, 5000);
-        PsoFirstBindWarmTestSetVerifier(&VerifyNativeOk, &VerifyNativeOk);
         MockDevice dev;
-        InitMockDevice(dev);
+        SetupNativeDevice(dev);
 
         PsoFirstBindWarmTestSetHold(true);
         constexpr size_t kCap = 4096;
@@ -795,27 +813,17 @@ static void Run(const GameModule& game)
 
     // 5. Unit Test 3: Device change (dev1 -> dev2) releases old list->alloc->dev in reverse order + idle timeout release
     {
-        PsoFirstBindWarmTestReset(true, /*idleReleaseMs=*/80);
-        PsoFirstBindWarmTestSetVerifier(&VerifyNativeOk, &VerifyNativeOk);
         MockDevice dev1, dev2;
-        InitMockDevice(dev1, /*recordEv=*/true);
+        SetupNativeDevice(dev1, /*idleMs=*/80, /*recordEv=*/true);
         InitMockDevice(dev2, /*recordEv=*/true);
 
         MockPso a[4], b[4];
-        for (int i = 0; i < 4; ++i) {
-            InitMockPso(a[i], &dev1);
-            PsoFirstBindWarmTestEnqueue(&a[i]);
-            MockPsoRelease(&a[i]);
-        }
+        EnqueuePsos(a, dev1);
         const bool idle1 = PsoFirstBindWarmTestWaitIdle(5000);
         const bool dev1Active = idle1 && dev1.ref.load() == 2 && dev1.lastAlloc && dev1.lastAlloc->ref.load() == 1 &&
                                 dev1.lastList && dev1.lastList->ref.load() == 1;
 
-        for (int i = 0; i < 4; ++i) {
-            InitMockPso(b[i], &dev2);
-            PsoFirstBindWarmTestEnqueue(&b[i]);
-            MockPsoRelease(&b[i]);
-        }
+        EnqueuePsos(b, dev2);
         const bool idle2 = PsoFirstBindWarmTestWaitIdle(5000);
 
         // Verify dev1 release order: ListRelease0 -> AllocRelease0 -> DevReleaseToTest
@@ -860,27 +868,17 @@ static void Run(const GameModule& game)
 
     // 6. Unit Test 4: Device removed (DXGI_ERROR_DEVICE_REMOVED) fails closed & drains cleanly with 0 leaks
     {
-        PsoFirstBindWarmTestReset(true, 5000);
-        PsoFirstBindWarmTestSetVerifier(&VerifyNativeOk, &VerifyNativeOk);
         MockDevice dev;
-        InitMockDevice(dev);
+        SetupNativeDevice(dev);
 
         MockPso warmFirst[2];
-        for (int i = 0; i < 2; ++i) {
-            InitMockPso(warmFirst[i], &dev);
-            PsoFirstBindWarmTestEnqueue(&warmFirst[i]);
-            MockPsoRelease(&warmFirst[i]);
-        }
+        EnqueuePsos(warmFirst, dev);
         const bool okInit = PsoFirstBindWarmTestWaitIdle(5000);
 
         PsoFirstBindWarmTestSetHold(true);
         dev.removedReason.store(DXGI_ERROR_DEVICE_REMOVED, std::memory_order_release);
         MockPso afterRem[10];
-        for (int i = 0; i < 10; ++i) {
-            InitMockPso(afterRem[i], &dev);
-            PsoFirstBindWarmTestEnqueue(&afterRem[i]);
-            MockPsoRelease(&afterRem[i]);
-        }
+        EnqueuePsos(afterRem, dev);
         PsoFirstBindWarmTestSetHold(false);
         const bool okRem = PsoFirstBindWarmTestWaitIdle(5000);
 
@@ -913,11 +911,7 @@ static void Run(const GameModule& game)
         InitMockDevice(devProxy);
         PsoFirstBindWarmTestSetHold(true);
         MockPso p[5];
-        for (int i = 0; i < 5; ++i) {
-            InitMockPso(p[i], &devProxy);
-            PsoFirstBindWarmTestEnqueue(&p[i]);
-            MockPsoRelease(&p[i]);
-        }
+        EnqueuePsos(p, devProxy);
         PsoFirstBindWarmTestSetHold(false);
         const bool idleA = PsoFirstBindWarmTestWaitIdle(5000);
         PsoFirstBindWarmStats stA{};
@@ -937,11 +931,7 @@ static void Run(const GameModule& game)
         InitMockDevice(devListProxy);
         PsoFirstBindWarmTestSetHold(true);
         MockPso q[3];
-        for (int i = 0; i < 3; ++i) {
-            InitMockPso(q[i], &devListProxy);
-            PsoFirstBindWarmTestEnqueue(&q[i]);
-            MockPsoRelease(&q[i]);
-        }
+        EnqueuePsos(q, devListProxy);
         PsoFirstBindWarmTestSetHold(false);
         const bool idleB = PsoFirstBindWarmTestWaitIdle(5000);
         PsoFirstBindWarmStats stB{};
@@ -963,11 +953,7 @@ static void Run(const GameModule& game)
         InitMockDevice(devAllocDxgi);
         PsoFirstBindWarmTestSetHold(true);
         MockPso qa[3];
-        for (int i = 0; i < 3; ++i) {
-            InitMockPso(qa[i], &devAllocDxgi);
-            PsoFirstBindWarmTestEnqueue(&qa[i]);
-            MockPsoRelease(&qa[i]);
-        }
+        EnqueuePsos(qa, devAllocDxgi);
         PsoFirstBindWarmTestSetHold(false);
         const bool idleC = PsoFirstBindWarmTestWaitIdle(5000);
         PsoFirstBindWarmStats stC{};
@@ -987,11 +973,7 @@ static void Run(const GameModule& game)
         InitMockDevice(devAllocBad);
         PsoFirstBindWarmTestSetHold(true);
         MockPso qb[3];
-        for (int i = 0; i < 3; ++i) {
-            InitMockPso(qb[i], &devAllocBad);
-            PsoFirstBindWarmTestEnqueue(&qb[i]);
-            MockPsoRelease(&qb[i]);
-        }
+        EnqueuePsos(qb, devAllocBad);
         PsoFirstBindWarmTestSetHold(false);
         const bool idleD = PsoFirstBindWarmTestWaitIdle(5000);
         PsoFirstBindWarmStats stD{};
@@ -1010,15 +992,11 @@ static void Run(const GameModule& game)
         MockDevice devSwap;
         InitMockDevice(devSwap);
         MockPso pFirst, pAfterSwap;
-        InitMockPso(pFirst, &devSwap);
-        PsoFirstBindWarmTestEnqueue(&pFirst);
-        MockPsoRelease(&pFirst);
+        EnqueuePso(pFirst, devSwap);
         const bool idleSwap1 = PsoFirstBindWarmTestWaitIdle(5000);
         PsoFirstBindWarmTestSetHold(true);
         if (devSwap.lastAlloc) devSwap.lastAlloc->vtable = g_altAllocVt;
-        InitMockPso(pAfterSwap, &devSwap);
-        PsoFirstBindWarmTestEnqueue(&pAfterSwap);
-        MockPsoRelease(&pAfterSwap);
+        EnqueuePso(pAfterSwap, devSwap);
         PsoFirstBindWarmTestSetHold(false);
         const bool idleSwap2 = PsoFirstBindWarmTestWaitIdle(5000);
         PsoFirstBindWarmStats stSwap{};
@@ -1033,28 +1011,18 @@ static void Run(const GameModule& game)
 
     // 8. Unit Test 6: MemoryRelief pause/drain/resume + Clean shutdown drain + Stats log + Loader-lock exit path
     {
-        PsoFirstBindWarmTestReset(true, 5000);
-        PsoFirstBindWarmTestSetVerifier(&VerifyNativeOk, &VerifyNativeOk);
         MockDevice dev;
-        InitMockDevice(dev);
+        SetupNativeDevice(dev);
 
         // Warm 2 PSOs before relief
         MockPso pre[2];
-        for (int i = 0; i < 2; ++i) {
-            InitMockPso(pre[i], &dev);
-            PsoFirstBindWarmTestEnqueue(&pre[i]);
-            MockPsoRelease(&pre[i]);
-        }
+        EnqueuePsos(pre, dev);
         const bool idlePre = PsoFirstBindWarmTestWaitIdle(5000);
 
         // Trigger MemoryRelief while 8 PSOs are queued -> must drain without warming and release scratch
         PsoFirstBindWarmTestSetHold(true);
         MockPso relQ[8];
-        for (int i = 0; i < 8; ++i) {
-            InitMockPso(relQ[i], &dev);
-            PsoFirstBindWarmTestEnqueue(&relQ[i]);
-            MockPsoRelease(&relQ[i]);
-        }
+        EnqueuePsos(relQ, dev);
         SetPsoFirstBindWarmRelief(true);
         PsoFirstBindWarmTestSetHold(false);
         const bool idleRel = PsoFirstBindWarmTestWaitIdle(5000);
@@ -1069,11 +1037,7 @@ static void Run(const GameModule& game)
         // Clear relief -> warming resumes cleanly
         SetPsoFirstBindWarmRelief(false);
         MockPso postRel[2];
-        for (int i = 0; i < 2; ++i) {
-            InitMockPso(postRel[i], &dev);
-            PsoFirstBindWarmTestEnqueue(&postRel[i]);
-            MockPsoRelease(&postRel[i]);
-        }
+        EnqueuePsos(postRel, dev);
         const bool idlePostRel = PsoFirstBindWarmTestWaitIdle(5000);
 
         PsoFirstBindWarmStats stRel{};
@@ -1087,11 +1051,7 @@ static void Run(const GameModule& game)
         // Clean out-of-DllMain test shutdown while worker is held with 25 PSOs queued -> joins worker, drains all 25, releases scratch
         PsoFirstBindWarmTestSetHold(true);
         MockPso shutQ[25];
-        for (int i = 0; i < 25; ++i) {
-            InitMockPso(shutQ[i], &dev);
-            PsoFirstBindWarmTestEnqueue(&shutQ[i]);
-            MockPsoRelease(&shutQ[i]);
-        }
+        EnqueuePsos(shutQ, dev);
         const bool joinedOk = ShutdownPsoFirstBindWarmForTest(5000);
         PsoFirstBindWarmStats stShut{};
         PsoFirstBindWarmTestGetStats(&stShut);
@@ -1109,21 +1069,15 @@ static void Run(const GameModule& game)
         // Verify BOTH DllMain detach paths (otherThreadsEnded == false AND true) are lock-free, wait-free, and COM-free
         for (int mode = 0; mode < 2; ++mode) {
             const bool otherEnded = (mode == 1);
-            PsoFirstBindWarmTestReset(true, 5000);
-            PsoFirstBindWarmTestSetVerifier(&VerifyNativeOk, &VerifyNativeOk);
             MockDevice dDet;
-            InitMockDevice(dDet);
+            SetupNativeDevice(dDet);
             MockPso warmOne;
-            InitMockPso(warmOne, &dDet);
-            PsoFirstBindWarmTestEnqueue(&warmOne);
-            MockPsoRelease(&warmOne);
+            EnqueuePso(warmOne, dDet);
             const bool wIdle = PsoFirstBindWarmTestWaitIdle(5000);
 
             PsoFirstBindWarmTestSetHold(true);
             MockPso heldPso;
-            InitMockPso(heldPso, &dDet);
-            PsoFirstBindWarmTestEnqueue(&heldPso);
-            MockPsoRelease(&heldPso);
+            EnqueuePso(heldPso, dDet);
 
             const ULONGLONG t0 = GetTickCount64();
             ShutdownPsoFirstBindWarm(otherEnded);
@@ -1156,19 +1110,13 @@ static void Run(const GameModule& game)
     {
         // 9a. SEH inside CreateCommandAllocator (after GetDevice succeeds) -> dev ref returns to baseline (0 worker refs)
         {
-            PsoFirstBindWarmTestReset(true, 5000);
-            PsoFirstBindWarmTestSetVerifier(&VerifyNativeOk, &VerifyNativeOk);
             MockDevice dev;
-            InitMockDevice(dev, /*recordEv=*/true);
+            SetupNativeDevice(dev, 5000, /*recordEv=*/true);
             dev.sehCreateAlloc = true;
 
             PsoFirstBindWarmTestSetHold(true);
             MockPso p[3];
-            for (int i = 0; i < 3; ++i) {
-                InitMockPso(p[i], &dev);
-                PsoFirstBindWarmTestEnqueue(&p[i]);
-                MockPsoRelease(&p[i]);
-            }
+            EnqueuePsos(p, dev);
             PsoFirstBindWarmTestSetHold(false);
             const bool idle = PsoFirstBindWarmTestWaitIdle(5000);
             PsoFirstBindWarmStats st{};
@@ -1182,19 +1130,13 @@ static void Run(const GameModule& game)
 
         // 9b. SEH inside CreateCommandList (after GetDevice + CreateCommandAllocator) -> alloc & dev released in reverse order
         {
-            PsoFirstBindWarmTestReset(true, 5000);
-            PsoFirstBindWarmTestSetVerifier(&VerifyNativeOk, &VerifyNativeOk);
             MockDevice dev;
-            InitMockDevice(dev, /*recordEv=*/true);
+            SetupNativeDevice(dev, 5000, /*recordEv=*/true);
             dev.sehCreateList = true;
 
             PsoFirstBindWarmTestSetHold(true);
             MockPso p[3];
-            for (int i = 0; i < 3; ++i) {
-                InitMockPso(p[i], &dev);
-                PsoFirstBindWarmTestEnqueue(&p[i]);
-                MockPsoRelease(&p[i]);
-            }
+            EnqueuePsos(p, dev);
             PsoFirstBindWarmTestSetHold(false);
             const bool idle = PsoFirstBindWarmTestWaitIdle(5000);
             PsoFirstBindWarmStats st{};
@@ -1212,19 +1154,13 @@ static void Run(const GameModule& game)
 
         // 9c. SEH inside first list->Close -> list, alloc, dev ALL released in reverse order (0 leaks)
         {
-            PsoFirstBindWarmTestReset(true, 5000);
-            PsoFirstBindWarmTestSetVerifier(&VerifyNativeOk, &VerifyNativeOk);
             MockDevice dev;
-            InitMockDevice(dev, /*recordEv=*/true);
+            SetupNativeDevice(dev, 5000, /*recordEv=*/true);
             dev.initListSehFirstClose = true;
 
             PsoFirstBindWarmTestSetHold(true);
             MockPso p[3];
-            for (int i = 0; i < 3; ++i) {
-                InitMockPso(p[i], &dev);
-                PsoFirstBindWarmTestEnqueue(&p[i]);
-                MockPsoRelease(&p[i]);
-            }
+            EnqueuePsos(p, dev);
             PsoFirstBindWarmTestSetHold(false);
             const bool idle = PsoFirstBindWarmTestWaitIdle(5000);
             PsoFirstBindWarmStats st{};
@@ -1243,25 +1179,17 @@ static void Run(const GameModule& game)
 
         // 9d. SEH inside list->SetPipelineState -> pso, list, alloc, dev ALL released cleanly and warming stops permanently
         {
-            PsoFirstBindWarmTestReset(true, 5000);
-            PsoFirstBindWarmTestSetVerifier(&VerifyNativeOk, &VerifyNativeOk);
             MockDevice dev;
-            InitMockDevice(dev, /*recordEv=*/true);
+            SetupNativeDevice(dev, 5000, /*recordEv=*/true);
 
             MockPso okPso;
-            InitMockPso(okPso, &dev);
-            PsoFirstBindWarmTestEnqueue(&okPso);
-            MockPsoRelease(&okPso);
+            EnqueuePso(okPso, dev);
             const bool idle1 = PsoFirstBindWarmTestWaitIdle(5000);
 
             PsoFirstBindWarmTestSetHold(true);
             if (dev.lastList) dev.lastList->sehSetPso = true;
             MockPso faultBurst[4];
-            for (int i = 0; i < 4; ++i) {
-                InitMockPso(faultBurst[i], &dev);
-                PsoFirstBindWarmTestEnqueue(&faultBurst[i]);
-                MockPsoRelease(&faultBurst[i]);
-            }
+            EnqueuePsos(faultBurst, dev);
             PsoFirstBindWarmTestSetHold(false);
             const bool idle2 = PsoFirstBindWarmTestWaitIdle(5000);
 
@@ -1289,15 +1217,11 @@ static void Run(const GameModule& game)
 
         // 9e. SEH inside list->Release -> detached so list->Release called ONLY once, yet alloc AND dev STILL release cleanly
         {
-            PsoFirstBindWarmTestReset(true, 5000);
-            PsoFirstBindWarmTestSetVerifier(&VerifyNativeOk, &VerifyNativeOk);
             MockDevice dev;
-            InitMockDevice(dev, /*recordEv=*/true);
+            SetupNativeDevice(dev, 5000, /*recordEv=*/true);
 
             MockPso p0;
-            InitMockPso(p0, &dev);
-            PsoFirstBindWarmTestEnqueue(&p0);
-            MockPsoRelease(&p0);
+            EnqueuePso(p0, dev);
             const bool idle1 = PsoFirstBindWarmTestWaitIdle(5000);
 
             // Arm BOTH SetPipelineState SEH AND list->Release SEH (compound fault)
@@ -1307,9 +1231,7 @@ static void Run(const GameModule& game)
                 dev.lastList->sehRelease = true;
             }
             MockPso p1;
-            InitMockPso(p1, &dev);
-            PsoFirstBindWarmTestEnqueue(&p1);
-            MockPsoRelease(&p1);
+            EnqueuePso(p1, dev);
             PsoFirstBindWarmTestSetHold(false);
             const bool idle2 = PsoFirstBindWarmTestWaitIdle(5000);
             const bool joined = ShutdownPsoFirstBindWarmForTest(5000);
@@ -1326,23 +1248,17 @@ static void Run(const GameModule& game)
 
         // 9f. SEH inside alloc->Release -> list released first, alloc->Release called ONLY once, yet dev STILL releases cleanly
         {
-            PsoFirstBindWarmTestReset(true, 5000);
-            PsoFirstBindWarmTestSetVerifier(&VerifyNativeOk, &VerifyNativeOk);
             MockDevice dev;
-            InitMockDevice(dev, /*recordEv=*/true);
+            SetupNativeDevice(dev, 5000, /*recordEv=*/true);
 
             MockPso p0;
-            InitMockPso(p0, &dev);
-            PsoFirstBindWarmTestEnqueue(&p0);
-            MockPsoRelease(&p0);
+            EnqueuePso(p0, dev);
             const bool idle1 = PsoFirstBindWarmTestWaitIdle(5000);
 
             // Trigger ReleaseScratch deterministically via relief drain while alloc->Release raises SEH
             PsoFirstBindWarmTestSetHold(true);
             MockPso p1;
-            InitMockPso(p1, &dev);
-            PsoFirstBindWarmTestEnqueue(&p1);
-            MockPsoRelease(&p1);
+            EnqueuePso(p1, dev);
             if (dev.lastAlloc) dev.lastAlloc->sehRelease = true;
             SetPsoFirstBindWarmRelief(true);
             PsoFirstBindWarmTestSetHold(false);
@@ -1366,16 +1282,12 @@ static void Run(const GameModule& game)
             bool sub1Ok = false;
             bool sub2Ok = false;
             for (int sub = 0; sub < 2; ++sub) {
-                PsoFirstBindWarmTestReset(true, 5000);
-                PsoFirstBindWarmTestSetVerifier(&VerifyNativeOk, &VerifyNativeOk);
                 MockDevice dev;
-                InitMockDevice(dev, /*recordEv=*/true);
+                SetupNativeDevice(dev, 5000, /*recordEv=*/true);
 
                 // Warm p0 to populate cached scratch (s->dev == &dev, s->alloc, s->list).
                 MockPso p0;
-                InitMockPso(p0, &dev);
-                PsoFirstBindWarmTestEnqueue(&p0);
-                MockPsoRelease(&p0);
+                EnqueuePso(p0, dev);
                 const bool idle1 = PsoFirstBindWarmTestWaitIdle(5000);
                 const bool preOk = idle1 && dev.ref.load() == 2 && dev.releaseCalls.load() == 0 &&
                                    dev.lastList && dev.lastList->ref.load() == 1 &&
@@ -1387,11 +1299,7 @@ static void Run(const GameModule& game)
                 else dev.sehAllReleases.store(true, std::memory_order_release);
 
                 MockPso q[3];
-                for (int i = 0; i < 3; ++i) {
-                    InitMockPso(q[i], &dev);
-                    PsoFirstBindWarmTestEnqueue(&q[i]);
-                    MockPsoRelease(&q[i]);
-                }
+                EnqueuePsos(q, dev);
                 PsoFirstBindWarmTestSetHold(false);
                 const bool idle2 = PsoFirstBindWarmTestWaitIdle(5000);
 
@@ -1430,15 +1338,11 @@ static void Run(const GameModule& game)
     {
         // 10a. SetThreadPriority failure is checked, counted, and logged without breaking warming
         {
-            PsoFirstBindWarmTestReset(true, 5000);
-            PsoFirstBindWarmTestSetVerifier(&VerifyNativeOk, &VerifyNativeOk);
-            PsoFirstBindWarmTestSetPriorityFn(&FailSetThreadPriority);
             MockDevice dev;
-            InitMockDevice(dev);
+            SetupNativeDevice(dev);
+            PsoFirstBindWarmTestSetPriorityFn(&FailSetThreadPriority);
             MockPso p;
-            InitMockPso(p, &dev);
-            PsoFirstBindWarmTestEnqueue(&p);
-            MockPsoRelease(&p);
+            EnqueuePso(p, dev);
             const bool idle = PsoFirstBindWarmTestWaitIdle(5000);
             const uint64_t priFails = PsoFirstBindWarmTestPriorityFailures();
             Check(idle && priFails == 1 && p.ref.load() == 0 && p.binds.load() == 1 &&
@@ -1448,10 +1352,8 @@ static void Run(const GameModule& game)
 
         // 10b. Initially unnamed producer threads are reassessed once named (RenderThread / RHIThread rejected, PSOPrecompilePool kept)
         {
-            PsoFirstBindWarmTestReset(true, 5000);
-            PsoFirstBindWarmTestSetVerifier(&VerifyNativeOk, &VerifyNativeOk);
             MockDevice dev;
-            InitMockDevice(dev);
+            SetupNativeDevice(dev);
 
             MockPso a1, a2, b1, b2, c1, c2;
             InitMockPso(a1, &dev); InitMockPso(a2, &dev);

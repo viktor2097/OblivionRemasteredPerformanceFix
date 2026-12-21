@@ -92,11 +92,11 @@ void* MenuPrebuildTakeFn();                                 // menu_prebuild.cpp
 
 namespace {
 
-constexpr size_t kObjIndex = 0x0C, kObjClass = ue::kObjClass, kObjName = ue::kObjName, kObjOuter = ue::kObjOuter;
+constexpr size_t kObjIndex = ue::kObjInternalIndex, kObjClass = ue::kObjClass, kObjName = ue::kObjName, kObjOuter = ue::kObjOuter;
 constexpr size_t kStructSuper = ue::kStructSuper, kFieldNext = ue::kFFieldNext, kFieldName = ue::kFFieldName,
                  kStructProps = ue::kStructChildProperties, kPropOffset = ue::kPropOffset;
 constexpr size_t kItemFlags = menu_ue::kItemFlags;
-constexpr int32_t kItemRootSet = 1 << 30;      // EInternalObjectFlags::RootSet (UE 5.3 ObjectMacros.h)
+constexpr int32_t kItemRootSet = menu_ue::kItemRootSet;  // EInternalObjectFlags::RootSet (UE 5.3 ObjectMacros.h)
 constexpr int32_t kItemGarbage = 1 << 21;      // EInternalObjectFlags::Garbage (UE 5.3)
 constexpr int32_t kItemUnreachable = 1 << 28;  // EInternalObjectFlags::Unreachable (UE 5.3)
 constexpr int kAfterFrames = 30;               // as MenuLoadPreload / MenuPrebuildLoad: from the loading screen's 30th frame
@@ -493,8 +493,10 @@ void DropAll(uint64_t* counter, const char* why)
 // UField::Next 0x28), ChildProperties 0x50 (FField list), PropertiesSize 0x58, Script 0x60 (TArray<uint8>); FField
 // ClassPrivate 0x08, Next 0x18, NamePrivate 0x20; FProperty ArrayDim 0x30, ElementSize 0x34, PropertyFlags 0x38, Offset 0x44;
 // FFieldClass CastFlags 0x10. The same offsets the other reflection walks of this DLL use (menu_prebuild.cpp, map_spread.cpp).
-constexpr size_t kStructChildren = 0x48, kFieldNextObj = 0x28, kStructSize = 0x58, kStructScript = 0x60;
-constexpr size_t kFieldClass = 0x08, kPropArrayDim = 0x30, kPropElemSize = 0x34, kPropFlags = 0x38, kFieldClassCast = 0x10;
+constexpr size_t kStructChildren = ue::kStructChildren, kFieldNextObj = ue::kUFieldNext, kStructSize = ue::kStructPropertiesSize,
+                 kStructScript = ue::kStructScript;
+constexpr size_t kFieldClass = ue::kFFieldClass, kPropArrayDim = ue::kPropArrayDim, kPropElemSize = ue::kPropElementSize,
+                 kPropFlags = ue::kPropFlags, kFieldClassCast = 0x10;
 
 uint64_t Mix(uint64_t h, uint64_t v)
 {
@@ -918,14 +920,13 @@ void RebuiltThunk(void* w)
 // discovery on the (mapped) exe; nullptr or why not
 const char* Discover(const GameModule& game, uint8_t** tail, int* sync, int* rebuilt, int* release, int* wobj)
 {
-    const auto t = FindAll(game.text, ParsePattern(kTailBytes));
-    if (t.size() != 1) return "UWidget::TakeWidget_Private's tail";
-    const auto r = FindAll(game.text, ParsePattern(kResetBytes));
-    if (r.size() != 1) return "SObjectWidget::ResetWidget";
-    int32_t sy, rb, de, rl, w1, w2, w3;
-    memcpy(&sy, t[0] + kSite1 + 2, 4), memcpy(&rb, t[0] + kSite2 + 2, 4);
-    memcpy(&de, r[0] + 12, 4), memcpy(&rl, r[0] + 30, 4);
-    memcpy(&w1, r[0] + 3, 4), memcpy(&w2, r[0] + 19, 4), memcpy(&w3, r[0] + 37, 4);
+    uint8_t* const t = pat::FindUnique(game.text, kTailBytes);
+    if (!t) return "UWidget::TakeWidget_Private's tail";
+    const uint8_t* const r = pat::FindUnique(game.text, kResetBytes);
+    if (!r) return "SObjectWidget::ResetWidget";
+    const int32_t sy = util::ReadUnaligned<int32_t>(t + kSite1 + 2), rb = util::ReadUnaligned<int32_t>(t + kSite2 + 2);
+    const int32_t de = util::ReadUnaligned<int32_t>(r + 12), rl = util::ReadUnaligned<int32_t>(r + 30);
+    const int32_t w1 = util::ReadUnaligned<int32_t>(r + 3), w2 = util::ReadUnaligned<int32_t>(r + 19), w3 = util::ReadUnaligned<int32_t>(r + 37);
     if (w1 != w2 || w1 != w3 || w1 < 0x100 || w1 > 0x800 || (w1 & 7)) return "SObjectWidget::WidgetObject's offset";
     for (const int32_t v : {sy, rb, de, rl})
         if (v < 0x100 || v > 0x800 || (v & 7)) return "a widget vtable slot";
@@ -933,10 +934,10 @@ const char* Discover(const GameModule& game, uint8_t** tail, int* sync, int* reb
     // RebuildWidget is declared right before OnWidgetRebuilt (UE 5.3 Widget.h): its call earlier in the same function
     const int32_t build = rb - 8;
     bool sawBuild = false;
-    for (const uint8_t* q = t[0] - 0x600; q < t[0] && !sawBuild; ++q)
+    for (const uint8_t* q = t - 0x600; q < t && !sawBuild; ++q)
         sawBuild = q[0] == 0xFF && q[1] == 0x90 && memcmp(q + 2, &build, 4) == 0;
     if (!sawBuild) return "UWidget::RebuildWidget's slot";
-    *tail = t[0], *sync = sy, *rebuilt = rb, *release = rl, *wobj = w1;
+    *tail = t, *sync = sy, *rebuilt = rb, *release = rl, *wobj = w1;
     return nullptr;
 }
 // UWidget::MyWidget: declared right before MyGCWidget (UE 5.3 Widget.h 1166-1169); UWidget::GetCachedWidget reads both
@@ -945,14 +946,11 @@ constexpr char kGetCachedBytes[] =
     "40 53 48 83 EC 20 48 83 B9 ?? ?? 00 00 00 48 8B DA 4C 8B C9 0F 84 ?? ?? ?? ?? 48 8B 81 ?? ?? 00 00 48 85 C0 0F 84";
 int MyWidgetOff(const GameModule& game, int gc)
 {
-    const auto c = FindAll(game.text, ParsePattern(kGetCachedBytes));
-    if (c.size() != 1 || gc < 0x40) return -1;
-    int32_t a = 0;
-    memcpy(&a, c[0] + 9, 4);
-    if (a != gc) return -1;
+    const uint8_t* const c = pat::FindUnique(game.text, kGetCachedBytes);
+    if (!c || gc < 0x40 || util::ReadUnaligned<int32_t>(c + 9) != gc) return -1;
     const int32_t m0 = gc - 0x10, m1 = gc - 8;
     bool s0 = false, s1 = false;
-    for (const uint8_t* q = c[0] + 40; q < c[0] + 0x150; ++q) {  // the MyWidget path follows the MyGCWidget one (~+0xE4)
+    for (const uint8_t* q = c + 40; q < c + 0x150; ++q) {  // the MyWidget path follows the MyGCWidget one (~+0xE4)
         s0 = s0 || memcmp(q, &m0, 4) == 0;
         s1 = s1 || memcmp(q, &m1, 4) == 0;
     }
@@ -1158,14 +1156,7 @@ void Unpin(Root& r)
 {
     uint8_t* const c = r.ctrl;
     r.obj = nullptr, r.ctrl = nullptr;
-    if (!c) return;
-    using CtrlFn = void (*)(uint8_t*);
-    using CtrlDelFn = void (*)(uint8_t*, uint32_t);
-    if (_InterlockedDecrement(reinterpret_cast<volatile long*>(c + 8)) == 0) {
-        void** const vt = *reinterpret_cast<void***>(c);
-        reinterpret_cast<CtrlFn>(vt[0])(c);
-        if (_InterlockedDecrement(reinterpret_cast<volatile long*>(c + 12)) == 0) reinterpret_cast<CtrlDelFn>(vt[1])(c, 1);
-    }
+    menu_ue::ReleaseSharedCtrl(c);
 }
 void Stop(const char* why)
 {
@@ -1520,12 +1511,7 @@ bool VtInExe(uint64_t vt)
 }
 bool ReadBytes(const uint8_t* p, uint8_t* out, int n)
 {
-    __try {
-        memcpy(out, p, static_cast<size_t>(n));
-        return true;
-    } __except (EXCEPTION_EXECUTE_HANDLER) {
-        return false;
-    }
+    return n >= 0 && util::SafeCopyRead(out, p, static_cast<size_t>(n));
 }
 // size: the component's object size (its class's PropertiesSize); false = cannot be compared
 bool SnapComp(uint8_t* comp, int size, CompSnap& s)
@@ -2576,7 +2562,7 @@ void* CreateHook(void* outer, void* cls, uint64_t name, void* world, void* lp)
 // Everything else is as for any spare: the world, the input component and the input type are those of the moment it is made, and the
 // hand-out compares all arguments with the game's own call. Only behind loading screens of a loaded game (MapMarkerGameUp), in
 // the 8 ms steps' order of MenuPageAheadFrameEnd. Not opened for kFirstKeepUs: let go (made again at the next loading screen or in an open menu).
-constexpr size_t kPropClass = 0x70;  // FObjectProperty::PropertyClass (the first member after FProperty's 0x70 bytes, UE 5.3)
+constexpr size_t kPropClass = ue::kObjPropClass;  // FObjectProperty::PropertyClass (the first member after FProperty's 0x70 bytes, UE 5.3)
 constexpr uint64_t kFirstKeepUs = 30ull * 60 * 1000000;
 NameId g_nPageProp[kKinds], g_nGameInst, g_nLocalPlayers;  // the menu's page properties (kKinds order), UGameInstance, its LocalPlayers
 Weak RefOrTest(void* o) { return g_testOn ? Weak{o, 0, 0} : WeakOf(o); }
@@ -2786,9 +2772,9 @@ bool BuildSlot(uint8_t* fn, size_t n, void* hook, uint8_t* slot)
 // discovery on the (mapped) exe: CreateInstanceInternal by its prologue (exactly one match); nullptr or why not
 const char* MenuPageAheadDiscover(const GameModule& game, uint8_t** create)
 {
-    const auto c = FindAll(game.text, ParsePattern(kCreateInternal));
-    if (c.size() != 1) return "UUserWidget::CreateInstanceInternal";
-    *create = c[0];
+    uint8_t* const c = pat::FindUnique(game.text, kCreateInternal);
+    if (!c) return "UUserWidget::CreateInstanceInternal";
+    *create = c;
     return nullptr;
 }
 

@@ -144,13 +144,13 @@ constexpr char kCtrlCopyPat[] =
 constexpr size_t kNodeRig = 0x238;            // FAnimNode_ControlRig::ControlRig
 constexpr size_t kRigHier = 0x398;            // UControlRig::DynamicHierarchy
 constexpr size_t kRigNeedsInit = 0x2F8;       // URigVMHost::bRequiresInitExecution
-constexpr size_t kObjIndex = 0x0C;            // UObjectBase::InternalIndex
-constexpr size_t kObjClass = 0x10;            // UObjectBase::ClassPrivate
-constexpr size_t kArrayChunks = 0x10;         // FUObjectArray::ObjObjects.Objects
-constexpr size_t kArrayNum = 0x24;            // FUObjectArray::ObjObjects.NumElements
-constexpr size_t kItemSize = 24;              // sizeof(FUObjectItem)
-constexpr size_t kItemFlags = 8;              // FUObjectItem::Flags
-constexpr int32_t kItemRootSet = 1 << 30;     // EInternalObjectFlags::RootSet
+constexpr size_t kObjIndex = ue::kObjInternalIndex;     // UObjectBase::InternalIndex
+constexpr size_t kObjClass = ue::kObjClass;             // UObjectBase::ClassPrivate
+constexpr size_t kArrayChunks = npc::kArrayChunks;      // FUObjectArray::ObjObjects.Objects
+constexpr size_t kArrayNum = npc::kArrayNum;            // FUObjectArray::ObjObjects.NumElements
+constexpr size_t kItemSize = npc::kItemSize;            // sizeof(FUObjectItem)
+constexpr size_t kItemFlags = npc::kItemFlags;          // FUObjectItem::Flags
+constexpr int32_t kItemRootSet = npc::kItemRootSet;     // EInternalObjectFlags::RootSet
 constexpr size_t kHierListeners = 0x28;       // ModifiedEvent invocation list (num +0x30, entries 0x10 with the instance first)
 constexpr size_t kHierDynNum = 0x48;          // ModifiedEventDynamic num
 constexpr size_t kHierTopo = 0x68;            // TopologyVersion u16, MetadataVersion u16 at +0x6A
@@ -780,17 +780,12 @@ bool SerializeHierarchyState(const uint8_t* hier, std::vector<uint8_t>& buf, siz
 // Leaf SEH helper (no C++ destructors in frame): clears EInternalObjectFlags::RootSet in GUObjectArray for obj.
 bool UnrootHierarchyRaw(uint8_t* objArray, uint8_t* obj) noexcept
 {
-    if (!objArray || !obj) return false;
+    int32_t idx = -1;
+    if (!objArray || !obj || !util::SafeReadAt(obj, static_cast<ptrdiff_t>(kObjIndex), idx)) return false;
+    uint8_t* const item = npc::ObjItem(objArray, idx);
+    uint8_t* slotObj = nullptr;
+    if (!item || !util::SafeReadAt(item, 0, slotObj) || slotObj != obj) return false;
     __try {
-        const int32_t idx = *reinterpret_cast<const int32_t*>(obj + kObjIndex);
-        const int32_t num = *reinterpret_cast<const int32_t*>(objArray + kArrayNum);
-        if (idx < 0 || idx >= num) return false;
-        uint8_t* const* const chunks = *reinterpret_cast<uint8_t* const* const*>(objArray + kArrayChunks);
-        if (!chunks) return false;
-        uint8_t* const chunk = chunks[idx >> 16];
-        if (!chunk) return false;
-        uint8_t* const item = chunk + static_cast<size_t>(idx & 0xFFFF) * kItemSize;
-        if (*reinterpret_cast<uint8_t* const*>(item) != obj) return false;
         _InterlockedAnd(reinterpret_cast<volatile long*>(item + kItemFlags), ~kItemRootSet);
         return true;
     } __except (EXCEPTION_EXECUTE_HANDLER) {
@@ -1178,37 +1173,26 @@ uint8_t* Detour(uint8_t* site, size_t prologue, void* hook, const char* what,
         return nullptr;
     }
     const auto freeFn = ops.freeCode ? ops.freeCode : &FreeOwnCode;
-    const int64_t rel = region - (site + 5);
-    if (rel != static_cast<int32_t>(rel)) {
+    if (!util::FitsRel32(site + 5, region)) {
         (void)freeFn(region);
         Log("[rigtmpl] %s: out of reach", what);
         return nullptr;
     }
-    const uint8_t jmpAbs[6] = {0xFF, 0x25, 0, 0, 0, 0};
-    memcpy(region, jmpAbs, sizeof jmpAbs);
-    memcpy(region + sizeof jmpAbs, &hook, sizeof hook);
+    x64::Emitter(region, 16).jmpAbs(hook);
     uint8_t* const tramp = region + 16;
+    x64::Emitter te(tramp, regionSize - 16);
     if (site[0] == 0xE9) {  // already detoured by another module: chain to it
-        uint8_t* const target = RipTarget(site, 1, 5);
-        memcpy(tramp, jmpAbs, sizeof jmpAbs);
-        memcpy(tramp + sizeof jmpAbs, &target, sizeof target);
+        te.jmpAbs(pat::FollowRelJmp(site));
     } else if (needUnwind) {
         // Use `mov r11, back; jmp r11` instead of `jmp [rip+0]`: Windows RtlVirtualUnwind treats FF 25 as a tail-call
         // epilogue and would skip the moved prologue's unwind codes if interrupted at that instruction. r11 is volatile
         // and dead at function entry.
-        memcpy(tramp, site, prologue);
-        uint8_t* const back = site + prologue;
-        tramp[prologue + 0] = 0x49;
-        tramp[prologue + 1] = 0xBB;
-        memcpy(tramp + prologue + 2, &back, sizeof back);
-        tramp[prologue + 10] = 0x41;
-        tramp[prologue + 11] = 0xFF;
-        tramp[prologue + 12] = 0xE3;
+        te.bytes(site, prologue)
+            .bytes({0x49, 0xBB})
+            .u64(reinterpret_cast<uintptr_t>(site + prologue))
+            .bytes({0x41, 0xFF, 0xE3});
     } else {
-        memcpy(tramp, site, prologue);
-        memcpy(tramp + prologue, jmpAbs, sizeof jmpAbs);
-        uint8_t* const back = site + prologue;
-        memcpy(tramp + prologue + sizeof jmpAbs, &back, sizeof back);
+        te.bytes(site, prologue).jmpAbs(site + prologue);
     }
     PRUNTIME_FUNCTION rf = nullptr;
     if (needUnwind) {
@@ -1286,10 +1270,7 @@ bool Inside(const uint8_t* at, const uint8_t* fn, size_t len) { return at && fn 
 Sites Discover(const GameModule& game)
 {
     Sites s;
-    auto one = [&](const char* pat) -> uint8_t* {
-        const auto v = FindAll(game.text, ParsePattern(pat));
-        return v.size() == 1 ? v[0] : nullptr;
-    };
+    auto one = [&](const char* pat) -> uint8_t* { return pat::FindUnique(game.text, pat); };
     uint8_t* const cb = one(kAltarCbPat);
     uint8_t* const cs = one(kCopySitePat);
     uint8_t* const no = one(kNewObjPat);
@@ -1570,15 +1551,9 @@ bool InstallRigImportTemplate(bool beforeGameCode)
     g_origCb = reinterpret_cast<CacheBonesFn>(cbTramp);
     g_origImport = reinterpret_cast<ImportFn>(imTramp);
     const bool chained = s.import[0] == 0xE9;
-    uint8_t impJmp[5] = {0xE9}, cbJmp[5] = {0xE9};
-    const int32_t impRel = static_cast<int32_t>((imTramp - 16) - (s.import + 5));
-    const int32_t cbRel = static_cast<int32_t>((cbTramp - 16) - (s.cb + 5));
-    memcpy(impJmp + 1, &impRel, 4);
-    memcpy(cbJmp + 1, &cbRel, 4);
-    const rollback::PatchSite patchSites[2] = {
-        rollback::PatchSite::MakeCode(s.import, impJmp, sizeof impJmp),
-        rollback::PatchSite::MakeCode(s.cb, cbJmp, sizeof cbJmp),
-    };
+    rollback::PatchSite patchSites[2]{};
+    (void)npc::MakeRel5Patch(s.import, 0xE9, imTramp - 16, &patchSites[0]);
+    (void)npc::MakeRel5Patch(s.cb, 0xE9, cbTramp - 16, &patchSites[1]);
     const rollback::RollbackOutcome ro =
         rollback::ApplyPatchTransaction(patchSites, imTramp - 16, imUnwind, /*liveExposed=*/false, "rigtmpl",
                                         rollback::RollbackOps{}, cbTramp - 16);

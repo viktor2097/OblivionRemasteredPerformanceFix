@@ -78,7 +78,7 @@ static void Run(const GameModule& game)
     Check(InstallArmsAfterSwimFix(true), "ArmsAfterSwimFix: a second install finds it in place");
 
     // ---- the stubs on fakes ----
-    uint8_t* const buf = static_cast<uint8_t*>(VirtualAlloc(nullptr, 0x2000, MEM_RESERVE | MEM_COMMIT, PAGE_EXECUTE_READWRITE));
+    opf_test::ExecPage buf(0x2000);
     if (!buf) {
         Check(false, "ArmsAfterSwimFix: test buffer");
         return;
@@ -96,10 +96,10 @@ static void Run(const GameModule& game)
     BuildTrampoline(buf + 0x200, tdown, &back2, &normal2, &setter2);
     Check(ArmsAfterSwimBuildStub(tstub, data, back, normal, setter, 0x9F4, 0x288, 0x294) == 186, "ArmsAfterSwimFix: the blend stub is 186 bytes");
     Check(ArmsAfterSwimBuildDownStub(tdown, data, back2, 0x9F4) == 38, "ArmsAfterSwimFix: the down stub is 38 bytes");
-    FlushInstructionCache(GetCurrentProcess(), buf, 0x2000);
+    buf.flush();
     using RunFn = int (*)(void* pc, void* settings, double p, double root);
-    const RunFn run = reinterpret_cast<RunFn>(buf);
-    const RunFn runDown = reinterpret_cast<RunFn>(buf + 0x200);
+    const RunFn run = buf.as<RunFn>();
+    const RunFn runDown = buf.as<RunFn>(0x200);
     alignas(16) static uint8_t pc[0x1000], settings[0x400];
     memset(pc, 0, sizeof pc);
     memset(settings, 0, sizeof settings);
@@ -142,7 +142,6 @@ static void Run(const GameModule& game)
     pc[0x9F4] = 1;
     Check(runDown(pc, settings, -10.0, 0.0) == 1 && pc[0x9F4] == 1, "ArmsAfterSwimFix off: looking down leaves the flag (the game)");
     Check(u64(16) == e0 && u64(24) == f0 && u64(40) == d0, "ArmsAfterSwimFix off: nothing counted");
-    VirtualFree(buf, 0, MEM_RELEASE);
 }
 
 }  // namespace aswim

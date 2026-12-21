@@ -18,101 +18,11 @@
 
 namespace load_fast_hardening_test {
 
-struct AtomicMock {
-    bool protectMemResult = true;
-    int protectFailOnCall = 0;
-    bool flushCacheResult = true;
-    int flushFailOnCall = 0;
-    bool codeSiteProtectResult = true;
-    bool freeCodeResult = true;
-    bool simulateLostCas = false;
-    LONG64 winnerWord = 0;
-    bool overwriteAfterCas = false;
-    LONG64 postCasWinnerWord = 0;
-
-    int protectCalls = 0;
-    int flushCalls = 0;
-    int writeCodeCalls = 0;
-    int freeCalls = 0;
-    int casCalls = 0;
-    int tornCalls = 0;
-
-    void Reset() { *this = AtomicMock{}; }
-};
-
-static AtomicMock g_m;
-
-static BOOL MockProtectMem(void*, size_t, DWORD, DWORD* oldProt)
-{
-    const int n = ++g_m.protectCalls;
-    if (oldProt) *oldProt = PAGE_EXECUTE_READ;
-    if (g_m.protectFailOnCall > 0 && n == g_m.protectFailOnCall) return FALSE;
-    return g_m.protectMemResult ? TRUE : FALSE;
-}
-
-static BOOL MockFlushCache(HANDLE, const void*, size_t)
-{
-    const int n = ++g_m.flushCalls;
-    if (g_m.flushFailOnCall > 0 && n == g_m.flushFailOnCall) return FALSE;
-    return g_m.flushCacheResult ? TRUE : FALSE;
-}
-
-static BOOL MockCodeSiteProtect(void*, size_t, DWORD* oldProt)
-{
-    if (oldProt) *oldProt = PAGE_EXECUTE_READ;
-    return g_m.codeSiteProtectResult ? TRUE : FALSE;
-}
-
-static bool MockWriteCodeForbidden(void*, std::span<const uint8_t>)
-{
-    ++g_m.writeCodeCalls;
-    return false;
-}
-
-static BOOL MockFreeCode(void*)
-{
-    ++g_m.freeCalls;
-    return g_m.freeCodeResult ? TRUE : FALSE;
-}
-
-static LONG64 MockCas64(volatile LONG64* dst, LONG64 exchange, LONG64 comparand)
-{
-    ++g_m.casCalls;
-    if (g_m.simulateLostCas && g_m.casCalls == 1) {
-        // Another writer won right before our CAS: store winnerWord and return it so CAS loses.
-        *dst = g_m.winnerWord;
-        return g_m.winnerWord;
-    }
-    const LONG64 cur = *dst;
-    if (cur == comparand) *dst = exchange;
-    return cur;
-}
-
-static void MockPostCasOverwrite(void*, volatile LONG64* q)
-{
-    if (g_m.overwriteAfterCas && q) {
-        *q = g_m.postCasWinnerWord;
-    }
-}
-
-static void MockOnTorn(const char*, const void*, size_t, void*)
-{
-    ++g_m.tornCalls;
-}
+static opf_test::RollbackMock g_m;
 
 static opf::rollback::RollbackOps MakeMockOps()
 {
-    opf::rollback::RollbackOps ops{};
-    ops.writeCode = &MockWriteCodeForbidden;
-    ops.writeCodeAtomic = &MockWriteCodeForbidden;
-    ops.protectMem = &MockProtectMem;
-    ops.flushCache = &MockFlushCache;
-    ops.codeSiteProtect = &MockCodeSiteProtect;
-    ops.freeCode = &MockFreeCode;
-    ops.cas64 = &MockCas64;
-    ops.postCasHook = &MockPostCasOverwrite;
-    ops.onTornInstruction = &MockOnTorn;
-    return ops;
+    return g_m.MakeAtomicOps();
 }
 
 }  // namespace load_fast_hardening_test
@@ -180,7 +90,7 @@ static void RunLoadFastAndHardeningTests(const opf::GameModule& game)
         const rollback::RollbackOutcome out = rollback::CommitSingleSiteAtomic(
             buf + 2, orig, insn, 5, /*beforeGameCode=*/false, fakeStub, {}, "atomic_lost", MakeMockOps());
         Check(!out.applied && out.lostCas && out.foreignChanged && out.canClearOriginals && out.codeFreed &&
-                  g_m.writeCodeCalls == 0 && g_m.freeCalls == 1 && memcmp(buf, winner, 8) == 0,
+                  g_m.codeCalls == 0 && g_m.freeCalls == 1 && memcmp(buf, winner, 8) == 0,
               "lost live CAS leaves winning writer's bytes untouched, never calls WriteCode, frees unpublished stub");
     }
 
@@ -200,7 +110,7 @@ static void RunLoadFastAndHardeningTests(const opf::GameModule& game)
         const rollback::RollbackOutcome out = rollback::CommitSingleSiteAtomic(
             buf + 2, orig, insn, 5, /*beforeGameCode=*/false, fakeStub, {}, "atomic_post", MakeMockOps());
         Check(!out.applied && !out.lostCas && out.foreignChanged && !out.allRestored && !out.canClearOriginals &&
-                  !out.codeFreed && g_m.writeCodeCalls == 0 && g_m.freeCalls == 0 && memcmp(buf, postWinner, 8) == 0,
+                  !out.codeFreed && g_m.codeCalls == 0 && g_m.freeCalls == 0 && memcmp(buf, postWinner, 8) == 0,
               "concurrent writer after live CAS is never overwritten and stub/originals are retained permanently");
     }
 
@@ -224,7 +134,7 @@ static void RunLoadFastAndHardeningTests(const opf::GameModule& game)
         const rollback::RollbackOutcome out = rollback::CommitSingleSiteAtomic(
             buf + 3, orig, insn, 5, /*beforeGameCode=*/false, fakeStub, {}, "atomic_lowbyte", MakeMockOps());
         Check(!out.applied && !out.lostCas && out.foreignChanged && !out.allRestored && !out.canClearOriginals &&
-                  !out.codeFreed && g_m.casCalls == 1 && g_m.writeCodeCalls == 0 && g_m.freeCalls == 0 &&
+                  !out.codeFreed && g_m.casCalls == 1 && g_m.codeCalls == 0 && g_m.freeCalls == 0 &&
                   memcmp(buf, lowByteWinner, 8) == 0,
               "full-instruction rollback detects foreign change to previously-unchanged low displacement byte (no mixed target)");
     }
@@ -243,7 +153,7 @@ static void RunLoadFastAndHardeningTests(const opf::GameModule& game)
         const rollback::RollbackOutcome out = rollback::CommitSingleSiteAtomic(
             buf + 2, orig, insn, 5, /*beforeGameCode=*/false, fakeStub, {}, "atomic_owned", MakeMockOps());
         Check(!out.applied && out.allRestored && out.liveRetained && !out.canClearOriginals && !out.codeFreed &&
-                  g_m.casCalls == 2 && g_m.writeCodeCalls == 0 && g_m.freeCalls == 0 && memcmp(buf, expectRestored, 8) == 0,
+                  g_m.casCalls == 2 && g_m.codeCalls == 0 && g_m.freeCalls == 0 && memcmp(buf, expectRestored, 8) == 0,
               "owned live rollback restores full instruction atomically preserving unrelated bytes and retains stub");
 
         // Also verify rollback helper fails closed when restore flush fails (allRestored == false)
@@ -268,7 +178,7 @@ static void RunLoadFastAndHardeningTests(const opf::GameModule& game)
         void* const fakeStub = reinterpret_cast<void*>(uintptr_t{0x52340000});
         const rollback::RollbackOutcome out = rollback::CommitSingleSiteAtomic(
             buf + 6, orig, insnHighOnly, 5, /*beforeGameCode=*/false, fakeStub, {}, "atomic_cloth_cross", MakeMockOps());
-        Check(!out.applied && out.canClearOriginals && out.codeFreed && g_m.casCalls == 0 && g_m.writeCodeCalls == 0 &&
+        Check(!out.applied && out.canClearOriginals && out.codeFreed && g_m.casCalls == 0 && g_m.codeCalls == 0 &&
                   g_m.freeCalls == 1 && memcmp(buf, snapshot, 16) == 0,
               "live cross-word call (Cloth-style high-slice-only diff) refused before any protect/CAS/write");
     }
@@ -363,8 +273,9 @@ static void RunLoadFastAndHardeningTests(const opf::GameModule& game)
             if (s_rm) ++s_rm->tornCalls;
         };
 
-        auto* const codePage = static_cast<uint8_t*>(VirtualAlloc(nullptr, 4096, MEM_RESERVE | MEM_COMMIT, PAGE_EXECUTE_READWRITE));
-        auto* const ptrPage = static_cast<void**>(VirtualAlloc(nullptr, 4096, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE));
+        opf_test::ExecPage codePage(4096);
+        opf_test::ExecPage ptrPageMem(4096, PAGE_READWRITE);
+        auto* const ptrPage = ptrPageMem.as<void**>();
         Check(codePage != nullptr && ptrPage != nullptr, "real post-write tests allocated private pages");
         if (codePage && ptrPage) {
             const uint8_t origBuf[6] = {0x4C, 0x8B, 0xDC, 0x55, 0x41, 0x54};
@@ -484,8 +395,6 @@ static void RunLoadFastAndHardeningTests(const opf::GameModule& game)
             }
             ForgetOwnWritesForTest();
         }
-        if (codePage) VirtualFree(codePage, 0, MEM_RELEASE);
-        if (ptrPage) VirtualFree(ptrPage, 0, MEM_RELEASE);
 
         const char* const errCloud = CloudEmptyLayerTestRollback();
         if (errCloud) printf(" CloudEmptyLayerTestRollback detail: %s\n", errCloud);

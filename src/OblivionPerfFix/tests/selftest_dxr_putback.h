@@ -186,15 +186,14 @@ static void DxrPutBackRun(const GameModule& game)
     // 5. Direct execution of the emitted dequeue filter stub through x64 register-preservation harness.
     uint64_t encodedTag = 0;
     uint8_t* const stub = DxrAltarPutBackTestCreateStub(&encodedTag);
-    uint8_t* const callerMem = static_cast<uint8_t*>(
-        VirtualAlloc(nullptr, 4096, MEM_RESERVE | MEM_COMMIT, PAGE_EXECUTE_READWRITE));
+    opf_test::ExecPage callerMem(4096);
     Check(stub != nullptr && encodedTag != 0 && callerMem != nullptr,
           "dxr_putback_test: emitted shared dequeue filter stub and allocated test caller");
     if (stub && callerMem) {
-        memcpy(callerMem, dxr_putback_test::kTestCallerCode, sizeof(dxr_putback_test::kTestCallerCode));
-        FlushInstructionCache(GetCurrentProcess(), callerMem, sizeof(dxr_putback_test::kTestCallerCode));
+        callerMem.write(0, dxr_putback_test::kTestCallerCode, sizeof(dxr_putback_test::kTestCallerCode));
+        callerMem.flush(sizeof(dxr_putback_test::kTestCallerCode));
         using CallerFn = void (*)(const void*, dxr_putback_test::StubRegCheck*);
-        const auto callStub = reinterpret_cast<CallerFn>(callerMem);
+        const auto callStub = callerMem.as<CallerFn>();
 
         // Verify Win64 unwind table lookup covers the slow path (`stub + 0x78`) and treats fast path (`stub + 0x04`) as leaf.
         DWORD64 imgBaseFast = 0, imgBaseSlow = 0;
@@ -294,7 +293,6 @@ static void DxrPutBackRun(const GameModule& game)
 
         DxrAltarPutBackTestSetState(nullptr, 0u);
     }
-    if (callerMem) VirtualFree(callerMem, 0, MEM_RELEASE);
     if (stub) DxrAltarPutBackTestDestroyStub(stub);
 
     // 6. installer & rollback hardening tests:

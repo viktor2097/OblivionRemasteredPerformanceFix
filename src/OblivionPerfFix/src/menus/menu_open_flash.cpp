@@ -48,6 +48,7 @@
 // thunk's rel32 is rewritten before the game's code runs; the vtable slots are single 8-byte writes), then switched live.
 #include "common.h"
 #include "detour.h"
+#include "pattern.h"
 #include "rollback_safe.h"
 #include "util.h"
 
@@ -294,7 +295,7 @@ bool InstallMenuOpenFlashFix(bool beforeGameCode)
     uint8_t* jmp = nullptr;
     int jmps = 0;
     for (uint8_t* hit : FindAll(game.text, ParsePattern(kThunk))) {
-        if (RipTarget(hit + kThunkJmp, 1, 5) != request) continue;
+        if (pat::FollowRelJmp(hit + kThunkJmp) != request) continue;
         jmp = hit + kThunkJmp;
         ++jmps;
     }
@@ -311,9 +312,7 @@ bool InstallMenuOpenFlashFix(bool beforeGameCode)
     }
     int nslots = 0;
     for (uint8_t* p = game.rdata.begin; p + sizeof(void*) <= game.rdata.end; p += sizeof(void*)) {
-        void* v;
-        memcpy(&v, p, sizeof v);
-        if (v != shots) continue;
+        if (util::ReadUnaligned<void*>(p) != shots) continue;
         if (nslots < 4) g_shotSlots[nslots] = reinterpret_cast<void**>(p);
         ++nslots;
     }

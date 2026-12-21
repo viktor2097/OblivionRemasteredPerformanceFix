@@ -2,6 +2,7 @@
 // with cold-cache guards (queue depth, D3D background driver threads, 60 s cap) and warm loading-screen burst.
 #include "common.h"
 #include "detour.h"
+#include "pattern.h"
 #include "rollback_safe.h"
 #include "util.h"
 
@@ -211,12 +212,9 @@ ULONGLONG Now() { return GetTickCount64() - g_t0; }
 
 bool Precompiling()
 {
-    __try {
-        const auto* cache = static_cast<const uint8_t*>(*g_singleton);
-        return cache && cache[g_flagOffset] != 0;
-    } __except (EXCEPTION_EXECUTE_HANDLER) {
-        return false;
-    }
+    const uint8_t* cache = nullptr;
+    uint8_t flag = 0;
+    return util::SafeRead(g_singleton, cache) && util::SafeReadAt(cache, static_cast<ptrdiff_t>(g_flagOffset), flag) && flag != 0;
 }
 
 // 1 = in play (no named freeze, no loading freeze); 2 = a menu (named freeze, no loading freeze) after play has been seen
@@ -265,13 +263,7 @@ bool SafeWriteI32(int32_t* p, int32_t v) noexcept
 
 bool SafeReadI32(const int32_t* p, int32_t* out) noexcept
 {
-    if (!p || !out) return false;
-    __try {
-        *out = *p;
-        return true;
-    } __except (EXCEPTION_EXECUTE_HANDLER) {
-        return false;
-    }
+    return p && out && util::SafeRead(p, *out);
 }
 
 bool SafeRaiseBurstValues(uint32_t* batchSize, uint32_t minBatch, float* batchTime, float minTime) noexcept
@@ -717,11 +709,6 @@ DWORD MainThreadId()
     return best;
 }
 
-uint8_t* Rel32Target(const uint8_t* insn, size_t opLen)
-{
-    return const_cast<uint8_t*>(insn) + opLen + 4 + util::ReadUnaligned<int32_t>(insn + opLen);
-}
-
 }  // namespace
 
 bool InstallPsoPrecompileFast(bool beforeGameCode)
@@ -737,9 +724,9 @@ bool InstallPsoPrecompileFast(bool beforeGameCode)
     void** const singleton = reinterpret_cast<void**>(RipTarget(fn + kSingletonCmp, 3, 8));
     // the three cases: mode 0 and anything but 1 and 2 -> Background, 1 -> Fast, 2 -> Precompile; each stores the batch
     // size into the same static (at the case's +0x2E)
-    uint8_t* const background = Rel32Target(fn + kBackgroundJe, 2);
+    uint8_t* const background = util::ReadRel32(fn + kBackgroundJe + 2);
     uint8_t* const fast = fn + kFastJe + 2 + static_cast<int8_t>(fn[kFastJe + 1]);
-    uint8_t* const otherwise = Rel32Target(fn + kPrecompileJne, 2);
+    uint8_t* const otherwise = util::ReadRel32(fn + kPrecompileJne + 2);
     uint8_t* const precompile = fn + kPrecompileBlock;
     const auto caseOk = [&](const uint8_t* c) {
         return c > fn && c < fn + 0x200 && c[0] == 0x48 && c[1] == 0x8B && c[2] == 0x3D && c[kBlockStore] == 0x89 &&
@@ -788,12 +775,9 @@ bool InstallPsoPrecompileFast(bool beforeGameCode)
     }
     // Locate shaderpipeline.MinPrecompileTasksInFlight: inside ReadyCheck (call GetNumActive; cmp eax,[var]; jge +7; mov al,1)
     int32_t* minInFlight = nullptr;
-    {
-        const auto hits = FindAll(game.text, ParsePattern("E8 ?? ?? ?? ?? 3B 05 ?? ?? ?? ?? 7D 07 B0 01"));
-        if (hits.size() == 1) {
-            auto* const v = reinterpret_cast<int32_t*>(RipTarget(hits[0] + 5, 2, 6));
-            if (inData(v)) minInFlight = v;
-        }
+    if (uint8_t* const hit = pat::FindUnique(game.text, "E8 ?? ?? ?? ?? 3B 05 ?? ?? ?? ?? 7D 07 B0 01")) {
+        auto* const v = reinterpret_cast<int32_t*>(RipTarget(hit + 5, 2, 6));
+        if (inData(v)) minInFlight = v;
     }
     if (memcmp(fn, kEntry, sizeof kEntry) != 0) {
         Log("[pso] SetBatchMode does not start as expected (already patched?): fix not installed");
@@ -826,23 +810,18 @@ bool InstallPsoPrecompileFast(bool beforeGameCode)
         return false;
     }
     uint8_t* const stub = region, *const tramp = region + 0x20;
-    const int64_t rel = stub - (fn + 5);
-    if (rel != static_cast<int32_t>(rel)) {
+    if (!util::FitsRel32(fn + 5, stub)) {
         FreeOwnCode(region);
         Log("[pso] stub out of rel32 range of SetBatchMode: fix not installed");
         return false;
     }
     WriteAbsJump(stub, reinterpret_cast<const void*>(&SetBatchModeHook));
-    memcpy(tramp, fn, kEntryLen);
-    const int64_t disp = reinterpret_cast<uint8_t*>(singleton) - (tramp + kSingletonCmp + 8);
-    if (disp != static_cast<int32_t>(disp)) {
+    x64::Emitter(tramp, 0x60).bytes(fn, kEntryLen).jmpAbs(fn + kEntryLen);   // jmp [rip] leaves the comparison's flags for the je that follows
+    if (!util::WriteRel32(tramp + kSingletonCmp + 3, singleton, 5)) {
         FreeOwnCode(region);
         Log("[pso] trampoline out of reach of the singleton: fix not installed");
         return false;
     }
-    const int32_t disp32 = static_cast<int32_t>(disp);
-    memcpy(tramp + kSingletonCmp + 3, &disp32, 4);
-    WriteAbsJump(tramp + kEntryLen, fn + kEntryLen);   // jmp [rip] leaves the comparison's flags for the je that follows
     // Win64 UNWIND_INFO for tramp (`sub rsp, 28h` at [0x20..0x24], then cmp + jmp to fn+12) so async stack walks succeed.
     constexpr DWORD kTrampOff = 0x20;
     constexpr DWORD kTrampLen = static_cast<DWORD>(kEntryLen + 14);
@@ -884,8 +863,7 @@ bool InstallPsoPrecompileFast(bool beforeGameCode)
     g_t0 = GetTickCount64();
 
     uint8_t insn[5] = {0xE9};
-    const int32_t rel32 = static_cast<int32_t>(rel);
-    memcpy(insn + 1, &rel32, sizeof rel32);
+    util::WriteUnaligned<int32_t>(insn + 1, static_cast<int32_t>(stub - (fn + 5)));
     const rollback::RollbackOutcome outcome = rollback::CommitSingleSiteAtomic(
         fn, kEntry, insn, sizeof insn, beforeGameCode, region, rollback::UnwindReg{table, true}, "pso");
     if (!outcome.applied) {

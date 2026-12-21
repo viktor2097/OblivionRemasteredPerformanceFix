@@ -507,16 +507,14 @@ static void InstallRtSbtCacheFix(const GameModule& game)
     }
     uint8_t* const gate = const_cast<uint8_t*>(hits[0]) + 31; // 8D 41 FF 83 F8 05 (lea eax,[rcx-1]; cmp eax,5)
     // Locate the subsequent `lea rcx, [rbp+0x80]; call CityHash64` (48 8D 8D 80 00 00 00 E8 ??)
-    const Pattern hashPat = ParsePattern("48 8D 8D 80 00 00 00 E8 ?? ?? ?? ??");
-    const Section sub{gate, (gate + 160 < game.text.end) ? (gate + 160) : game.text.end};
-    const auto hHits = FindAll(sub, hashPat);
+    const auto hHits = FindAll(render::SubRange(game.text, gate, 160), ParsePattern("48 8D 8D 80 00 00 00 E8 ?? ?? ?? ??"));
     if (hHits.size() != 1) {
         Log("[rtsbt] CityHash64 call mismatch (%zu): unavailable", hHits.size());
         return;
     }
     uint8_t* const hashCall = const_cast<uint8_t*>(hHits[0]) + 7;
-    uint8_t* const origHash = RipTarget(hashCall, 1, 5);
-    if (!game.text.Contains(origHash)) {
+    uint8_t* const origHash = pat::FollowCall(hashCall);
+    if (!origHash || !game.text.Contains(origHash)) {
         Log("[rtsbt] CityHash64 target out of range");
         return;
     }
@@ -733,9 +731,8 @@ static void InstallSbtDirectUpload(const GameModule& game)
         return;
     }
     uint8_t* const site = const_cast<uint8_t*>(hits[0]);
-    const Pattern transPat = ParsePattern("48 8B 56 60 41 B9 40 00 00 00 41 B8 00 04 00 00");
-    const Section tail{site + 17, (site + 140 < game.text.end) ? (site + 140) : game.text.end};
-    const auto tHits = FindAll(tail, transPat);
+    const auto tHits = FindAll(render::SubRange(game.text, site + 17, 123),
+                               ParsePattern("48 8B 56 60 41 B9 40 00 00 00 41 B8 00 04 00 00"));
     if (tHits.size() != 1) {
         Log("[sbtup] transition site mismatch (%zu): unavailable", tHits.size());
         return;
@@ -747,29 +744,27 @@ static void InstallSbtDirectUpload(const GameModule& game)
         return;
     }
 
-    uint8_t* const origUpload = RipTarget(site + 12, 1, 5);
-    if (!game.text.Contains(origUpload) || !game.text.Contains(origUpload + 0x244)) {
+    uint8_t* const origUpload = pat::FollowCall(site + 12);
+    if (!origUpload || !game.text.Contains(origUpload) || !game.text.Contains(origUpload + 0x244)) {
         Log("[sbtup] origUpload target out of range");
         return;
     }
-    if (origUpload[0x35] != 0xE8 || origUpload[0x51] != 0xE8 || origUpload[0x14F] != 0xE8 ||
-        origUpload[0x22C] != 0xE8 || origUpload[0x23F] != 0xE8 ||
+    uint8_t* const fnCtor  = pat::FollowCall(origUpload + 0x35);
+    uint8_t* const fnAlloc = pat::FollowCall(origUpload + 0x51);
+    uint8_t* const fnRes   = pat::FollowCall(origUpload + 0x14F);
+    uint8_t* const fnClr   = pat::FollowCall(origUpload + 0x22C);
+    uint8_t* const fnDtor  = pat::FollowCall(origUpload + 0x23F);
+    if (!fnCtor || !fnAlloc || !fnRes || !fnClr || !fnDtor ||
         origUpload[0x42] != 0x48 || origUpload[0x43] != 0x81 || origUpload[0x44] != 0xC1) {
         Log("[sbtup] origUpload helper layout mismatch");
         return;
     }
-    uint8_t* const fnCtor  = RipTarget(origUpload + 0x35,  1, 5);
-    uint8_t* const fnAlloc = RipTarget(origUpload + 0x51,  1, 5);
-    uint8_t* const fnRes   = RipTarget(origUpload + 0x14F, 1, 5);
-    uint8_t* const fnClr   = RipTarget(origUpload + 0x22C, 1, 5);
-    uint8_t* const fnDtor  = RipTarget(origUpload + 0x23F, 1, 5);
     if (!game.text.Contains(fnCtor) || !game.text.Contains(fnAlloc) || !game.text.Contains(fnRes) ||
         !game.text.Contains(fnClr)  || !game.text.Contains(fnDtor)) {
         Log("[sbtup] resolved helper out of range");
         return;
     }
-    uint32_t allocOff = 0;
-    memcpy(&allocOff, origUpload + 0x45, 4);
+    const uint32_t allocOff = util::ReadUnaligned<uint32_t>(origUpload + 0x45);
 
     uint8_t* const relay = AllocNearGame(32);
     if (!relay) {
@@ -834,18 +829,15 @@ static void InstallRtBindingsBatchPatch(const GameModule& game)
     uint8_t* fn = const_cast<uint8_t*>(hits[0]);
     // Lower ParallelFor MinBatchSize from 1024 (0x400) -> 256 (0x100) while keeping UE's 5-task cap intact,
     // so 384..1535-binding calls fan out across workers instead of running single-threaded on RHIThread.
-    const Pattern batchPat = ParsePattern("41 B8 00 04 00 00");
-    const Section sub{fn, (fn + 0x120 < game.text.end) ? (fn + 0x120) : game.text.end};
-    const auto bHits = FindAll(sub, batchPat);
-    if (bHits.size() == 1) {
+    if (uint8_t* const bHit = pat::FindUnique(render::SubRange(game.text, fn, 0x120), "41 B8 00 04 00 00")) {
         const uint8_t b256[6] = {0x41, 0xB8, 0x00, 0x01, 0x00, 0x00};
-        const rollback::PatchSite site = rollback::PatchSite::MakeCode(const_cast<uint8_t*>(bHits[0]), b256, 6);
+        const rollback::PatchSite site = rollback::PatchSite::MakeCode(bHit, b256, 6);
         const rollback::RollbackOutcome ro = rollback::ApplyPatchTransaction(
             std::span<const rollback::PatchSite>(&site, 1), nullptr, {},
             CurrentLoadStage() == LoadStage::Late, "rtsbt");
         if (ro.applied) {
             Log("[rtsbt] RHISetRayTracingBindings MinBatchSize 1024 -> 256 (exe+0x%X)",
-                static_cast<unsigned>(bHits[0] - game.base));
+                static_cast<unsigned>(bHit - game.base));
         }
     }
 }
@@ -1251,27 +1243,24 @@ static void InstallFastRtHitGroup(const GameModule& game)
     uint8_t* const bindFn = const_cast<uint8_t*>(bHits[0]);
 
     // 2. Find call ParallelForWithExistingTaskContext inside RHISetRayTracingBindings (88 44 24 20 E8 ??)
-    const Section bindSub{bindFn, (bindFn + 0x180 < game.text.end) ? (bindFn + 0x180) : game.text.end};
-    const auto pfHits = FindAll(bindSub, ParsePattern("88 44 24 20 E8 ?? ?? ?? ??"));
+    const auto pfHits = FindAll(render::SubRange(game.text, bindFn, 0x180), ParsePattern("88 44 24 20 E8 ?? ?? ?? ??"));
     if (pfHits.size() != 1) {
         Log("[fastrt] ParallelFor call mismatch (%zu): unavailable", pfHits.size());
         return;
     }
-    uint8_t* const parForFn = RipTarget(pfHits[0] + 4, 1, 5);
-    if (!game.text.Contains(parForFn)) return;
+    uint8_t* const parForFn = pat::FollowCall(pfHits[0] + 4);
+    if (!parForFn || !game.text.Contains(parForFn)) return;
 
     // 3. Find serial RHISetRayTracingHitGroup call inside parForFn and verify via GRayTracingCacheShaderRecords
-    const Section pfSub{parForFn, (parForFn + 0x200 < game.text.end) ? (parForFn + 0x200) : game.text.end};
-    const auto serHits = FindAll(pfSub, ParsePattern("48 8B 0B 48 89 44 24 20 E8 ?? ?? ?? ??"));
+    const auto serHits = FindAll(render::SubRange(game.text, parForFn, 0x200),
+                                 ParsePattern("48 8B 0B 48 89 44 24 20 E8 ?? ?? ?? ??"));
     uint8_t* hitGroupFn = nullptr;
     for (uint8_t* h : serHits) {
-        uint8_t* const cand = RipTarget(h + 8, 1, 5);
-        if (!game.text.Contains(cand)) continue;
-        const Section hgSub{cand, (cand + 0x200 < game.text.end) ? (cand + 0x200) : game.text.end};
-        const auto cvHits = FindAll(hgSub, ParsePattern("C6 46 58 01 39 1D ?? ?? ?? ??"));
-        if (cvHits.size() == 1) {
+        uint8_t* const cand = pat::FollowCall(h + 8);
+        if (!cand || !game.text.Contains(cand)) continue;
+        if (uint8_t* const cvHit = pat::FindUnique(render::SubRange(game.text, cand, 0x200), "C6 46 58 01 39 1D ?? ?? ?? ??")) {
             hitGroupFn = cand;
-            g_cacheShaderRecordsPtr = reinterpret_cast<const volatile int32_t*>(RipTarget(cvHits[0] + 4, 2, 6));
+            g_cacheShaderRecordsPtr = reinterpret_cast<const volatile int32_t*>(RipTarget(cvHit + 4, 2, 6));
             break;
         }
     }
@@ -1283,10 +1272,10 @@ static void InstallFastRtHitGroup(const GameModule& game)
     // 5. Find all `mov [rsp+20h], rax; call hitGroupFn` sites (serial + parallel worker lambda)
     uint8_t* callSites[8] = {};
     int numSites = 0;
-    const Pattern callPat = ParsePattern("48 89 44 24 20 E8 ?? ?? ?? ??");
-    for (uint8_t* p : FindAll(game.text, callPat)) {
-        if (RipTarget(p + 5, 1, 5) == hitGroupFn) {
-            if (numSites < 8) callSites[numSites++] = p + 5;
+    static constexpr uint8_t kMovRsp20Rax[5] = {0x48, 0x89, 0x44, 0x24, 0x20};
+    for (uint8_t* call : pat::FindAllCallsTo(game.text, hitGroupFn)) {
+        if (call >= game.text.begin + 5 && memcmp(call - 5, kMovRsp20Rax, 5) == 0 && numSites < 8) {
+            callSites[numSites++] = call;
         }
     }
     if (numSites < 1 || numSites > 3) {
@@ -1310,13 +1299,8 @@ static void InstallFastRtHitGroup(const GameModule& game)
     g_fastHitGroupRelay = relay;
 
     std::vector<rollback::PatchSite> txSites;
-    int hookedSlots = 0;
-    for (auto** slot = reinterpret_cast<void**>(game.rdata.begin); slot + 1 <= reinterpret_cast<void**>(game.rdata.end); ++slot) {
-        if (*slot == bindFn) {
-            txSites.push_back(rollback::PatchSite::MakePointer(slot, reinterpret_cast<void*>(&HookSetRayTracingBindingsFast)));
-            ++hookedSlots;
-        }
-    }
+    const int hookedSlots = render::AppendRdataPointerSites(
+        game, bindFn, reinterpret_cast<void*>(&HookSetRayTracingBindingsFast), txSites);
     if (hookedSlots == 0) {
         FreeOwnCode(relay);
         g_fastHitGroupRelay = nullptr;
@@ -1368,12 +1352,10 @@ static void InstallRtPsoCachePatch(const GameModule& game)
         if (memcmp(p, kName, kBytes) == 0) { name = p; break; }
     }
     if (!name) return;
-    const Pattern leaRdx = ParsePattern("48 8D 15 ?? ?? ?? ??");
     const uint8_t movR8d50[6] = {0x41, 0xB8, 0x32, 0x00, 0x00, 0x00};
     const uint8_t movR8d0[6]  = {0x41, 0xB8, 0x00, 0x00, 0x00, 0x00};
-    for (uint8_t* r : FindAll(game.text, leaRdx)) {
-        if (RipTarget(r, 3, 7) != name) continue;
-        if (r + 13 <= game.text.end && memcmp(r + 7, movR8d50, 6) == 0) {
+    for (uint8_t* r : pat::FindRipLeaXrefs(game.text, name)) {
+        if (r[0] == 0x48 && r[2] == 0x15 && r + 13 <= game.text.end && memcmp(r + 7, movR8d50, 6) == 0) {
             const rollback::PatchSite site = rollback::PatchSite::MakeCode(r + 7, movR8d0, 6);
             const rollback::RollbackOutcome ro = rollback::ApplyPatchTransaction(
                 std::span<const rollback::PatchSite>(&site, 1), nullptr, {},
@@ -1401,11 +1383,7 @@ static void InstallPrimTransformDedup(const GameModule& game)
     uint8_t* fn = const_cast<uint8_t*>(hits[0]);
     g_origUpdatePrimTransform = reinterpret_cast<UpdatePrimTransformFn>(fn);
     std::vector<rollback::PatchSite> slots;
-    for (auto** slot = reinterpret_cast<void**>(game.rdata.begin); slot + 1 <= reinterpret_cast<void**>(game.rdata.end); ++slot) {
-        if (*slot == fn) {
-            slots.push_back(rollback::PatchSite::MakePointer(slot, reinterpret_cast<void*>(&HookUpdatePrimitiveTransform)));
-        }
-    }
+    (void)render::AppendRdataPointerSites(game, fn, reinterpret_cast<void*>(&HookUpdatePrimitiveTransform), slots);
     if (!slots.empty()) {
         const rollback::RollbackOutcome outcome = rollback::ApplyPatchTransaction(
             slots, nullptr, {}, CurrentLoadStage() == LoadStage::Late, "primdedup");

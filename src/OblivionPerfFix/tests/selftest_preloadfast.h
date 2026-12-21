@@ -246,7 +246,7 @@ static void PreloadCompleteFastRun(const GameModule& game)
         Check(opcodesOk, "preloadfast: all 5 patch sites, 3 call-entered adapters, and UNWIND_INFO registered");
 
         // Execute the exact 15-byte Patch 4A body & 9-byte Patch 4B body copied from the patched mapped PE!
-        uint8_t* const exec = static_cast<uint8_t*>(VirtualAlloc(nullptr, 4096, MEM_RESERVE | MEM_COMMIT, PAGE_EXECUTE_READWRITE));
+        opf_test::ExecPage exec(4096);
         bool execOk = false;
         if (exec) {
             // Harness A: uint64_t Test4A(void* r15_data, uint64_t rcx_idx3, void* fakeRbp)
@@ -271,7 +271,7 @@ static void PreloadCompleteFastRun(const GameModule& game)
             memcpy(b + sizeof bPre, d.mapPatchNew, 9);
             memcpy(b + sizeof bPre + 9, bPost, sizeof bPost);
 
-            FlushInstructionCache(GetCurrentProcess(), exec, 256);
+            exec.flush(256);
 
             FakeRefMapEntry entries[3]{};
             entries[2].count = 7;
@@ -283,12 +283,11 @@ static void PreloadCompleteFastRun(const GameModule& game)
             using FnA = uint64_t (*)(void*, uint64_t, void*);
             using FnB = uint32_t (*)(void*, uint64_t);
             // index 2 -> rcx = idx + idx*2 = 6 (rcx*8 == 2 * 0x18)
-            const uint64_t resA = reinterpret_cast<FnA>(a)(entries, 6, fakeRbp);
+            const uint64_t resA = exec.as<FnA>()(entries, 6, fakeRbp);
             const bool okA = (entries[2].count == 8 && (resA & 0xFFu) == 2 && (resA >> 8) == sentinelR12);
-            const uint32_t resB = reinterpret_cast<FnB>(b)(entries, 6);
+            const uint32_t resB = exec.as<FnB>(128)(entries, 6);
             const bool okB = (entries[2].count == 9 && resB == 2);
             execOk = okA && okB;
-            VirtualFree(exec, 0, MEM_RELEASE);
         }
         Check(execOk, "preloadfast: live execution of Patch 4A & 4B opcodes increments refcount and loads type/r12");
     }

@@ -5,15 +5,53 @@
 #include "detour.h"
 #include "pattern.h"
 #include "rollback_safe.h"
+#include "ue_reflect.h"
 #include "util.h"
 
 #include <cstdint>
 #include <cstring>
+#include <intrin.h>
 #include <span>
 #include <string_view>
 #include <vector>
 
 namespace opf::npc {
+
+// UE 5.3 FUObjectArray / FUObjectItem layout (verified on Shipping build 19115871).
+inline constexpr size_t kArrayChunks = 0x10;
+inline constexpr size_t kArrayNum    = 0x24;
+inline constexpr size_t kItemSize    = 24;
+inline constexpr size_t kItemFlags   = 0x08;
+inline constexpr size_t kItemSerial  = 0x10;
+inline constexpr int32_t kItemDead   = (1 << 21) | (1 << 28) | (1 << 29);
+inline constexpr int32_t kItemRootSet = 1 << 30;
+
+// SEH-safe FUObjectItem* lookup in GUObjectArray; returns nullptr on invalid/OOB/unreadable index.
+inline uint8_t* ObjItem(const uint8_t* objArray, int32_t index) noexcept
+{
+    int32_t num = 0;
+    if (!objArray || index < 0 || !util::SafeReadAt(objArray, static_cast<ptrdiff_t>(kArrayNum), num) || index >= num)
+        return nullptr;
+    const uint8_t* const chunks = util::SafeReadPtr(objArray, static_cast<ptrdiff_t>(kArrayChunks));
+    if (!chunks) return nullptr;
+    uint8_t* const chunk = util::SafeReadPtr(chunks, static_cast<ptrdiff_t>(index >> 16) * 8);
+    return chunk ? chunk + static_cast<size_t>(index & 0xFFFF) * kItemSize : nullptr;
+}
+
+// Release one shared reference on a UE TSharedPtr reference controller (shared +8, weak +0xC, DestroyObject[0], DeleteThis[1]).
+inline void ReleaseSharedCtrl(void* ctrl) noexcept
+{
+    if (!ctrl) return;
+    auto* c = static_cast<uint8_t*>(ctrl);
+    using DestroyFn = void (*)(void*);
+    using DeleteFn = void (*)(void*, uint32_t);
+    if (_InterlockedDecrement(reinterpret_cast<volatile long*>(c + 8)) == 0) {
+        void** const vt = *reinterpret_cast<void***>(c);
+        reinterpret_cast<DestroyFn>(vt[0])(c);
+        if (_InterlockedDecrement(reinterpret_cast<volatile long*>(c + 0xC)) == 0)
+            reinterpret_cast<DeleteFn>(vt[1])(c, 1);
+    }
+}
 
 inline uint64_t Fnv1a64(const void* data, size_t len) noexcept
 {

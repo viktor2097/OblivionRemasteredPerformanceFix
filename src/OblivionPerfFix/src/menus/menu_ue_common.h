@@ -8,6 +8,8 @@
 #include "util.h"
 
 #include <cstdint>
+#include <intrin.h>
+#include <string_view>
 
 namespace opf::menu_ue {
 
@@ -18,10 +20,64 @@ inline constexpr size_t kItemSize     = 24;     // sizeof(FUObjectItem): Object(
 inline constexpr size_t kItemFlags    = 0x08;
 inline constexpr size_t kItemSerial   = 0x10;
 inline constexpr int32_t kItemDead    = (1 << 21) | (1 << 28) | (1 << 29);  // Garbage | Unreachable | PendingKill
+inline constexpr int32_t kItemRootSet = 1 << 30;                            // EInternalObjectFlags::RootSet
 
 // FBoolProperty extra fields beyond FProperty.
 inline constexpr size_t kBoolByteOffset = 0x71;
 inline constexpr size_t kBoolByteMask   = 0x72;
+
+// Release one shared reference on a UE TSharedPtr reference controller (shared +8, weak +0xC, DestroyObject[0], DeleteThis[1]).
+inline void ReleaseSharedCtrl(uint8_t* ctrl) noexcept
+{
+    if (!ctrl) return;
+    using DestroyFn = void (*)(uint8_t*);
+    using DeleteFn = void (*)(uint8_t*, uint32_t);
+    if (_InterlockedDecrement(reinterpret_cast<volatile long*>(ctrl + 8)) == 0) {
+        void** const vt = *reinterpret_cast<void***>(ctrl);
+        reinterpret_cast<DestroyFn>(vt[0])(ctrl);
+        if (_InterlockedDecrement(reinterpret_cast<volatile long*>(ctrl + 12)) == 0)
+            reinterpret_cast<DeleteFn>(vt[1])(ctrl, 1);
+    }
+}
+
+// Build a 4-byte displacement PatchSite for an existing `E8 rel32` call instruction.
+inline rollback::PatchSite MakeCallSite(uint8_t* call, const uint8_t* to) noexcept
+{
+    if (!call || call[0] != 0xE8 || !util::FitsRel32(call + 5, to)) return rollback::PatchSite{};
+    const auto r = static_cast<int32_t>(to - (call + 5));
+    return rollback::PatchSite::MakeCode(call + 1, &r, 4);
+}
+
+// Build an `E9 rel32` (+ NOP pad) PatchSite of length `len` (5..16) at `at`.
+inline rollback::PatchSite MakeJmpSite(uint8_t* at, size_t len, const uint8_t* to) noexcept
+{
+    if (!at || len < 5 || len > 16 || !util::FitsRel32(at + 5, to)) return rollback::PatchSite{};
+    uint8_t code[16];
+    x64::Emitter em(code, len);
+    em.u8(0xE9).i32(static_cast<int32_t>(to - (at + 5))).nopPad(len - 5);
+    return rollback::PatchSite::MakeCode(at, code, len);
+}
+
+// Check that `s` points to a non-empty C/UE identifier (< 100 chars) inside `game.rdata`.
+inline bool IdentifierAt(const GameModule& game, const char* s) noexcept
+{
+    if (!s || !game.rdata.Contains(reinterpret_cast<const uint8_t*>(s))) return false;
+    int n = 0;
+    for (; n < 100 && game.rdata.Contains(reinterpret_cast<const uint8_t*>(s + n)) && s[n]; ++n) {
+        const char c = s[n];
+        if (!((c >= 'A' && c <= 'Z') || (c >= 'a' && c <= 'z') || (c >= '0' && c <= '9') || c == '_')) return false;
+    }
+    return n > 0 && n < 100 && !s[n];
+}
+
+// Unique null-terminated ASCII string inside `rdata` (returns nullptr if missing or duplicated).
+inline const uint8_t* FindUniqueAsciiString(const Section& rdata, std::string_view text) noexcept
+{
+    const uint8_t* first = pat::FindAsciiString(rdata, text);
+    if (!first) return nullptr;
+    const Section rest{const_cast<uint8_t*>(first + 1), rdata.end};
+    return pat::FindAsciiString(rest, text) ? nullptr : first;
+}
 
 using FNameCtorFn = ue::NameId* (*)(ue::NameId* out, const wchar_t* name, int findType);
 

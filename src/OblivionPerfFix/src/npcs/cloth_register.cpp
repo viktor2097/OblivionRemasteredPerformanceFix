@@ -218,7 +218,7 @@ constexpr size_t kEvoX = 0x48, kEvoV = 0x68, kEvoM = 0x98, kEvoInvM = 0xB0, kEvo
                  kEvoInitRanges = 0x568, kEvoRuleRanges = 0x590, kEvoPostRanges = 0x5B8;
 
 // UObjectBase: ClassPrivate +0x10, NamePrivate +0x18, OuterPrivate +0x20; UStruct's class index +0x0C (InternalIndex).
-constexpr size_t kObjClass = 0x10, kObjName = 0x18, kObjOuter = 0x20, kObjIndex = 0x0C;
+constexpr size_t kObjClass = ue::kObjClass, kObjName = ue::kObjName, kObjOuter = ue::kObjOuter, kObjIndex = ue::kObjInternalIndex;
 
 using RecreateFn = void (*)(uint8_t* component);
 using ExecFn = void (*)(uint8_t* context, void* stack, void* result);
@@ -464,17 +464,7 @@ std::atomic<uint64_t> s_completed{0}, s_completeFail{0}, s_completeUs{0}, s_twin
 void*& CtrlOf(uint8_t* comp) { return *reinterpret_cast<void**>(comp + g.proxyOff + 8); }
 
 // A TSharedPtr reference we own, released as UE does (shared count +8, weak +0xC; DestroyObject slot 0, destructor slot 1).
-void ReleaseShared(void* ctrl)
-{
-    if (!ctrl) return;
-    auto* c = static_cast<uint8_t*>(ctrl);
-    using Fn0 = void (*)(void*);
-    using Fn1 = void (*)(void*, uint32_t);
-    if (_InterlockedExchangeAdd(reinterpret_cast<volatile long*>(c + 8), -1) == 1) {
-        (*reinterpret_cast<Fn0**>(c))[0](c);
-        if (_InterlockedExchangeAdd(reinterpret_cast<volatile long*>(c + 0xC), -1) == 1) (*reinterpret_cast<Fn1**>(c))[1](c, 1);
-    }
-}
+void ReleaseShared(void* ctrl) { npc::ReleaseSharedCtrl(ctrl); }
 
 LiteRec* AllocRec(uint8_t* comp)
 {
@@ -775,8 +765,7 @@ bool KeepClothBuiltHere(const uint8_t* comp)
 const void* OuterOf(const uint8_t* obj)
 {
     const void* o = nullptr;
-    __try { memcpy(&o, obj + 0x20, sizeof o); } __except (EXCEPTION_EXECUTE_HANDLER) { o = nullptr; }  // UObjectBase::OuterPrivate
-    return o;
+    return util::SafeReadAt(obj, static_cast<ptrdiff_t>(kObjOuter), o) ? o : nullptr;  // UObjectBase::OuterPrivate
 }
 
 // Mode 2's record of what each proxy was built from (review S2-3). UE 5.3 FClothSimulationProxy's constructor
@@ -1463,11 +1452,11 @@ bool Find()
         const uint8_t* const head = game.text.Contains(reset) ? Within(reset, 0x40, ParsePattern(kResetHead)) : nullptr;
         const uint8_t* const coll = head ? Within(reset, 0x140, ParsePattern(kResetColl)) : nullptr;
         uint8_t* const asset = head ? RipTarget(const_cast<uint8_t*>(head) + kResetHeadCall, 1, 5) : nullptr;
-        const auto phys = FindAll(game.text, ParsePattern(kGetPhys));
-        if (coll && asset && game.text.Contains(asset) && MatchesAt(asset, ParsePattern(kGetAsset)) && phys.size() == 1 &&
-            Read<uint32_t>(phys[0], kGetPhysAssetDisp) == Read<uint32_t>(asset, 3)) {
+        uint8_t* const phys = pat::FindUnique(game.text, kGetPhys);
+        if (coll && asset && game.text.Contains(asset) && MatchesAt(asset, ParsePattern(kGetAsset)) && phys &&
+            Read<uint32_t>(phys, kGetPhysAssetDisp) == Read<uint32_t>(asset, 3)) {
             s.getAsset = asset;
-            s.getPhys = phys[0];
+            s.getPhys = phys;
             s.collOff = Read<uint32_t>(coll, 3);
             if (s.collOff < 0x400 || s.collOff > 0x2000) s.getAsset = s.getPhys = nullptr, s.collOff = 0;
         }
@@ -1506,9 +1495,8 @@ bool Find()
     }
 
     // EquipBodyPart: its vtable slots and the direct call of a subclass's override.
-    const std::vector<uint8_t*> equips = FindAll(game.text, ParsePattern(kEquip));
-    if (equips.size() != 1) return Fail("EquipBodyPart not found");
-    s.equip = equips[0];
+    s.equip = pat::FindUnique(game.text, kEquip);
+    if (!s.equip) return Fail("EquipBodyPart not found");
     for (void** slot : npc::FindRdataSlots(game, s.equip)) {
         if (s.numEquipSlots == 4) return Fail("EquipBodyPart: too many vtable slots");
         s.equipSlots[s.numEquipSlots++] = slot;
@@ -1533,7 +1521,7 @@ bool Find()
             const std::vector<uint8_t*> ucalls = FindAll(game.text, ParsePattern(kCcUpdateCall));
             uint8_t* const ucall = ucalls.size() == 1 ? ucalls[0] + kCcUpdateCallAt : nullptr;
             uint8_t* const update = ucall ? RipTarget(ucall, 1, 5) : nullptr;
-            bool layout = FindAll(game.text, ParsePattern(kResetStartPose)).size() == 1 &&
+            bool layout = pat::FindUnique(game.text, kResetStartPose) != nullptr &&
                           Within(call + 5, kInvMReadSearch, ParsePattern(kInvMRead)) != nullptr;
             {   // the particle range, rule counts and active-range offsets, from the code that uses them (finding 2)
                 const uint8_t* factory = nullptr;
@@ -1550,10 +1538,10 @@ bool Find()
                 const uint8_t* inc = fOk ? Within(factory, kFactorySearch, ParsePattern(kFactoryCounts)) : nullptr;
                 const bool range = rd && Read<uint32_t>(rd, 3) == kCcNum && Read<uint32_t>(rd, 10) == kCcOffset;
                 const bool counts = inc && Read<uint32_t>(inc, 2) == kCcNumInits && Read<uint32_t>(inc, 8) == kCcNumInits + 4;
-                const std::vector<uint8_t*> eps = FindAll(game.text, ParsePattern(kEnableParticles));
-                const uint8_t* ept = eps.size() == 1 ? Within(eps[0], kEnableParticlesSearch, ParsePattern(kEnableParticlesTail)) : nullptr;
-                const bool ranges = ept && Read<uint32_t>(eps[0], kEnableParticlesData) == kEvoParticleRanges &&
-                                    Read<uint32_t>(eps[0], kEnableParticlesNum) == kEvoParticleRanges + 8 &&
+                uint8_t* const ep = pat::FindUnique(game.text, kEnableParticles);
+                const uint8_t* ept = ep ? Within(ep, kEnableParticlesSearch, ParsePattern(kEnableParticlesTail)) : nullptr;
+                const bool ranges = ept && Read<uint32_t>(ep, kEnableParticlesData) == kEvoParticleRanges &&
+                                    Read<uint32_t>(ep, kEnableParticlesNum) == kEvoParticleRanges + 8 &&
                                     RipTarget(const_cast<uint8_t*>(ept) + 6, 1, 5) == enable;
                 if (!range || !counts || !ranges) {
                     Log("[clothreg] constraint layout not as expected (particle range %d, rule counts %d, active ranges %d)", range, counts,
@@ -1667,15 +1655,10 @@ bool FindRefreshSites()
     }
     uint8_t* calls[kMaxRefreshCalls] = {};
     int n = 0, badArgs = 0;
-    for (uint8_t* p = game.text.begin; p + 5 <= game.text.end;) {
-        p = static_cast<uint8_t*>(memchr(p, 0xE8, static_cast<size_t>(game.text.end - p) - 4));
-        if (!p) break;
-        if (RipTarget(p, 1, 5) == fn) {
-            if (p - 12 < game.text.begin || !RefreshArgsBefore(p)) ++badArgs;
-            else if (n < kMaxRefreshCalls) calls[n++] = p;
-            else ++n;
-        }
-        ++p;
+    for (uint8_t* p : pat::FindAllCallsTo(game.text, fn)) {
+        if (p - 12 < game.text.begin || !RefreshArgsBefore(p)) ++badArgs;
+        else if (n < kMaxRefreshCalls) calls[n++] = p;
+        else ++n;
     }
     if (n != 2 || badArgs) {
         Log("[clothreg] the equipment-slot refresh's calls not as expected (%d with their argument set-up, %d without; 2 wanted): "

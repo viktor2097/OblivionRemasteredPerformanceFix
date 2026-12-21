@@ -128,8 +128,8 @@ uint64_t NpcPacingNowUs();  // npc_pacing.cpp
 namespace {
 
 // ---- UE 5.3 layouts (shared constants in ue_reflect.h / menu_ue_common.h) ----
-constexpr size_t kObjIndex = 0x0C, kObjClass = ue::kObjClass, kObjName = ue::kObjName, kObjOuter = ue::kObjOuter;
-constexpr size_t kStructSuper = ue::kStructSuper, kStructProps = ue::kStructChildProperties, kStructScript = 0x60;
+constexpr size_t kObjIndex = ue::kObjInternalIndex, kObjClass = ue::kObjClass, kObjName = ue::kObjName, kObjOuter = ue::kObjOuter;
+constexpr size_t kStructSuper = ue::kStructSuper, kStructProps = ue::kStructChildProperties, kStructScript = ue::kStructScript;
 constexpr size_t kFieldClass = ue::kFFieldClass, kFieldNext = ue::kFFieldNext, kFieldName = ue::kFFieldName, kPropOffset = ue::kPropOffset;
 constexpr size_t kFrameNode = 0x10, kFrameObject = 0x18, kFrameCode = 0x20;
 // ULocalMapManager (TriggerLocalMapMode / QuitLocalMapMode, build 19115871): depth component +0xD0, base-colour component
@@ -1132,16 +1132,8 @@ uint64_t NowMs() { return GetTickCount64(); }
 void* GamePc() { return NpcPacingPlayerController(); }
 
 // ---- discovery ----
-bool IdentifierAt(const GameModule& game, const char* s)
-{
-    if (!s || !game.rdata.Contains(reinterpret_cast<const uint8_t*>(s))) return false;
-    int n = 0;
-    for (; n < 100 && game.rdata.Contains(reinterpret_cast<const uint8_t*>(s + n)) && s[n]; ++n) {
-        const char c = s[n];
-        if (!((c >= 'A' && c <= 'Z') || (c >= 'a' && c <= 'z') || (c >= '0' && c <= '9') || c == '_')) return false;
-    }
-    return n > 0 && n < 100 && !s[n];
-}
+using menu_ue::IdentifierAt;
+using menu_ue::MakeCallSite;
 // A table entry's code pointer: the game's thunk, or (live, once another fix wrapped it, e.g. MapPopupSpread's notification
 // stub) executable memory outside the exe
 bool CodeOk(const GameModule& game, const uint8_t* code, bool allowForeign)
@@ -1153,21 +1145,10 @@ bool CodeOk(const GameModule& game, const uint8_t* code, bool allowForeign)
     return VirtualQuery(code, &mbi, sizeof mbi) == sizeof mbi && mbi.State == MEM_COMMIT &&
            (mbi.Protect & (PAGE_EXECUTE | PAGE_EXECUTE_READ | PAGE_EXECUTE_READWRITE));
 }
-const uint8_t* UniqueString(const GameModule& game, const char* text)
-{
-    // "\0text\0" in .rdata, exactly once
-    std::string pat(1, '\0');
-    pat += text;
-    pat += '\0';
-    const std::string_view all(reinterpret_cast<const char*>(game.rdata.begin), static_cast<size_t>(game.rdata.end - game.rdata.begin));
-    const size_t at = all.find(pat);
-    if (at == std::string_view::npos || all.find(pat, at + 1) != std::string_view::npos) return nullptr;
-    return game.rdata.begin + at + 1;
-}
 // The start of the native table whose first entry is `first` (the only table starting with that name), or null
 uint8_t* FindTable(const GameModule& game, const char* first, bool allowForeign)
 {
-    const uint8_t* const str = UniqueString(game, first);
+    const uint8_t* const str = menu_ue::FindUniqueAsciiString(game.rdata, first);
     if (!str) return nullptr;
     uint8_t* start = nullptr;
     int tables = 0;
@@ -1197,59 +1178,38 @@ void** FindEntry(const GameModule& game, uint8_t* start, const char* name, bool 
     }
     return hits == 1 ? slot : nullptr;
 }
-void AbsJmp(uint8_t* p, const void* target) { x64::Emitter(p, 14).jmpAbs(target); }
-// Builds a PatchSite pointing the call rel32 at `call` (E8 xx xx xx xx) to `to`.
-rollback::PatchSite MakeCallSite(uint8_t* call, const uint8_t* to)
-{
-    if (!call || call[0] != 0xE8 || !util::FitsRel32(call + 5, to)) return rollback::PatchSite{};
-    const int32_t r = static_cast<int32_t>(to - (call + 5));
-    return rollback::PatchSite::MakeCode(call + 1, &r, 4);
-}
 uint8_t* ThunkImpl(const GameModule& game, void** slot)
 {
     uint8_t* const thunk = slot ? static_cast<uint8_t*>(*slot) : nullptr;
     if (!thunk || !game.text.Contains(thunk) || !MatchesAt(thunk, ParsePattern(kThunk))) return nullptr;
-    uint8_t* const impl = RipTarget(thunk + kThunkJmp, 1, 5);
+    uint8_t* const impl = pat::FollowRelJmp(thunk + kThunkJmp);
     return game.text.Contains(impl) ? impl : nullptr;
 }
 // The one match of `pat` in [fn, fn + len), or null (none or more than one)
 uint8_t* OneIn(const GameModule& game, uint8_t* fn, size_t len, const char* pat)
 {
-    const auto bytes = ParsePattern(pat);
-    uint8_t* hit = nullptr;
-    for (size_t k = 0; k + bytes.size() <= len; ++k) {
-        if (!game.text.Contains(fn + k + bytes.size() - 1)) break;
-        if (!MatchesAt(fn + k, bytes)) continue;
-        if (hit) return nullptr;
-        hit = fn + k;
-    }
-    return hit;
+    if (!fn || !game.text.Contains(fn)) return nullptr;
+    uint8_t* const end = (fn + len < game.text.end) ? (fn + len) : game.text.end;
+    return pat::FindUnique(Section{fn, end}, pat);
 }
 // A stub for one of Trigger's calls: while *flag holds this thread's id, return at once (the swap: only for a primitive whose
 // "swapped" byte is set), else jump to the game's function. r11 / rax are free at a call (volatile, not arguments).
 // The swap's stub also returns while flag[3] holds this thread's id (MapLocalCaptureInsideLater: no swap at all).
 size_t BuildStub(uint8_t* p, const volatile uint32_t* flag, const void* orig, bool swap)
 {
-    size_t n = 0;
-    auto put = [&](std::initializer_list<uint8_t> b) {
-        for (uint8_t x : b) p[n++] = x;
-    };
-    put({0x49, 0xBB});  // mov r11, imm64 (the flag)
-    memcpy(p + n, &flag, 8);
-    n += 8;
-    put({0x65, 0x8B, 0x04, 0x25, 0x48, 0x00, 0x00, 0x00});  // mov eax, gs:[0x48] (TEB ClientId.UniqueThread)
-    if (swap) put({0x41, 0x3B, 0x43, 0x0C, 0x75, 0x01, 0xC3});  // cmp eax, [r11+12]; jne +1; ret
-    put({0x41, 0x3B, 0x03});                                // cmp eax, [r11]
+    x64::Emitter em(p, 64);
+    em.bytes({0x49, 0xBB}).u64(reinterpret_cast<uintptr_t>(flag));              // mov r11, imm64 (the flag)
+    em.bytes({0x65, 0x8B, 0x04, 0x25, 0x48, 0x00, 0x00, 0x00});                 // mov eax, gs:[0x48] (TEB ClientId.UniqueThread)
+    if (swap) em.bytes({0x41, 0x3B, 0x43, 0x0C, 0x75, 0x01, 0xC3});             // cmp eax, [r11+12]; jne +1; ret
+    em.bytes({0x41, 0x3B, 0x03});                                                // cmp eax, [r11]
     if (swap) {
-        put({0x75, 0x0A});                                         // jne -> the game's function
-        put({0x80, 0xB9, kSwappedAt, 0x00, 0x00, 0x00, 0x00});     // cmp byte [rcx+0xD9], 0
-        put({0x74, 0x01});                                         // je -> the game's function (never swapped: swap as stock)
+        em.bytes({0x75, 0x0A});                                                  // jne -> the game's function
+        em.bytes({0x80, 0xB9, kSwappedAt, 0x00, 0x00, 0x00, 0x00, 0x74, 0x01}); // cmp byte [rcx+0xD9], 0; je -> the game's function
     } else {
-        put({0x75, 0x01});  // jne -> the game's function
+        em.bytes({0x75, 0x01});                                                  // jne -> the game's function
     }
-    put({0xC3});  // ret
-    AbsJmp(p + n, orig);
-    return n + 14;
+    em.u8(0xC3).jmpAbs(orig);                                                    // ret; jmp [rip+0] orig
+    return em.size();
 }
 
 // ---- MapLocalShadersAhead after the fade-in: the direct ask (firstbuild2 2026-12-17; S-051; review3 S1-1/S1-2/S2-1/S2-2/S2-3) ----
@@ -1419,7 +1379,7 @@ const uint8_t* DaNear(const uint8_t* from, size_t len, const char* pat)
         if (MatchesAt(from + k, p)) return from + k;
     return nullptr;
 }
-uint32_t U32(const uint8_t* p) { uint32_t v = 0; memcpy(&v, p, 4); return v; }
+uint32_t U32(const uint8_t* p) { return util::ReadUnaligned<uint32_t>(p); }
 // The swap's offsets (install): its first way's flag, the entry's piece list, GetNumMaterials / GetMaterial / SetMaterial slots, the map
 // object and its material
 bool DaReadSwap(const uint8_t* swap)
@@ -2019,10 +1979,9 @@ const char* MapLocalCaptureFind(const GameModule& game, MapLocalCaptureSites* ou
     void** const page = FindEntry(game, FindTable(game, "DelayFastTravelRequestUntilFadeEnd", live), "GetCurrentPage", live);
     uint8_t* const pt = page ? static_cast<uint8_t*>(*page) : nullptr;
     if (!pt || !game.text.Contains(pt) || !MatchesAt(pt, ParsePattern(kPageThunk))) return "VMapMenuViewModel::GetCurrentPage's thunk";
-    uint8_t* const getter = RipTarget(pt + kPageThunkCall, 1, 5);
-    int32_t off = 0;
+    uint8_t* const getter = pat::FollowCall(pt + kPageThunkCall);
     if (!game.text.Contains(getter) || !MatchesAt(getter, ParsePattern(kPageGetter))) return "VMapMenuViewModel::GetCurrentPage";
-    memcpy(&off, getter + 3, 4);
+    const int32_t off = util::ReadUnaligned<int32_t>(getter + 3);
     if (off <= 0 || off >= 0x1000) return "VMapMenuViewModel's page offset";
     s.pageOff = static_cast<uint32_t>(off);
     uint8_t* const mapTable = FindTable(game, "AbsoluteSpaceToMapSpace", live);
@@ -2058,22 +2017,22 @@ const char* MapLocalCaptureFind(const GameModule& game, MapLocalCaptureSites* ou
     uint8_t* const cb = OneIn(game, s.trigImpl, kTrigScan, kTrigCapB);
     if (!sw || !cd || !cb || cd > cb) return "TriggerLocalMapMode's material swap / CaptureScene calls";
     s.swapCall = sw + kTrigSwapCall;
-    uint8_t* const pl = OneIn(game, s.trigImpl, kTrigScan, kTrigPlace);
-    if (pl && pl < sw && game.text.Contains(RipTarget(pl + kPlaceCall, 1, 5))) {  // MapLocalCaptureInsideLater's two: not there = only that key does nothing
-        memcpy(&s.placeWorld, pl + kPlaceWorld, 4);
-        memcpy(&s.placeGame, pl + kPlaceGame, 4);
+    if (uint8_t* const pl = OneIn(game, s.trigImpl, kTrigScan, kTrigPlace);
+        pl && pl < sw && game.text.Contains(pat::FollowCall(pl + kPlaceCall))) {  // MapLocalCaptureInsideLater's two: not there = only that key does nothing
+        s.placeWorld = U32(pl + kPlaceWorld);
+        s.placeGame = U32(pl + kPlaceGame);
         s.placeLevel = pl[kPlaceLevel];
-        memcpy(&s.placeByte, pl + kPlaceByte, 4);
-        s.placeFn = RipTarget(pl + kPlaceCall, 1, 5);
+        s.placeByte = U32(pl + kPlaceByte);
+        s.placeFn = pat::FollowCall(pl + kPlaceCall);
     }
-    if (const auto open = FindAll(game.text, ParsePattern(kOpenMap)); open.size() == 1) s.openRet = open[0] + kOpenMapRet;
+    if (uint8_t* const open = pat::FindUnique(game.text, kOpenMap)) s.openRet = open + kOpenMapRet;
     s.capCall[0] = cd + kTrigCapCall;
     s.capCall[1] = cb + kTrigCapCall;
-    s.swapFn = RipTarget(s.swapCall, 1, 5);
-    s.captureFn = RipTarget(s.capCall[0], 1, 5);
-    if (!game.text.Contains(s.captureFn) || RipTarget(s.capCall[1], 1, 5) != s.captureFn) return "TriggerLocalMapMode's CaptureScene calls";
+    s.swapFn = pat::FollowCall(s.swapCall);
+    s.captureFn = pat::FollowCall(s.capCall[0]);
+    if (!game.text.Contains(s.captureFn) || pat::FollowCall(s.capCall[1]) != s.captureFn) return "TriggerLocalMapMode's CaptureScene calls";
     if (!game.text.Contains(s.swapFn) || !MatchesAt(s.swapFn, ParsePattern(kSwapFn))) return "the local map's material swap";
-    uint8_t* const restore = RipTarget(s.swapFn + kSwapRestoreCall, 1, 5);
+    uint8_t* const restore = pat::FollowCall(s.swapFn + kSwapRestoreCall);
     if (!game.text.Contains(restore) || !MatchesAt(restore, ParsePattern(kRestoreFn))) return "the local map's material restore";
     s.restoreFn = restore;
     bool quitRestores = false;
@@ -2142,7 +2101,7 @@ bool InstallMapLocalCapture(bool beforeGameCode)
         Log("[mapcap] not installed: no memory near the game's code");
         return false;
     }
-    AbsJmp(stubs, reinterpret_cast<const void*>(&InitTrig));
+    x64::Emitter(stubs, 14).jmpAbs(reinterpret_cast<const void*>(&InitTrig));
     BuildStub(stubs + 32, g.placeFlag, g.s.swapFn, true);
     BuildStub(stubs + 96, g.placeFlag + 1, g.s.captureFn, false);   // the depth component's
     BuildStub(stubs + 160, g.placeFlag + 2, g.s.captureFn, false);  // the base-colour component's

@@ -9,27 +9,13 @@
 #include <vector>
 
 namespace opf {
-// Forward declarations for new exports & test helpers (1-line hookups reported for common.h)
-bool GcPassIsDeferredNow();
-uint64_t GcPassDeferRemainingMs();
-uint64_t GcPrepAheadTestDeferredDrainLevels();
-bool NpcPacingTestAnimBusyDiscover(const GameModule& game, uint32_t outRvas[7], uint32_t outOffs[5]);
 bool NpcPacingTestStageBDiscover(const GameModule& game, uint32_t outRvas[7], uint32_t outOffs[3]);
-bool NpcPacingTestAnimBusyCheckObj(int type, const uint8_t* inst, const uint8_t* (*skelCls)(), const uint8_t* (*charCls)(),
-                                   const uint8_t* (*appearCls)(), void* (*weakGet)(const void*), uint32_t animTaskOff,
-                                   uint32_t bodyOff, uint32_t headOff, uint32_t appearOff, uint32_t appearHeadWeakOff,
-                                   uint32_t fadeOwnerOff);
 bool NpcPacingTestAnimBusyCheckObjEx(int type, const uint8_t* inst, const uint8_t* (*skelCls)(), const uint8_t* (*charCls)(),
                                      const uint8_t* (*appearCls)(), void* (*weakGet)(const void*),
                                      uint8_t* const* const* uobjObjects, const int32_t* uobjNumElements, uint32_t uobjUnusableMask,
                                      uint32_t animTaskOff, uint32_t bodyOff, uint32_t headOff, uint32_t appearOff,
                                      uint32_t appearHeadWeakOff, uint32_t fadeOwnerOff);
 bool NpcPacingTestStageBUnit();
-void NpcPacingTestSetAnimBusy(bool (*cb)(int type, const uint8_t* inst, uintptr_t key));
-void NpcPacingTestAnimBusyCounts(uint64_t* deferred, uint64_t* fallbackBound, bool reset);
-uint64_t* RigTmplTestCallImport(uint8_t* rig, uint8_t* ctrl, uint64_t* ret, const uint8_t* skel, const uint64_t* ns, int replace,
-                                int removeObsolete, int select, int undo, void* fakeOrigImport);
-void RigTmplTestGetPreCounts(long long outCounts[3], int outRange[4]);
 }  // namespace opf
 
 namespace anim_defer_gc_rig_test {
@@ -88,8 +74,8 @@ static void* SchedFakeWeakGet(const void* w)
     return g_weakTable[idx];
 }
 
-static void PutPtr(uint8_t* buf, uint32_t off, const void* ptr) { memcpy(buf + off, &ptr, 8); }
-static void PutU32(uint8_t* buf, uint32_t off, uint32_t v) { memcpy(buf + off, &v, 4); }
+static void PutPtr(uint8_t* buf, uint32_t off, const void* ptr) { opf_test::WriteAt(buf, off, ptr); }
+static void PutU32(uint8_t* buf, uint32_t off, uint32_t v) { opf_test::WriteAt(buf, off, v); }
 static void PutWeak(uint8_t* buf, uint32_t off, uint32_t idx, uint32_t serial)
 {
     memcpy(buf + off, &idx, 4);

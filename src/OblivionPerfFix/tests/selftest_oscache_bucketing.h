@@ -121,6 +121,14 @@ static void ResetTracked()
     g_nowMs = 10000;
 }
 
+static void BeginTracked(int asyncOn, int capMb = 256, int ageS = 15, bool relief = false)
+{
+    ResetTracked();
+    OsPageCacheTestInit(&TrackedAlloc, &TrackedFree, &TrackedNowMs);
+    SetOsPageCacheAsyncRelease(asyncOn);
+    SetOsPageCache(1, capMb, ageS, relief);
+}
+
 static void Run(const GameModule& game)
 {
     printf("\nProvenance-Safe OsPageCache Bucketing + 64 KiB Floor + Binned2 Site 2\n");
@@ -238,10 +246,7 @@ static void Run(const GameModule& game)
 
     // 3. Provenance round-trip, cross-size reuse (280K -> 300K -> 320K), all 4 AllocateImpl sites, relief drain, and shard-full fail-closed.
     {
-        ResetTracked();
-        OsPageCacheTestInit(&TrackedAlloc, &TrackedFree, &TrackedNowMs);
-        SetOsPageCacheAsyncRelease(0);
-        SetOsPageCache(1, 256, 15, false);
+        BeginTracked(0);
         constexpr size_t K280 = 280ull << 10;
         constexpr size_t K300 = 300ull << 10;
         constexpr size_t K320 = 320ull << 10;
@@ -331,10 +336,7 @@ static void Run(const GameModule& game)
 
     // 4. Non-AllocateImpl return addresses (63A0C20 partial-decommit, DFA3D9 OOM reserve, E0B3F0 pool-info) NEVER rounded / NEVER in provenance!
     {
-        ResetTracked();
-        OsPageCacheTestInit(&TrackedAlloc, &TrackedFree, &TrackedNowMs);
-        SetOsPageCacheAsyncRelease(0);
-        SetOsPageCache(1, 256, 15, false);
+        BeginTracked(0);
         constexpr size_t K280 = 280ull << 10;
         constexpr size_t K320 = 320ull << 10;
 
@@ -379,10 +381,7 @@ static void Run(const GameModule& game)
                   OsPageCacheSmallReserveBytes(4ull << 20) == (1ull << 20),
               "oscache_bucketing SmallReserveBytes: min(32 MiB, cap / 4) across 4..256 MiB caps");
 
-        ResetTracked();
-        OsPageCacheTestInit(&TrackedAlloc, &TrackedFree, &TrackedNowMs);
-        SetOsPageCacheAsyncRelease(0);
-        SetOsPageCache(1, 256, 15, false);
+        BeginTracked(0);
         constexpr size_t K64 = 64ull << 10;
         constexpr size_t M8 = 8ull << 20;
         constexpr size_t M16 = 16ull << 20;
@@ -428,10 +427,7 @@ static void Run(const GameModule& game)
     // 6. Multithreaded provenance + bucketing + floor stress test (8 threads x 10,000 ops):
     // Verifies actual OS backing >= logical requested bytes on EVERY single allocation, 0 dupes, 0 bad frees, 0 leaked provenance!
     {
-        ResetTracked();
-        OsPageCacheTestInit(&TrackedAlloc, &TrackedFree, &TrackedNowMs);
-        SetOsPageCacheAsyncRelease(1);
-        SetOsPageCache(1, 32, 15, false);  // 32 MiB cap -> 8 MiB small floor, 24 MiB largeCap, 4 MiB MaxBlock
+        BeginTracked(1, 32, 15, false);  // 32 MiB cap -> 8 MiB small floor, 24 MiB largeCap, 4 MiB MaxBlock
         std::mutex ownM;
         std::set<void*> inUse;
         std::atomic<uint64_t> dup{0}, underAlloc{0};
@@ -550,10 +546,7 @@ static void Run(const GameModule& game)
               "oscache_bucketing paused producer across off transition: re-checks g_on under shard lock, frees directly, 0 stranded blocks");
 
         // 8b: empty-shard serialization during Release(0)
-        ResetTracked();
-        OsPageCacheTestInit(&TrackedAlloc, &TrackedFree, &TrackedNowMs);
-        SetOsPageCacheAsyncRelease(0);
-        SetOsPageCache(1, 256, 15, false);
+        BeginTracked(0);
         OsPageCacheStatsOut stPre{};
         OsPageCacheTestStats(&stPre);
         OsPageCacheTestLockShard(K64, true);
@@ -577,10 +570,7 @@ static void Run(const GameModule& game)
     // Verifies liveSlack increments by exact (wantBytes - requestedBytes) on rounded allocs, stops rounding at 64 MiB
     // cap (serving exact size with 0 extra commit), resumes once frees drop below cap, handles size==0 free, and returns to 0.
     {
-        ResetTracked();
-        OsPageCacheTestInit(&TrackedAlloc, &TrackedFree, &TrackedNowMs);
-        SetOsPageCacheAsyncRelease(0);
-        SetOsPageCache(1, 256, 15, false);  // MaxBlock = 16 MiB
+        BeginTracked(0);  // MaxBlock = 16 MiB
         constexpr size_t M1 = 1ull << 20;
         constexpr size_t M9 = 9ull << 20;   // rounds to 10 MiB -> exact 1 MiB slack per allocation!
         constexpr size_t M10 = 10ull << 20; // exact bucket boundary -> 0 slack
@@ -665,10 +655,7 @@ static void Run(const GameModule& game)
         // 11a: Two threads racing at cap - 2 MiB (510 MiB live slack, cap = 512 MiB):
         // both request 14 MiB + 4 KiB (+2,093,056 B slack). Exactly one gets 16 MiB rounded,
         // the other falls back to exact 14 MiB + 4 KiB; liveSlack <= 512 MiB AND peakSlack <= 512 MiB.
-        ResetTracked();
-        OsPageCacheTestInit(&TrackedAlloc, &TrackedFree, &TrackedNowMs);
-        SetOsPageCacheAsyncRelease(0);
-        SetOsPageCache(1, 256, 15, false);
+        BeginTracked(0);
         OsPageCacheTestSetSlackCap(kCap512M);
 
         std::vector<void*> base510;
@@ -765,10 +752,7 @@ static void Run(const GameModule& game)
         // 11b: Relief (and disable) during in-flight OS allocation -> rounded block discarded, exact fallback served, liveSlack == 0.
         bool ok11b = true;
         for (int sub = 0; sub < 2; ++sub) {
-            ResetTracked();
-            OsPageCacheTestInit(&TrackedAlloc, &TrackedFree, &TrackedNowMs);
-            SetOsPageCacheAsyncRelease(0);
-            SetOsPageCache(1, 256, 15, false);
+            BeginTracked(0);
             g_allocPause.evPaused = CreateEventW(nullptr, FALSE, FALSE, nullptr);
             g_allocPause.evResume = CreateEventW(nullptr, FALSE, FALSE, nullptr);
             g_allocPause.matchSize.store(M16, std::memory_order_release);
@@ -809,10 +793,7 @@ static void Run(const GameModule& game)
 
         // 11c: Shard-full fallback releases reserved slack cleanly (exact liveSlack accounting + 0 after free).
         {
-            ResetTracked();
-            OsPageCacheTestInit(&TrackedAlloc, &TrackedFree, &TrackedNowMs);
-            SetOsPageCacheAsyncRelease(0);
-            SetOsPageCache(1, 256, 15, false);
+            BeginTracked(0);
             OsPageCacheTestSetProvCap(1);
             constexpr size_t K280 = 280ull << 10;
             constexpr size_t K320 = 320ull << 10;
@@ -848,10 +829,7 @@ static void Run(const GameModule& game)
 
         // 11d: Free-after-disable + final empty ledger (mix of exact size and size == 0 frees).
         {
-            ResetTracked();
-            OsPageCacheTestInit(&TrackedAlloc, &TrackedFree, &TrackedNowMs);
-            SetOsPageCacheAsyncRelease(0);
-            SetOsPageCache(1, 256, 15, false);
+            BeginTracked(0);
             std::vector<void*> blocks;
             blocks.reserve(16);
             bool ok11d = true;

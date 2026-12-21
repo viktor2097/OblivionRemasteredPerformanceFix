@@ -13,6 +13,7 @@
 #include <atomic>
 #include <cstdint>
 #include <cstring>
+#include <vector>
 
 namespace opf::render {
 
@@ -189,6 +190,13 @@ inline void RunParallelWork(int workers, void (*fn)(int, void*) noexcept, void* 
     fn(0, ctx);
 }
 
+// Clamped sub-section [start, min(start + maxLen, s.end)).
+inline Section SubRange(const Section& s, uint8_t* start, size_t maxLen) noexcept
+{
+    uint8_t* const end = (start < s.end && static_cast<size_t>(s.end - start) > maxLen) ? (start + maxLen) : s.end;
+    return Section{start, end};
+}
+
 // Locate the single .rdata pointer slot holding `targetFn` (returns nullptr if 0 or >1 matches).
 inline void** FindUniqueRdataSlot(const GameModule& game, const void* targetFn) noexcept
 {
@@ -201,6 +209,20 @@ inline void** FindUniqueRdataSlot(const GameModule& game, const void* targetFn) 
         }
     }
     return n == 1 ? slot : nullptr;
+}
+
+// Append MakePointer PatchSites for every .rdata slot currently pointing to `targetFn`. Returns number appended.
+inline int AppendRdataPointerSites(const GameModule& game, const void* targetFn, void* hookFn,
+                                   std::vector<rollback::PatchSite>& out)
+{
+    int count = 0;
+    for (auto** slot = reinterpret_cast<void**>(game.rdata.begin); slot + 1 <= reinterpret_cast<void**>(game.rdata.end); ++slot) {
+        if (*slot == targetFn) {
+            out.push_back(rollback::PatchSite::MakePointer(slot, hookFn));
+            ++count;
+        }
+    }
+    return count;
 }
 
 #ifdef OPF_SELFTEST

@@ -141,12 +141,9 @@ bool Root(const void* obj)
 
 const uint8_t* Settings()
 {
-    __try {
-        const uint8_t* cls = *g.s.classGlobal;
-        return cls ? *reinterpret_cast<const uint8_t* const*>(cls + g.s.cdo) : nullptr;
-    } __except (EXCEPTION_EXECUTE_HANDLER) {
-        return nullptr;
-    }
+    const uint8_t* cls = nullptr;
+    const uint8_t* cdo = nullptr;
+    return util::SafeRead(g.s.classGlobal, cls) && util::SafeReadAt(cls, static_cast<ptrdiff_t>(g.s.cdo), cdo) ? cdo : nullptr;
 }
 
 void NoteName(const uint8_t* sp, char* tmp, int cap)
@@ -172,8 +169,7 @@ void NoteName(const uint8_t* sp, char* tmp, int cap)
 void Add(const uint8_t* sp)
 {
     uint64_t pkg = 0;
-    __try { pkg = *reinterpret_cast<const uint64_t*>(sp); } __except (EXCEPTION_EXECUTE_HANDLER) { return; }
-    if (!pkg || g.n >= kMax) return;
+    if (!util::SafeRead(sp, pkg) || !pkg || g.n >= kMax) return;
     for (int i = 0; i < g.n; ++i) if (g.e[i].pkg == pkg) return;
     Entry& e = g.e[g.n++];
     e = Entry{};
@@ -189,8 +185,8 @@ void Add(const uint8_t* sp)
 
 void Collect(const uint8_t* cdo)
 {
-    int32_t num = 0;
-    __try { num = *reinterpret_cast<const int32_t*>(g.s.rowList + 8); } __except (EXCEPTION_EXECUTE_HANDLER) { num = -1; }
+    int32_t num = -1;
+    (void)util::SafeReadAt(g.s.rowList, 8, num);
     if (num == 0) {
 #ifdef OPF_SELFTEST
         if (g.fakeInit) g.fakeInit(nullptr);
@@ -200,13 +196,15 @@ void Collect(const uint8_t* cdo)
             __try { g.initRows(nullptr); } __except (EXCEPTION_EXECUTE_HANDLER) {}
         }
     }
-    __try {
-        uint8_t* const* rows = *reinterpret_cast<uint8_t* const* const*>(g.s.rowList);
-        num = *reinterpret_cast<const int32_t*>(g.s.rowList + 8);
+    uint8_t* const* rows = nullptr;
+    if (util::SafeRead(g.s.rowList, rows) && util::SafeReadAt(g.s.rowList, 8, num)) {
         if (num < 0 || num > 4096 || (num && !rows)) num = 0;
         g.rows = num;
-        for (int i = 0; i < num; ++i) if (rows[i]) Add(rows[i] + g.s.rowClass + kSoftPath);
-    } __except (EXCEPTION_EXECUTE_HANDLER) {}
+        for (int i = 0; i < num; ++i) {
+            uint8_t* row = nullptr;
+            if (util::SafeRead(rows + i, row) && row) Add(row + g.s.rowClass + kSoftPath);
+        }
+    }
     Add(cdo + g.s.blood + kSoftPath);
 }
 
@@ -265,23 +263,27 @@ void Step()
 void UseScan()
 {
     if (IsFake()) return;
-    __try {
-        uint8_t* const* rows = *reinterpret_cast<uint8_t* const* const*>(g.s.rowList);
-        const int32_t num = *reinterpret_cast<const int32_t*>(g.s.rowList + 8);
-        for (int i = 0; i < num && i < 128 && rows; ++i) {
-            if (g.used[i] || !rows[i] || *reinterpret_cast<const int32_t*>(rows[i] + g.s.rowClass) == 0) continue;
-            g.used[i] = 1;
-            const uint8_t* sp = rows[i] + g.s.rowClass + kSoftPath;
-            const uint64_t pkg = *reinterpret_cast<const uint64_t*>(sp);
-            int kept = 0;
-            for (int k = 0; k < g.n; ++k) if (g.e[k].pkg == pkg) kept = g.e[k].done == 1 ? 1 : 2;
-            char name[64];
-            NoteName(sp, name, sizeof name);
-            Log("[impactpreload] first use in this session of a surface's hit effect (row %d, surface %u): %s, %s", i,
-                static_cast<unsigned>(rows[i][8]), name[0] ? name : "?",
-                kept == 1 ? "kept loaded by ImpactPreload" : kept == 2 ? "requested but not loaded by ImpactPreload" : "not preloaded");
-        }
-    } __except (EXCEPTION_EXECUTE_HANDLER) {}
+    uint8_t* const* rows = nullptr;
+    int32_t num = 0;
+    if (!util::SafeRead(g.s.rowList, rows) || !rows || !util::SafeReadAt(g.s.rowList, 8, num)) return;
+    for (int i = 0; i < num && i < 128; ++i) {
+        uint8_t* row = nullptr;
+        int32_t clsFlag = 0;
+        if (g.used[i] || !util::SafeRead(rows + i, row) || !row ||
+            !util::SafeReadAt(row, static_cast<ptrdiff_t>(g.s.rowClass), clsFlag) || clsFlag == 0) continue;
+        g.used[i] = 1;
+        const uint8_t* const sp = row + g.s.rowClass + kSoftPath;
+        uint64_t pkg = 0;
+        uint8_t surface = 0;
+        if (!util::SafeRead(sp, pkg) || !util::SafeReadAt(row, 8, surface)) continue;
+        int kept = 0;
+        for (int k = 0; k < g.n; ++k) if (g.e[k].pkg == pkg) kept = g.e[k].done == 1 ? 1 : 2;
+        char name[64];
+        NoteName(sp, name, sizeof name);
+        Log("[impactpreload] first use in this session of a surface's hit effect (row %d, surface %u): %s, %s", i,
+            static_cast<unsigned>(surface), name[0] ? name : "?",
+            kept == 1 ? "kept loaded by ImpactPreload" : kept == 2 ? "requested but not loaded by ImpactPreload" : "not preloaded");
+    }
 }
 
 }  // namespace

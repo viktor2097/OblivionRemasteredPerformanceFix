@@ -190,11 +190,11 @@ constexpr size_t kPawnBoxRootAt = 33, kPawnBoxLocAt = 45, kPawnBoxLoc2At = 57;
 constexpr uint32_t kRootComponent = 0x1A0;  // AActor::RootComponent as FinishSpawning's head (kFinishHead) pins it
 
 constexpr size_t kParamsSize = 0x80, kXfSize = 0x60;
-constexpr size_t kObjIndex = 0x0C, kObjClass = 0x10, kActorFinished = 0x5C, kActorDestroying = 0x5D;
+constexpr size_t kObjIndex = ue::kObjInternalIndex, kObjClass = ue::kObjClass, kActorFinished = 0x5C, kActorDestroying = 0x5D;
 constexpr size_t kCellRefs = 0xB8, kFormType = 0x08, kFormId = 0x10, kRefPaired = 0x48, kRefBase = 0x50, kRefPos = 0x64;
 constexpr size_t kScaleSlot = 0x200 / 8;
-constexpr size_t kArrayChunks = 0x10, kArrayNum = 0x24;  // FUObjectArray::ObjObjects (as render/water_info_skip.cpp)
-constexpr int32_t kItemDead = (1 << 21) | (1 << 28) | (1 << 29);  // EInternalObjectFlags Garbage, Unreachable, PendingKill
+constexpr size_t kArrayChunks = npc::kArrayChunks, kArrayNum = npc::kArrayNum;  // FUObjectArray::ObjObjects
+constexpr int32_t kItemDead = npc::kItemDead;  // EInternalObjectFlags Garbage, Unreachable, PendingKill
 constexpr double kOldToUe = 100.0 / 70.0;
 constexpr double kParkCm = 50000.0, kHoldS = 20.0, kSpareForgetS = 90.0, kRequeueS = 120.0;
 constexpr double kBuildWindowS = 10.0;  // a reference noted longer ago than this is no longer built (its create is not coming soon)
@@ -384,35 +384,18 @@ bool PurgePending()
 // The GUObjectArray item of an index: its object, flags and serial number. False: no such item / unreadable.
 bool ItemOf(int32_t index, const uint8_t** obj, int32_t* flags, int32_t* serial)
 {
-    const uint8_t* const arr = g.objArray;
-    if (!arr || index < 0) return false;
-    __try {
-        const int32_t num = *reinterpret_cast<const int32_t*>(arr + kArrayNum);
-        uint8_t* const* const chunks = *reinterpret_cast<uint8_t* const* const*>(arr + kArrayChunks);
-        if (index >= num || !chunks) return false;
-        const uint8_t* const chunk = chunks[index >> 16];
-        if (!chunk) return false;
-        const uint8_t* const item = chunk + 24 * (index & 0xFFFF);  // FUObjectItem {Object, Flags, ClusterRootIndex, SerialNumber}
-        *obj = *reinterpret_cast<const uint8_t* const*>(item);
-        *flags = *reinterpret_cast<const int32_t*>(item + 8);
-        *serial = *reinterpret_cast<const int32_t*>(item + 16);
-        return true;
-    } __except (EXCEPTION_EXECUTE_HANDLER) {
-        return false;
-    }
+    const uint8_t* const item = npc::ObjItem(g.objArray, index);
+    return item && util::SafeReadAt(item, 0, *obj) &&
+           util::SafeReadAt(item, static_cast<ptrdiff_t>(npc::kItemFlags), *flags) &&
+           util::SafeReadAt(item, static_cast<ptrdiff_t>(npc::kItemSerial), *serial);
 }
 // requireSerial: an actor's handle needs a serial number (PostSpawnInitialize's deferred-transform cache entry is a weak
 // pointer, so a spawned actor has one); without one a reused slot could not be told apart.
 bool MakeHandle(uint8_t* obj, Handle* h, bool requireSerial)
 {
     *h = {};
-    if (!obj) return false;
     int32_t index = -1;
-    __try {
-        index = *reinterpret_cast<const int32_t*>(obj + kObjIndex);
-    } __except (EXCEPTION_EXECUTE_HANDLER) {
-        return false;
-    }
+    if (!obj || !util::SafeReadAt(obj, static_cast<ptrdiff_t>(kObjIndex), index)) return false;
     const uint8_t* o = nullptr;
     int32_t flags = 0, serial = 0;
     if (!ItemOf(index, &o, &flags, &serial) || o != obj || (flags & kItemDead) || (requireSerial && !serial)) return false;
@@ -430,12 +413,12 @@ bool Live(const Handle& h)
 bool HeldLive(const Entry& en)
 {
     if (!Live(en.actor)) return false;
-    __try {
-        const uint8_t* const a = en.actor.obj;
-        return *reinterpret_cast<uint8_t* const*>(a + kObjClass) == en.cls && !(a[kActorFinished] & 1) && !(a[kActorDestroying] & 2);
-    } __except (EXCEPTION_EXECUTE_HANDLER) {
-        return false;
-    }
+    const uint8_t* const a = en.actor.obj;
+    uint8_t* cls = nullptr;
+    uint8_t fin = 0, dest = 0;
+    return util::SafeReadAt(a, static_cast<ptrdiff_t>(kObjClass), cls) && cls == en.cls &&
+           util::SafeReadAt(a, static_cast<ptrdiff_t>(kActorFinished), fin) && !(fin & 1) &&
+           util::SafeReadAt(a, static_cast<ptrdiff_t>(kActorDestroying), dest) && !(dest & 2);
 }
 
 bool CallDestroy(uint8_t* a)
@@ -624,18 +607,17 @@ int Listeners(const uint8_t* world, uint32_t off, const char* what)
 {
     if (!off || !world) return -1;
     (void)what;
-    __try {
-        const uint8_t* const d = world + off;
-        const uint8_t* const data = *reinterpret_cast<const uint8_t* const*>(d);
-        const int32_t num = *reinterpret_cast<const int32_t*>(d + 8);
-        if (num < 0 || num > 4096 || (num && !data)) return -1;
-        int bound = 0;
-        for (int i = 0; i < num; ++i)
-            if (*reinterpret_cast<const uint64_t*>(data + 16 * i)) ++bound;
-        return bound;
-    } __except (EXCEPTION_EXECUTE_HANDLER) {
-        return -1;
+    const uint8_t* const d = world + off;
+    const uint8_t* data = nullptr;
+    int32_t num = -1;
+    if (!util::SafeReadAt(d, 0, data) || !util::SafeReadAt(d, 8, num) || num < 0 || num > 4096 || (num && !data)) return -1;
+    int bound = 0;
+    for (int i = 0; i < num; ++i) {
+        uint64_t entry = 0;
+        if (!util::SafeRead(data + 16 * i, entry)) return -1;
+        if (entry) ++bound;
     }
+    return bound;
 }
 
 // UWorld::SpawnActor's two broadcasts (OnActorPreSpawnInitialization, OnActorSpawned; both call sites redirected here).
@@ -681,13 +663,9 @@ void TellListeners(uint8_t* world, uint8_t* actor)
 // The held actor's root component's ComponentToWorld translation (what GetActorLocation returns), or null.
 double* RootLoc(uint8_t* actor)
 {
-    if (!g.rootOff || !g.locOff) return nullptr;
-    __try {
-        uint8_t* const root = *reinterpret_cast<uint8_t* const*>(actor + g.rootOff);
-        return root ? reinterpret_cast<double*>(root + g.locOff) : nullptr;
-    } __except (EXCEPTION_EXECUTE_HANDLER) {
-        return nullptr;
-    }
+    uint8_t* root = nullptr;
+    if (!g.rootOff || !g.locOff || !util::SafeReadAt(actor, static_cast<ptrdiff_t>(g.rootOff), root) || !root) return nullptr;
+    return reinterpret_cast<double*>(root + g.locOff);
 }
 // The actor still stands exactly where it was built (its root's translation equals the build transform's, compared as
 // numbers: a zero's sign is the only bit that may differ): then the root has no offset of its own and the stock SpawnActor
@@ -695,12 +673,8 @@ double* RootLoc(uint8_t* actor)
 bool AtBuildPlace(const Entry& en)
 {
     const double* const p = RootLoc(en.actor.obj);
-    if (!p) return false;
-    __try {
-        return p[0] == en.at[0] && p[1] == en.at[1] && p[2] == en.at[2];
-    } __except (EXCEPTION_EXECUTE_HANDLER) {
-        return false;
-    }
+    double cur[3]{};
+    return p && util::SafeCopyRead(cur, p, sizeof cur) && cur[0] == en.at[0] && cur[1] == en.at[1] && cur[2] == en.at[2];
 }
 // Why a held actor cannot be given to this create (0 = it can): 1 class, 2 scale, 3 parameters, 4 gone, 5 key off,
 // 6 not at its build place. s: the create's scale.
@@ -1007,13 +981,13 @@ bool CreateAheadDiscover(const GameModule& game, CreateAheadSites* out, const ch
     uint8_t* const fc = One(game, kFinishCallLead);
     if (!fc || !Within(fc, sc, kCallPairSpan)) return fail("the spawner's FinishSpawning call");
     out->finishCall = fc + kFinishCallAt;
-    out->spawnFn = RipTarget(out->spawnCall, 1, 5);
-    out->finishFn = RipTarget(out->finishCall, 1, 5);
+    out->spawnFn = pat::FollowCall(out->spawnCall);
+    out->finishFn = pat::FollowCall(out->finishCall);
     if (!game.text.Contains(out->spawnFn) || !game.text.Contains(out->finishFn)) return fail("the SpawnActor / FinishSpawning call targets");
     if (!MatchesAt(out->finishFn + kFinishHeadAt, ParsePattern(kFinishHead))) return fail("AActor::FinishSpawning's head (finished bit, root)");
     if (!(out->destroyFn = One(game, kDestroyBody))) return fail("AActor::K2_DestroyActor");
     if (!(out->destroyThunk = One(game, kDestroyThunk))) return fail("K2_DestroyActor's exec thunk (the vtable slot)");
-    memcpy(&out->destroySlot, out->destroyThunk + kDestroyThunkSlotAt, 4);
+    out->destroySlot = util::ReadUnaligned<uint32_t>(out->destroyThunk + kDestroyThunkSlotAt);
     const uint8_t* const walk = One(game, kWalk);
     if (!walk) return fail("the attach's cell reference walk");
     const uint8_t* const node = One(game, kWalkNode);
@@ -1027,41 +1001,38 @@ bool CreateAheadDiscover(const GameModule& game, CreateAheadSites* out, const ch
     out->pairedScale = const_cast<uint8_t*>(scale);
     // UWorld::SpawnActor's two broadcasts (held back inside a build)
     const Section fn{out->spawnFn, std::min(out->spawnFn + kSpawnFnSpan, game.text.end)};
-    const auto pre = FindAll(fn, ParsePattern(kPreSpawnBroadcast));
-    const auto post = FindAll(fn, ParsePattern(kSpawnedBroadcast));
-    if (pre.size() != 1 || post.size() != 1 || pre[0] > post[0]) return fail("UWorld::SpawnActor's two broadcasts");
-    out->preSpawnCall = pre[0] + kPreSpawnCallAt;
-    out->spawnedCall = post[0] + kSpawnedCallAt;
-    memcpy(&out->preSpawnDelegate, pre[0] + 4, 4);
-    memcpy(&out->spawnedDelegate, post[0] + 4, 4);
-    out->broadcastFn = RipTarget(out->spawnedCall, 1, 5);
-    if (!game.text.Contains(out->broadcastFn) || RipTarget(out->preSpawnCall, 1, 5) != out->broadcastFn)
+    uint8_t* const pre = pat::FindUnique(fn, kPreSpawnBroadcast);
+    uint8_t* const post = pat::FindUnique(fn, kSpawnedBroadcast);
+    if (!pre || !post || pre > post) return fail("UWorld::SpawnActor's two broadcasts");
+    out->preSpawnCall = pre + kPreSpawnCallAt;
+    out->spawnedCall = post + kSpawnedCallAt;
+    out->preSpawnDelegate = util::ReadUnaligned<uint32_t>(pre + 4);
+    out->spawnedDelegate = util::ReadUnaligned<uint32_t>(post + 4);
+    out->broadcastFn = pat::FollowCall(out->spawnedCall);
+    if (!game.text.Contains(out->broadcastFn) || pat::FollowCall(out->preSpawnCall) != out->broadcastFn)
         return fail("the broadcasts' target");
     // AActor::PostSpawnInitialize's CreationTime store: once in the exe, inside a function SpawnActor calls between the broadcasts
     const uint8_t* const ct = One(game, kCreationTime);
     bool ctCalled = false;
     for (const uint8_t* at = out->preSpawnCall + 5; ct && at + 5 <= out->spawnedCall && !ctCalled; ++at)
-        if (*at == 0xE8) {
-            const uint8_t* const t = RipTarget(const_cast<uint8_t*>(at), 1, 5);
-            ctCalled = Within(ct, t, kPostSpawnHeadSpan);
-        }
+        if (const uint8_t* const t = pat::FollowCall(at)) ctCalled = Within(ct, t, kPostSpawnHeadSpan);
     if (!ctCalled) return fail("AActor::PostSpawnInitialize's CreationTime store");
-    memcpy(&out->worldTimeOff, ct + kCreationWorldAt, 4);
-    memcpy(&out->creationTimeOff, ct + kCreationActorAt, 4);
+    out->worldTimeOff = util::ReadUnaligned<uint32_t>(ct + kCreationWorldAt);
+    out->creationTimeOff = util::ReadUnaligned<uint32_t>(ct + kCreationActorAt);
     // UWorld::DestroyActor (K2_DestroyActor's call): its two broadcasts, nothing else calling Broadcast that way in its span
-    const uint8_t* const dfn = RipTarget(out->destroyFn + sizeof(kDestroyBody) / 3 - 1, 1, 5);
+    const uint8_t* const dfn = pat::FollowCall(out->destroyFn + sizeof(kDestroyBody) / 3 - 1);
     if (!game.text.Contains(dfn)) return fail("UWorld::DestroyActor");
     uint8_t* hit[3] = {};
     uint32_t disp[3] = {};
     int nHit = 0;
     for (const uint8_t* at = dfn + 10; at + 5 <= std::min<const uint8_t*>(dfn + kDestroyFnSpan, game.text.end); ++at) {
-        if (*at != 0xE8 || RipTarget(const_cast<uint8_t*>(at), 1, 5) != out->broadcastFn) continue;
+        if (pat::FollowCall(at) != out->broadcastFn) continue;
         const uint8_t* const l = at - 10;  // lea rcx,[reg+disp32] (7 bytes, no SIB); mov rdx,reg (3 bytes)
         if ((l[0] == 0x48 || l[0] == 0x49) && l[1] == 0x8D && (l[2] & 0xF8) == 0x88 && (l[2] & 7) != 4 && (l[7] & 0xF0) == 0x40 &&
             l[8] == 0x8B && (l[9] & 0xF8) == 0xD0) {
             if (nHit < 3) {
                 hit[nHit] = const_cast<uint8_t*>(at);
-                memcpy(&disp[nHit], l + 3, 4);
+                disp[nHit] = util::ReadUnaligned<uint32_t>(l + 3);
             }
             ++nHit;
         }
@@ -1076,10 +1047,10 @@ bool CreateAheadDiscover(const GameModule& game, CreateAheadSites* out, const ch
     // ComponentToWorld translation, three doubles
     uint8_t* const box = One(game, kPawnBox);
     if (!box) return fail("the pawn index's box of a pawn (where it files a character)");
-    const uint32_t rootOff = *reinterpret_cast<const uint32_t*>(box + kPawnBoxRootAt);
-    const uint32_t locOff = *reinterpret_cast<const uint32_t*>(box + kPawnBoxLocAt);
+    const uint32_t rootOff = util::ReadUnaligned<uint32_t>(box + kPawnBoxRootAt);
+    const uint32_t locOff = util::ReadUnaligned<uint32_t>(box + kPawnBoxLocAt);
     if (rootOff != kRootComponent || locOff < 0x100 || locOff > 0x800 || (locOff & 7) ||
-        *reinterpret_cast<const uint32_t*>(box + kPawnBoxLoc2At) != locOff + 0x10)
+        util::ReadUnaligned<uint32_t>(box + kPawnBoxLoc2At) != locOff + 0x10)
         return fail("the pawn index's read of a pawn's place (root component, ComponentToWorld translation)");
     out->pawnBox = box;
     out->rootOff = rootOff;

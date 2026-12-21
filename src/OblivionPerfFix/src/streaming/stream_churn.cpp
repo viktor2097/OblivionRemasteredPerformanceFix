@@ -168,7 +168,6 @@ constexpr size_t kSmallBlockCall = 9, kEnterCall = 21, kBigBlockCall = 41, kLeav
 
 // d3d12.FastAllocator.MinPagesToRetain and PhysicsTreeTimeSlicing's Chaos variable: their registration (lea r8,[global] ... lea rdx,[name])
 // gives the int.
-constexpr char kLeaRdxPattern[] = "48 8D 15 ?? ?? ?? ??";
 constexpr char kLeaR8Pattern[] = "4C 8D 05 ?? ?? ?? ??";
 constexpr size_t kRegisterLookBack = 32;
 
@@ -1051,8 +1050,8 @@ volatile LONG* RegisteredIntCvar(const wchar_t* text)
     const Pattern leaR8 = ParsePattern(kLeaR8Pattern);
     uint8_t* global = nullptr;
     int n = 0;
-    for (uint8_t* r : FindAll(game.text, ParsePattern(kLeaRdxPattern))) {
-        if (RipTarget(r, 3, 7) != name) continue;
+    for (uint8_t* r : pat::FindRipLeaXrefs(game.text, name)) {
+        if (r[0] != 0x48 || r[2] != 0x15) continue;
         uint8_t* found = nullptr;
         for (uint8_t* at = r - leaR8.size(); at >= r - kRegisterLookBack && !found; --at)
             if (MatchesAt(at, leaR8)) found = RipTarget(at, 3, 7);
@@ -1124,27 +1123,24 @@ bool FindLumen()
             g.lumenGrowCall = call;
             g.lumenGrowOriginal = target;
             g.lumenGrowDiscovered = target;
-            const auto grows2 = FindAll(game.text, ParsePattern(kLumenGrowPattern2));
-            if (grows2.size() == 1) {
-                uint8_t* const call2 = grows2[0] + kLumenGrowCall2;
-                if (RipTarget(call2, 1, 5) == target) g.lumenGrowCall2 = call2;
+            if (uint8_t* const grow2 = pat::FindUnique(game.text, kLumenGrowPattern2)) {
+                uint8_t* const call2 = grow2 + kLumenGrowCall2;
+                if (pat::FollowCall(call2) == target) g.lumenGrowCall2 = call2;
             }
             // Discover FMemory::QuantizeSize, ResizeAllocation, and FMemory::Realloc directly from ResizeGrow for parallel large copies.
-            Section growBody{target, (std::min)(target + kResizeGrowSearch, game.text.end)};
-            const auto alignHits = FindAll(growBody, ParsePattern(kAlign8Store));
-            const auto qHits = FindAll(growBody, ParsePattern(kGrowQuantizeCall));
-            const auto raHits = FindAll(growBody, ParsePattern(kGrowResizeAllocCall));
-            if (alignHits.size() == 1 && qHits.size() == 1 && raHits.size() == 1) {
-                uint8_t* const qFn = RipTarget(qHits[0] + 9, 1, 5);
-                uint8_t* const raFn = RipTarget(raHits[0] + 8, 1, 5);
-                if (InText(qFn) && MatchesAt(qFn, ParsePattern(kQuantizeEntry)) && InText(raFn)) {
-                    Section raBody{raFn, (std::min)(raFn + 0x50, game.text.end)};
-                    const auto rHits = FindAll(raBody, ParsePattern(kResizeAllocReallocCall));
-                    if (rHits.size() == 1) {
-                        uint8_t* const rFn = RipTarget(rHits[0] + 4, 1, 5);
-                        Section rBody{rFn, (std::min)(rFn + 0x55, game.text.end)};
-                        if (InText(rFn) && MatchesAt(rFn, ParsePattern(kFMemoryReallocEntry)) &&
-                            !FindAll(rBody, ParsePattern(kFMemoryReallocTail)).empty()) {
+            const Section growBody{target, (std::min)(target + kResizeGrowSearch, game.text.end)};
+            uint8_t* const alignHit = pat::FindUnique(growBody, kAlign8Store);
+            uint8_t* const qHit = pat::FindUnique(growBody, kGrowQuantizeCall);
+            uint8_t* const raHit = pat::FindUnique(growBody, kGrowResizeAllocCall);
+            if (alignHit && qHit && raHit) {
+                uint8_t* const qFn = pat::FollowCall(qHit + 9);
+                uint8_t* const raFn = pat::FollowCall(raHit + 8);
+                if (qFn && InText(qFn) && MatchesAt(qFn, ParsePattern(kQuantizeEntry)) && raFn && InText(raFn)) {
+                    const Section raBody{raFn, (std::min)(raFn + 0x50, game.text.end)};
+                    if (uint8_t* const rHit = pat::FindUnique(raBody, kResizeAllocReallocCall)) {
+                        uint8_t* const rFn = pat::FollowCall(rHit + 4);
+                        if (rFn && InText(rFn) && MatchesAt(rFn, ParsePattern(kFMemoryReallocEntry)) &&
+                            !FindAll(Section{rFn, (std::min)(rFn + 0x55, game.text.end)}, ParsePattern(kFMemoryReallocTail)).empty()) {
                             g.lumenQuantizeFn = qFn;
                             g.lumenResizeAllocFn = raFn;
                             g.lumenReallocFn = rFn;

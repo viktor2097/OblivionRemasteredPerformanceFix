@@ -178,16 +178,16 @@ static void MapOpenSplitRun(const GameModule& game)
     // the key's own entry detours on test memory: the three steal shapes (6: two register pushes / sub; 5: mov [rsp+8],rbx;
     // 10: sub + cmp, the je after the trampoline reads the flags across its jump), run through hook and trampoline
     {
-        uint8_t* const mem = static_cast<uint8_t*>(VirtualAlloc(nullptr, 8192, MEM_COMMIT | MEM_RESERVE, PAGE_EXECUTE_READWRITE));
+        opf_test::ExecPage mem(8192);
         bool ok = mem != nullptr;
         if (ok) {
             static const uint8_t f6[] = {0x40, 0x56, 0x48, 0x83, 0xEC, 0x40, 0x48, 0x8D, 0x04, 0x11, 0x48, 0x83, 0xC4, 0x40, 0x5E, 0xC3};
             static const uint8_t f5[] = {0x48, 0x89, 0x5C, 0x24, 0x08, 0x48, 0x8D, 0x04, 0x11, 0x48, 0x8B, 0x5C, 0x24, 0x08, 0xC3};
             static const uint8_t f10[] = {0x48, 0x83, 0xEC, 0x38, 0x38, 0x91, 0x10, 0x00, 0x00, 0x00, 0x74, 0x0D, 0x88, 0x91, 0x10, 0x00,
                                           0x00, 0x00, 0xB0, 0x01, 0x48, 0x83, 0xC4, 0x38, 0xC3, 0x30, 0xC0, 0x48, 0x83, 0xC4, 0x38, 0xC3};
-            memcpy(mem, f6, sizeof f6);
-            memcpy(mem + 64, f5, sizeof f5);
-            memcpy(mem + 128, f10, sizeof f10);
+            mem.write(0, f6, sizeof f6);
+            mem.write(64, f5, sizeof f5);
+            mem.write(128, f10, sizeof f10);
             using Add = uint64_t (*)(uint64_t, uint64_t);
             using Set = uint8_t (*)(uint8_t*, uint8_t);
             static Add t6 = nullptr, t5 = nullptr;
@@ -204,12 +204,11 @@ static void MapOpenSplitRun(const GameModule& game)
             if (ok) {
                 uint8_t obj[0x20] = {};
                 obj[0x10] = 3;
-                const uint64_t r6 = reinterpret_cast<Add>(mem)(5, 7), r5 = reinterpret_cast<Add>(mem + 64)(5, 7);
-                const uint8_t same = reinterpret_cast<Set>(mem + 128)(obj, 3);
-                const uint8_t changed = reinterpret_cast<Set>(mem + 128)(obj, 9);
+                const uint64_t r6 = mem.as<Add>()(5, 7), r5 = mem.as<Add>(64)(5, 7);
+                const uint8_t same = mem.as<Set>(128)(obj, 3);
+                const uint8_t changed = mem.as<Set>(128)(obj, 9);
                 ok = r6 == 112 && r5 == 212 && same == 10 && changed == 11 && obj[0x10] == 9;
             }
-            VirtualFree(mem, 0, MEM_RELEASE);
         }
         Check(ok, "MapOpenSplit: its entry detours (6, 5 and 10 bytes) run hook, trampoline and the rest of the function correctly");
     }

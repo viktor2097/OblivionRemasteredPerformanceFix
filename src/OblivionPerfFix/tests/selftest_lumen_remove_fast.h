@@ -119,20 +119,20 @@ static bool RunStockUploadCopy(const GameModule& game, const uint8_t* lsd, uint8
     constexpr uint32_t kEndRva = 0x1F4207Eu;
     constexpr size_t kCodeLen = kEndRva - kStartRva;  // 0x1BB bytes
 
-    uint8_t* const mem = static_cast<uint8_t*>(VirtualAlloc(nullptr, 4096, MEM_COMMIT | MEM_RESERVE, PAGE_EXECUTE_READWRITE));
+    opf_test::ExecPage mem(4096);
     if (!mem) return false;
-    memset(mem, 0xCC, 4096);
+    mem.fill(0xCC);
 
     // Local 0.5f constant at mem + 0x700
     const uint32_t halfBits = 0x3F000000u;
-    memcpy(mem + 0x700, &halfBits, 4);
+    mem.write(0x700, &halfBits, 4);
 
     // Build wrapper at mem + 0x000:
     // void Run(const uint8_t* lsd [rcx], uint8_t* ub [rdx])
     // Sets up rbp frame with [rbp-60h] = stock null FLumenPrimitiveGroup, rdi = lsd, rbx = ub,
     // falls straight into copied stock 0x1F41EC3..0x1F4207E, then epilogue at 0x1F4207E offset!
-    uint8_t* m = mem;
-    const auto Put = [&m](std::initializer_list<uint8_t> b) { for (uint8_t x : b) *m++ = x; };
+    uint8_t* m = mem.ptr();
+    const auto Put = [&m](std::initializer_list<uint8_t> b) { opf_test::EmitBytes(m, b); };
     Put({0x55, 0x53, 0x56, 0x57, 0x41, 0x54, 0x41, 0x55, 0x41, 0x56, 0x41, 0x57});  // 8 pushes (64B) + ret (8B) = 72B
     Put({0x48, 0x81, 0xEC, 0x18, 0x01, 0x00, 0x00});  // sub rsp, 118h (total 280+72 = 352, 16-aligned!)
     Put({0x48, 0x8D, 0xAC, 0x24, 0x00, 0x01, 0x00, 0x00});  // lea rbp, [rsp+100h] -> [rbp-80h]..[rbp-10h] in stack frame!
@@ -155,18 +155,16 @@ static bool RunStockUploadCopy(const GameModule& game, const uint8_t* lsd, uint8
     uint8_t* const body = m;
     memcpy(body, game.base + kStartRva, kCodeLen);
     // Relocate movss xmm4, [rip+disp32] at body + (0x1F41EDE - 0x1F41EC3) = body + 27 to mem + 0x700.
-    const int32_t halfDisp = static_cast<int32_t>((mem + 0x700) - (body + 27 + 8));
-    memcpy(body + 27 + 4, &halfDisp, 4);
+    opf_test::PatchRel32(body + 27 + 4, mem + 0x700);
     m = body + kCodeLen;  // corresponds to 0x1F4207E!
 
     // Epilogue
     Put({0x48, 0x81, 0xC4, 0x18, 0x01, 0x00, 0x00});
     Put({0x41, 0x5F, 0x41, 0x5E, 0x41, 0x5D, 0x41, 0x5C, 0x5F, 0x5E, 0x5B, 0x5D, 0xC3});
-    FlushInstructionCache(GetCurrentProcess(), mem, 4096);
+    mem.flush();
 
     using RunFn = void (*)(const uint8_t*, uint8_t*);
-    reinterpret_cast<RunFn>(mem)(lsd, ub);
-    VirtualFree(mem, 0, MEM_RELEASE);
+    mem.as<RunFn>()(lsd, ub);
     return true;
 }
 
@@ -177,28 +175,23 @@ static bool RunStockLoopBCopy(const GameModule& game, uint8_t* scene, int32_t* c
     constexpr uint32_t kEndRva = 0x1F9662Fu;
     constexpr size_t kCodeLen = kEndRva - kStartRva;  // 0x3DF bytes
 
-    uint8_t* const mem = static_cast<uint8_t*>(VirtualAlloc(nullptr, 8192, MEM_COMMIT | MEM_RESERVE, PAGE_EXECUTE_READWRITE));
+    opf_test::ExecPage mem(8192);
     if (!mem) return false;
-    memset(mem, 0xCC, 8192);
+    mem.fill(0xCC);
 
     // Local constant {FLT_MAX, FLT_MAX, FLT_MAX, -FLT_MAX} at mem + 0x800 (16-byte aligned).
     const uint32_t kBoundsConst[4] = {0x7F7FFFFFu, 0x7F7FFFFFu, 0x7F7FFFFFu, 0xFF7FFFFFu};
-    memcpy(mem + 0x800, kBoundsConst, 16);
+    mem.write(0x800, kBoundsConst, 16);
 
     // Trampolines to real mapped game helpers at mem + 0x820 and mem + 0x840:
     // 0x1F35900 (RemoveMeshCards early-out for MeshCardsIndex < 0)
     // 0xDA43B0 (TBitArray::SetRange)
-    auto writeJmp = [](uint8_t* p, const void* dst) {
-        const uint8_t j[6] = {0xFF, 0x25, 0, 0, 0, 0};
-        memcpy(p, j, 6);
-        memcpy(p + 6, &dst, 8);
-    };
-    writeJmp(mem + 0x820, game.base + 0x1F35900u);
-    writeJmp(mem + 0x840, game.base + 0x0DA43B0u);
+    opf_test::EmitJmpAbs(mem + 0x820, game.base + 0x1F35900u);
+    opf_test::EmitJmpAbs(mem + 0x840, game.base + 0x0DA43B0u);
 
     // Wrapper at mem + 0x000: void Run(uint8_t* scene [rcx], int32_t* cur [rdx], int32_t* end [r8])
-    uint8_t* m = mem;
-    const auto Put = [&m](std::initializer_list<uint8_t> b) { for (uint8_t x : b) *m++ = x; };
+    uint8_t* m = mem.ptr();
+    const auto Put = [&m](std::initializer_list<uint8_t> b) { opf_test::EmitBytes(m, b); };
     Put({0x55, 0x53, 0x56, 0x57, 0x41, 0x54, 0x41, 0x55, 0x41, 0x56, 0x41, 0x57});  // 8 pushes (64B) + ret (8B) = 72B
     Put({0x48, 0x81, 0xEC, 0x08, 0x03, 0x00, 0x00});  // sub rsp, 308h (308+48 = 350, 16-aligned!)
     Put({0x0F, 0x29, 0xB4, 0x24, 0xF0, 0x02, 0x00, 0x00});  // movaps [rsp+2F0h], xmm6 (Windows x64 nonvolatile!)
@@ -218,25 +211,19 @@ static bool RunStockLoopBCopy(const GameModule& game, uint8_t* scene, int32_t* c
     // 1) 0x1F96270 (body + 0x20): call 0x1F35900 -> mem + 0x820
     // 2) 0x1F9648E (body + 0x23E): movaps xmm6, [rip+disp32] -> mem + 0x800
     // 3) 0x1F9656E (body + 0x31E): call 0xDA43B0 -> mem + 0x840
-    {
-        const int32_t d1 = static_cast<int32_t>((mem + 0x820) - (body + 0x20 + 5));
-        memcpy(body + 0x20 + 1, &d1, 4);
-        const int32_t d2 = static_cast<int32_t>((mem + 0x800) - (body + 0x23E + 7));
-        memcpy(body + 0x23E + 3, &d2, 4);
-        const int32_t d3 = static_cast<int32_t>((mem + 0x840) - (body + 0x31E + 5));
-        memcpy(body + 0x31E + 1, &d3, 4);
-    }
+    opf_test::PatchRel32(body + 0x20 + 1, mem + 0x820);
+    opf_test::PatchRel32(body + 0x23E + 3, mem + 0x800);
+    opf_test::PatchRel32(body + 0x31E + 1, mem + 0x840);
     m = body + kCodeLen;
 
     // Epilogue
     Put({0x0F, 0x28, 0xB4, 0x24, 0xF0, 0x02, 0x00, 0x00});  // movaps xmm6, [rsp+2F0h]
     Put({0x48, 0x81, 0xC4, 0x08, 0x03, 0x00, 0x00});
     Put({0x41, 0x5F, 0x41, 0x5E, 0x41, 0x5D, 0x41, 0x5C, 0x5F, 0x5E, 0x5B, 0x5D, 0xC3});
-    FlushInstructionCache(GetCurrentProcess(), mem, 8192);
+    mem.flush();
 
     using RunFn = void (*)(uint8_t*, int32_t*, int32_t*);
-    reinterpret_cast<RunFn>(mem)(scene, cur, end);
-    VirtualFree(mem, 0, MEM_RELEASE);
+    mem.as<RunFn>()(scene, cur, end);
     return true;
 }
 

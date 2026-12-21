@@ -106,7 +106,7 @@ constexpr char kRecreate[] =
 constexpr uint8_t kRecreatePrologue[8] = {0x40, 0x53, 0x41, 0x56, 0x48, 0x83, 0xEC, 0x48};
 constexpr size_t kRecreateSim = 11, kRecreateSim2 = 42, kRecreateGetMesh = 0x5A;  // the sim's two compares (review S3-2: equal)
 constexpr char kAssetNum[] = "41 83 BE ?? ?? 00 00 00 0F 8E";  // cmp dword [r14+Num],0; jle (after the mesh's async-property wait)
-constexpr size_t kOuterOff = 0x20;  // UObjectBase::OuterPrivate
+constexpr size_t kOuterOff = ue::kObjOuter;  // UObjectBase::OuterPrivate
 // UnfreezeClothCarry: RecreateClothingActors' world test: mov rax,[rbx+WorldPrivate]; test rax,rax; jne; mov rcx,rbx;
 // call GetWorld_Uncached; test rax,rax; je; test byte [rax+bit],mask; je; cmp qword [rax+PhysicsScene],0; je
 constexpr char kWorldTest[] =
@@ -147,12 +147,13 @@ bool WeakExistsInArray(const uint64_t* weak)
     const int32_t index = static_cast<int32_t>(*weak & 0xFFFFFFFFu), serial = static_cast<int32_t>(*weak >> 32);
     if (!g_objArray || index < 0 || serial == 0) return false;
     __try {
-        if (index >= *reinterpret_cast<const int32_t*>(g_objArray + 0x24)) return false;
-        const uint8_t* const* const chunks = *reinterpret_cast<const uint8_t* const* const*>(g_objArray + 0x10);
+        if (index >= *reinterpret_cast<const int32_t*>(g_objArray + menu_ue::kArrayNum)) return false;
+        const uint8_t* const* const chunks = *reinterpret_cast<const uint8_t* const* const*>(g_objArray + menu_ue::kArrayObjects);
         const uint8_t* const chunk = chunks ? chunks[index >> 16] : nullptr;
         if (!chunk) return false;
-        const uint8_t* const item = chunk + static_cast<size_t>(index & 0xFFFF) * 24;
-        return *reinterpret_cast<void* const*>(item) != nullptr && *reinterpret_cast<const int32_t*>(item + 0x10) == serial;
+        const uint8_t* const item = chunk + static_cast<size_t>(index & 0xFFFF) * menu_ue::kItemSize;
+        return *reinterpret_cast<void* const*>(item) != nullptr &&
+               *reinterpret_cast<const int32_t*>(item + menu_ue::kItemSerial) == serial;
     } __except (EXCEPTION_EXECUTE_HANDLER) {
         return true;  // unreadable: treated as existing (the game's walk)
     }
@@ -568,14 +569,12 @@ bool Fail(const char* why)
 bool UnfreezeClothLocate(const GameModule& game, UnfreezeClothSites* out, const char** why)
 {
     *out = {};
-    const auto gates = FindAll(game.text, ParsePattern(kGate));
-    if (gates.size() != 1) { *why = "the restore's cloth walk gate not found once"; return false; }
-    uint8_t* const g = gates[0];
-    const auto recs = FindAll(game.text, ParsePattern(kRecreate));
-    if (recs.size() != 1) { *why = "RecreateClothingActors not found once"; return false; }
-    uint8_t* const r = recs[0];
+    uint8_t* const g = pat::FindUnique(game.text, kGate);
+    if (!g) { *why = "the restore's cloth walk gate not found once"; return false; }
+    uint8_t* const r = pat::FindUnique(game.text, kRecreate);
+    if (!r) { *why = "RecreateClothingActors not found once"; return false; }
     uint8_t* const wc = g + kWalkCall;
-    if (wc[0] != 0x48 || wc[1] != 0x8B || wc[2] != 0x0B || wc[3] != 0xE8 || RipTarget(wc + 3, 1, 5) != r) {
+    if (wc[0] != 0x48 || wc[1] != 0x8B || wc[2] != 0x0B || pat::FollowCall(wc + 3) != r) {
         *why = "the walk's call is not RecreateClothingActors";
         return false;
     }
@@ -592,7 +591,7 @@ bool UnfreezeClothLocate(const GameModule& game, UnfreezeClothSites* out, const 
     // GetComponents: the call between the walk's class checks (E8 at pattern + 0x113 or + 0x10C: the non-ActorComponent branch)
     uint8_t* getComps = nullptr;
     for (size_t i = 0xF0; i < 0x130 && !getComps; ++i)
-        if (g[i] == 0xEB && g[i + 1] == 0x05 && g[i + 2] == 0xE8) getComps = RipTarget(g + i + 2, 1, 5);
+        if (g[i] == 0xEB && g[i + 1] == 0x05) getComps = pat::FollowCall(g + i + 2);
     if (!getComps || !game.text.Contains(getComps)) { *why = "the walk's GetComponents call not found"; return false; }
     const Pattern po = ParsePattern(kOwned);
     const uint8_t* owned = nullptr;
@@ -602,21 +601,19 @@ bool UnfreezeClothLocate(const GameModule& game, UnfreezeClothSites* out, const 
     out->gate = g + kGateTest;
     out->walkCall = wc + 3;
     out->recreate = r;
-    out->getMesh = RipTarget(r + kRecreateGetMesh, 1, 5);
-    out->getLevels = RipTarget(g + kGateLevels, 1, 5);
-    out->makeWeak = RipTarget(g + kWeakMakeCall, 1, 5);
-    out->getWeak = RipTarget(g + kWeakGetCall, 1, 5);
+    out->getMesh = pat::FollowCall(r + kRecreateGetMesh);
+    out->getLevels = pat::FollowCall(g + kGateLevels);
+    out->makeWeak = pat::FollowCall(g + kWeakMakeCall);
+    out->getWeak = pat::FollowCall(g + kWeakGetCall);
     out->getComps = getComps;
-    memcpy(&out->bitOff, g + kGateTest + 2, 4);
+    out->bitOff = util::ReadUnaligned<uint32_t>(g + kGateTest + 2);
     out->bitMask = g[kGateTest + 6];
-    memcpy(&out->simOff, r + kRecreateSim, 4);
-    uint32_t sim2 = 0;
-    memcpy(&sim2, r + kRecreateSim2, 4);
-    if (sim2 != out->simOff) { *why = "RecreateClothingActors' two simulation compares differ"; return false; }
-    memcpy(&out->numOff, num + 3, 4);
-    memcpy(&out->actorsOff, g + kGateActors + 3, 4);
-    memcpy(&out->actorNumOff, g + kGateActorNum + 3, 4);
-    memcpy(&out->ownedOff, owned + 3, 4);
+    out->simOff = util::ReadUnaligned<uint32_t>(r + kRecreateSim);
+    if (util::ReadUnaligned<uint32_t>(r + kRecreateSim2) != out->simOff) { *why = "RecreateClothingActors' two simulation compares differ"; return false; }
+    out->numOff = util::ReadUnaligned<uint32_t>(num + 3);
+    out->actorsOff = util::ReadUnaligned<uint32_t>(g + kGateActors + 3);
+    out->actorNumOff = util::ReadUnaligned<uint32_t>(g + kGateActorNum + 3);
+    out->ownedOff = util::ReadUnaligned<uint32_t>(owned + 3);
     out->restore = PrimaryFunction(game, g);
     // UnfreezeClothCarry's reads (optional: none found = no carry)
     {
@@ -627,24 +624,20 @@ bool UnfreezeClothLocate(const GameModule& game, UnfreezeClothSites* out, const 
             if (MatchesAt(r + i, pw)) { if (!wt) wt = r + i; ++nw; }
             if (MatchesAt(r + i, pa)) { if (!ar) ar = r + i; ++na; }
         }
-        const uint8_t* const gw = nw == 1 ? RipTarget(wt + kWorldTestCall, 1, 5) : nullptr;
+        const uint8_t* const gw = nw == 1 ? pat::FollowCall(wt + kWorldTestCall) : nullptr;
         if (nw == 1 && na == 1 && gw && game.text.Contains(gw) && MatchesAt(gw, pg)) {
-            uint32_t bit = 0;
-            memcpy(&out->worldOff, wt + 3, 4);
-            memcpy(&bit, wt + kWorldTestBit + 2, 4);
-            memcpy(&out->sceneOff, wt + kWorldTestScene + 3, 4);
-            memcpy(&out->allowOff, ar + 2, 4);
-            memcpy(&out->regFlagOff, ar + 0x19 + 2, 4);
-            memcpy(&out->ownerOff, gw + 0x0C, 4);
+            const uint32_t bit = util::ReadUnaligned<uint32_t>(wt + kWorldTestBit + 2);
+            out->worldOff = util::ReadUnaligned<uint32_t>(wt + 3);
+            out->sceneOff = util::ReadUnaligned<uint32_t>(wt + kWorldTestScene + 3);
+            out->allowOff = util::ReadUnaligned<uint32_t>(ar + 2);
+            out->regFlagOff = util::ReadUnaligned<uint32_t>(ar + 0x19 + 2);
+            out->ownerOff = util::ReadUnaligned<uint32_t>(gw + 0x0C);
             const uint8_t mask = wt[kWorldTestBit + 6];
             {   // ComponentToWorld (dlgclose4): the translation's two loads 0x10 apart, the transform 0x20 before it
-                const auto xr = FindAll(game.text, ParsePattern(kXfRead));
-                uint32_t loc = 0, loc2 = 0;
-                if (xr.size() == 1) {
-                    memcpy(&loc, xr[0] + kXfReadLoc, 4);
-                    memcpy(&loc2, xr[0] + kXfReadLoc2, 4);
-                }
-                out->xfOff = xr.size() == 1 && loc2 == loc + 0x10 && loc >= 0x120 && loc <= 0x800 && !(loc & 7) ? loc - 0x20 : 0;
+                const uint8_t* const xr = pat::FindUnique(game.text, kXfRead);
+                const uint32_t loc = xr ? util::ReadUnaligned<uint32_t>(xr + kXfReadLoc) : 0;
+                const uint32_t loc2 = xr ? util::ReadUnaligned<uint32_t>(xr + kXfReadLoc2) : 0;
+                out->xfOff = xr && loc2 == loc + 0x10 && loc >= 0x120 && loc <= 0x800 && !(loc & 7) ? loc - 0x20 : 0;
             }
             if (!out->xfOff || bit != out->bitOff || mask != out->bitMask || out->worldOff > 0x1000 || out->sceneOff > 0x2000 || out->allowOff > 0x4000 ||
                 out->regFlagOff > 0x1000 || out->ownerOff > 0x1000)

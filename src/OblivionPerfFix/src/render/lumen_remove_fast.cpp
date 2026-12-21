@@ -1867,11 +1867,11 @@ bool DiscoverAll(const GameModule& game, DiscoveredSites* out, const char** why)
 
     // 1. Consolidate sort call & entry prologue (0x370A500 = sortCall - 0x54)
     {
-        const auto h = FindAll(game.text, ParsePattern(kConsolidateSortPat));
-        if (h.size() != 1) return fail("Consolidate sort site not found once");
-        out->sortCall = h[0] + kConsolidateSortCallOff;
-        out->sortOrig = RipTarget(out->sortCall, 1, 5);
-        if (!game.text.Contains(out->sortOrig)) return fail("Consolidate sort target out of text");
+        uint8_t* const h = pat::FindUnique(game.text, kConsolidateSortPat);
+        if (!h) return fail("Consolidate sort site not found once");
+        out->sortCall = h + kConsolidateSortCallOff;
+        out->sortOrig = pat::FollowCall(out->sortCall);
+        if (!out->sortOrig || !game.text.Contains(out->sortOrig)) return fail("Consolidate sort target out of text");
         uint8_t* const entry = out->sortCall - kConsolidateEntryBackOff;
         if (!game.text.Contains(entry) || !MatchesAt(entry, ParsePattern(kConsolidateEntryPat)))
             return fail("Consolidate entry prologue mismatch");
@@ -1880,56 +1880,54 @@ bool DiscoverAll(const GameModule& game, DiscoveredSites* out, const char** why)
 
     // 2. PendingFreeSpans resize call
     {
-        const auto h = FindAll(game.text, ParsePattern(kPendingResizePat));
-        if (h.size() != 1) return fail("PendingFreeSpans resize site not found once");
-        out->pendingCall = h[0] + kPendingResizeCallOff;
-        out->pendingOrig = RipTarget(out->pendingCall, 1, 5);
-        if (!game.text.Contains(out->pendingOrig)) return fail("PendingFreeSpans resize target out of text");
+        uint8_t* const h = pat::FindUnique(game.text, kPendingResizePat);
+        if (!h) return fail("PendingFreeSpans resize site not found once");
+        out->pendingCall = h + kPendingResizeCallOff;
+        out->pendingOrig = pat::FollowCall(out->pendingCall);
+        if (!out->pendingOrig || !game.text.Contains(out->pendingOrig)) return fail("PendingFreeSpans resize target out of text");
     }
 
     // 3. ChangedGroups reset call (anchored after 0x1FE49D3)
     {
-        const auto h = FindAll(game.text, ParsePattern(kChangedResetPat));
-        if (h.size() != 1) return fail("ChangedGroups reset site not found once");
-        out->changedCall = h[0] + kChangedResetCallOff;
-        out->changedOrig = RipTarget(out->changedCall, 1, 5);
-        if (!game.text.Contains(out->changedOrig)) return fail("ChangedGroups reset target out of text");
+        uint8_t* const h = pat::FindUnique(game.text, kChangedResetPat);
+        if (!h) return fail("ChangedGroups reset site not found once");
+        out->changedCall = h + kChangedResetCallOff;
+        out->changedOrig = pat::FollowCall(out->changedCall);
+        if (!out->changedOrig || !game.text.Contains(out->changedOrig)) return fail("ChangedGroups reset target out of text");
     }
 
     // 4. PrimitiveGroupUpload site
     {
-        const auto h = FindAll(game.text, ParsePattern(kUploadSitePat));
-        if (h.size() != 1) return fail("PrimitiveGroupUpload site not found once");
-        out->uploadPatch = h[0] + kUploadPatchOff;
-        out->uploadExit = RipTarget(h[0] + kUploadJeOff, 2, 6);
+        uint8_t* const h = pat::FindUnique(game.text, kUploadSitePat);
+        if (!h) return fail("PrimitiveGroupUpload site not found once");
+        out->uploadPatch = h + kUploadPatchOff;
+        out->uploadExit = RipTarget(h + kUploadJeOff, 2, 6);
         if (!game.text.Contains(out->uploadExit)) return fail("PrimitiveGroupUpload exit out of text");
         const uint8_t* const halfPtr = RipTarget(out->uploadPatch, 4, 8);
-        if (!game.rdata.Contains(halfPtr) || *reinterpret_cast<const uint32_t*>(halfPtr) != 0x3F000000u)
+        if (!game.rdata.Contains(halfPtr) || util::ReadUnaligned<uint32_t>(halfPtr) != 0x3F000000u)
             return fail("PrimitiveGroupUpload 0.5f constant mismatch");
     }
 
     // 5. Loop A hash insert + rehash + ordered-array reserve
     {
-        const auto h = FindAll(game.text, ParsePattern(kLoopAInsertPat));
-        if (h.size() != 1) return fail("Loop A hash insert site not found once");
-        out->loopAInsertCall = h[0] + kLoopAInsertCallOff;
-        out->hashInsertOrig = RipTarget(out->loopAInsertCall, 1, 5);
-        if (!game.text.Contains(out->hashInsertOrig) || !game.text.Contains(out->hashInsertOrig + kHashRehashSearchLen))
+        uint8_t* const h = pat::FindUnique(game.text, kLoopAInsertPat);
+        if (!h) return fail("Loop A hash insert site not found once");
+        out->loopAInsertCall = h + kLoopAInsertCallOff;
+        out->hashInsertOrig = pat::FollowCall(out->loopAInsertCall);
+        if (!out->hashInsertOrig || !game.text.Contains(out->hashInsertOrig) ||
+            !game.text.Contains(out->hashInsertOrig + kHashRehashSearchLen))
             return fail("Loop A hash insert target out of text");
-        const Pattern rehashPat = ParsePattern(kHashRehashCallPat);
-        const Section insertRange{out->hashInsertOrig, out->hashInsertOrig + kHashRehashSearchLen};
-        const auto rh = FindAll(insertRange, rehashPat);
-        if (rh.size() != 1) return fail("Loop A HashRehash call not found once");
-        out->hashRehash = RipTarget(rh[0] + kHashRehashCallOff, 1, 5);
-        if (!game.text.Contains(out->hashRehash)) return fail("Loop A HashRehash target out of text");
+        uint8_t* const rh = pat::FindUnique(Section{out->hashInsertOrig, out->hashInsertOrig + kHashRehashSearchLen},
+                                            kHashRehashCallPat);
+        if (!rh) return fail("Loop A HashRehash call not found once");
+        out->hashRehash = pat::FollowCall(rh + kHashRehashCallOff);
+        if (!out->hashRehash || !game.text.Contains(out->hashRehash)) return fail("Loop A HashRehash target out of text");
 
         // Resolve TConcurrentLinearArrayAllocator::Reserve(4B) via exact match to arrGrow's ResizeAllocation target.
-        uint8_t* const arrGrow = RipTarget(h[0] + kLoopAArrGrowCallOff, 1, 5);
-        if (game.text.Contains(arrGrow) && game.text.Contains(arrGrow + 0x70)) {
-            const Section growRange{arrGrow, arrGrow + 0x70};
-            const auto gt = FindAll(growRange, ParsePattern(kArrGrowTailPat));
-            if (gt.size() == 1) {
-                uint8_t* const resizeAlloc = RipTarget(gt[0] + kArrGrowTailJmpOff, 1, 5);
+        uint8_t* const arrGrow = pat::FollowCall(h + kLoopAArrGrowCallOff);
+        if (arrGrow && game.text.Contains(arrGrow) && game.text.Contains(arrGrow + 0x70)) {
+            if (uint8_t* const gt = pat::FindUnique(Section{arrGrow, arrGrow + 0x70}, kArrGrowTailPat)) {
+                uint8_t* const resizeAlloc = RipTarget(gt + kArrGrowTailJmpOff, 1, 5);
                 uint8_t* matched = nullptr;
                 int count = 0;
                 for (uint8_t* cand : FindAll(game.text, ParsePattern(kArrReserve4Pat))) {
@@ -1945,51 +1943,51 @@ bool DiscoverAll(const GameModule& game, DiscoveredSites* out, const char** why)
 
     // 6. Loop B head + back-edge + RemoveMeshCards negative-card early-return check
     {
-        const auto h = FindAll(game.text, ParsePattern(kLoopBHeadPat));
-        if (h.size() != 1) return fail("Loop B head site not found once");
-        out->loopBHead = h[0];
+        uint8_t* const h = pat::FindUnique(game.text, kLoopBHeadPat);
+        if (!h) return fail("Loop B head site not found once");
+        out->loopBHead = h;
         if (!game.text.Contains(out->loopBHead + kLoopBExitOff + 8)) return fail("Loop B body out of text");
         if (!MatchesAt(out->loopBHead + kLoopBBackEdgeOff, ParsePattern(kLoopBBackEdgePat)))
             return fail("Loop B back-edge mismatch");
         if (RipTarget(out->loopBHead + kLoopBBackEdgeOff + kLoopBBackJneOff, 2, 6) != out->loopBHead)
             return fail("Loop B back-edge target mismatch");
         out->loopBExit = out->loopBHead + kLoopBExitOff;
-        uint8_t* const removeCards = RipTarget(out->loopBHead + kLoopBRemoveCardsCallOff, 1, 5);
-        if (!game.text.Contains(removeCards) || !game.text.Contains(removeCards + 0x60) ||
+        uint8_t* const removeCards = pat::FollowCall(out->loopBHead + kLoopBRemoveCardsCallOff);
+        if (!removeCards || !game.text.Contains(removeCards) || !game.text.Contains(removeCards + 0x60) ||
             !MatchesAt(removeCards + kRemoveCardsNegEarlyOff, ParsePattern(kRemoveCardsNegEarlyPat)))
             return fail("Loop B RemoveMeshCards early-out mismatch");
     }
 
     // 7. Single-Pass Fused Loop A entry + helper functions (heightfield remove, PendingGrow, ChangedBitsAdd, ChangedGrow)
     {
-        const auto h = FindAll(game.text, ParsePattern(kLoopAEntryPat));
-        if (h.size() != 1) return fail("Loop A entry site not found once");
-        out->loopAEntry = h[0];
+        uint8_t* const h = pat::FindUnique(game.text, kLoopAEntryPat);
+        if (!h) return fail("Loop A entry site not found once");
+        out->loopAEntry = h;
         uint8_t* const jeTarget = RipTarget(out->loopAEntry + kLoopAEntryJeOff, 2, 6);
         if (!game.text.Contains(jeTarget) || jeTarget <= out->loopAEntry || jeTarget >= out->loopBHead)
             return fail("Loop A entry je target mismatch");
 
         const Section loopARange{out->loopAEntry, out->loopBHead};
-        const auto hf = FindAll(loopARange, ParsePattern(kLoopAHeightfieldPat));
-        if (hf.size() != 1) return fail("Loop A HeightfieldRemove call not found once");
-        out->heightfieldRemove = RipTarget(hf[0] + kLoopAHeightfieldCallOff, 1, 5);
-        if (!game.text.Contains(out->heightfieldRemove)) return fail("HeightfieldRemove target out of text");
+        uint8_t* const hf = pat::FindUnique(loopARange, kLoopAHeightfieldPat);
+        if (!hf) return fail("Loop A HeightfieldRemove call not found once");
+        out->heightfieldRemove = pat::FollowCall(hf + kLoopAHeightfieldCallOff);
+        if (!out->heightfieldRemove || !game.text.Contains(out->heightfieldRemove)) return fail("HeightfieldRemove target out of text");
 
         const Section loopBRange{out->loopBHead, out->loopBExit};
-        const auto pg = FindAll(loopBRange, ParsePattern(kLoopBPendingGrowPat));
-        if (pg.size() != 1) return fail("Loop B PendingGrow call not found once");
-        out->pendingGrow = RipTarget(pg[0] + kLoopBPendingGrowCallOff, 1, 5);
-        if (!game.text.Contains(out->pendingGrow)) return fail("PendingGrow target out of text");
+        uint8_t* const pg = pat::FindUnique(loopBRange, kLoopBPendingGrowPat);
+        if (!pg) return fail("Loop B PendingGrow call not found once");
+        out->pendingGrow = pat::FollowCall(pg + kLoopBPendingGrowCallOff);
+        if (!out->pendingGrow || !game.text.Contains(out->pendingGrow)) return fail("PendingGrow target out of text");
 
-        const auto cb = FindAll(loopBRange, ParsePattern(kLoopBChangedBitsAddPat));
-        if (cb.size() != 1) return fail("Loop B ChangedBitsAdd call not found once");
-        out->changedBitsAdd = RipTarget(cb[0] + kLoopBChangedBitsAddCallOff, 1, 5);
-        if (!game.text.Contains(out->changedBitsAdd)) return fail("ChangedBitsAdd target out of text");
+        uint8_t* const cb = pat::FindUnique(loopBRange, kLoopBChangedBitsAddPat);
+        if (!cb) return fail("Loop B ChangedBitsAdd call not found once");
+        out->changedBitsAdd = pat::FollowCall(cb + kLoopBChangedBitsAddCallOff);
+        if (!out->changedBitsAdd || !game.text.Contains(out->changedBitsAdd)) return fail("ChangedBitsAdd target out of text");
 
-        const auto cg = FindAll(loopBRange, ParsePattern(kLoopBChangedGrowPat));
-        if (cg.size() != 1) return fail("Loop B ChangedGrow call not found once");
-        out->changedGrow = RipTarget(cg[0] + kLoopBChangedGrowCallOff, 1, 5);
-        if (!game.text.Contains(out->changedGrow)) return fail("ChangedGrow target out of text");
+        uint8_t* const cg = pat::FindUnique(loopBRange, kLoopBChangedGrowPat);
+        if (!cg) return fail("Loop B ChangedGrow call not found once");
+        out->changedGrow = pat::FollowCall(cg + kLoopBChangedGrowCallOff);
+        if (!out->changedGrow || !game.text.Contains(out->changedGrow)) return fail("ChangedGrow target out of text");
 
         if (!out->arrReserve) return fail("TConcurrentLinearArrayAllocator::Reserve not resolved");
     }
@@ -2115,36 +2113,23 @@ bool InstallLumenRemoveFast(bool beforeGameCode)
     g_changedBitsAdd = reinterpret_cast<ChangedBitsAddFn>(s.changedBitsAdd);
     g_origConsolidate = reinterpret_cast<ConsolidateFn>(mem + kOffTrampConsolOrig);
 
-    uint8_t uploadPatch[kUploadPatchLen] = {};
-    {
-        const int32_t relCall = static_cast<int32_t>((mem + kOffUploadAdapter) - (s.uploadPatch + 5));
-        const int32_t relJne = static_cast<int32_t>(s.uploadExit - (s.uploadPatch + 13));
-        uploadPatch[0] = 0xE8;
-        memcpy(uploadPatch + 1, &relCall, 4);
-        uploadPatch[5] = 0x84;
-        uploadPatch[6] = 0xC0;
-        uploadPatch[7] = 0x0F;
-        uploadPatch[8] = 0x85;
-        memcpy(uploadPatch + 9, &relJne, 4);
-        uploadPatch[13] = 0x0F;
-        uploadPatch[14] = 0x1F;
-        uploadPatch[15] = 0x44;
-        uploadPatch[16] = 0x00;
-        uploadPatch[17] = 0x00;
-    }
+    auto fillCallTestJne = [](uint8_t* dst, const uint8_t* site, const uint8_t* callTarget, const uint8_t* jneTarget) {
+        dst[0] = 0xE8;
+        util::WriteUnaligned<int32_t>(dst + 1, static_cast<int32_t>(callTarget - (site + 5)));
+        dst[5] = 0x84;
+        dst[6] = 0xC0;
+        dst[7] = 0x0F;
+        dst[8] = 0x85;
+        util::WriteUnaligned<int32_t>(dst + 9, static_cast<int32_t>(jneTarget - (site + 13)));
+    };
+    uint8_t uploadPatch[kUploadPatchLen] = {
+        0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+        0x0F, 0x1F, 0x44, 0x00, 0x00,  // 5-byte nop
+    };
+    fillCallTestJne(uploadPatch, s.uploadPatch, mem + kOffUploadAdapter, s.uploadExit);
 
     uint8_t loopBPatch[kLoopBPatchLen] = {};
-    {
-        const int32_t relCall = static_cast<int32_t>((mem + kOffLoopBAdapter) - (s.loopBHead + 5));
-        const int32_t relJne = static_cast<int32_t>(s.loopBExit - (s.loopBHead + 13));
-        loopBPatch[0] = 0xE8;
-        memcpy(loopBPatch + 1, &relCall, 4);
-        loopBPatch[5] = 0x84;
-        loopBPatch[6] = 0xC0;
-        loopBPatch[7] = 0x0F;
-        loopBPatch[8] = 0x85;
-        memcpy(loopBPatch + 9, &relJne, 4);
-    }
+    fillCallTestJne(loopBPatch, s.loopBHead, mem + kOffLoopBAdapter, s.loopBExit);
 
     uint8_t loopAPatch[kLoopAEntryPatchLen] = {
         0xE8, 0, 0, 0, 0,
@@ -2152,16 +2137,10 @@ bool InstallLumenRemoveFast(bool beforeGameCode)
         0x66, 0x0F, 0x1F, 0x84, 0x00, 0x00, 0x00, 0x00, 0x00,  // 9-byte nop
         0x0F, 0x1F, 0x00,                                      // 3-byte nop
     };
-    {
-        const int32_t relCall = static_cast<int32_t>((mem + kOffFusedAdapter) - (s.loopAEntry + 5));
-        memcpy(loopAPatch + 1, &relCall, 4);
-    }
+    util::WriteUnaligned<int32_t>(loopAPatch + 1, static_cast<int32_t>((mem + kOffFusedAdapter) - (s.loopAEntry + 5)));
 
-    uint8_t consolJmp[5] = {0xE9, 0, 0, 0, 0};
-    {
-        const int32_t rel = static_cast<int32_t>((mem + kOffTrampConsolHook) - (s.consolidateEntry + 5));
-        memcpy(consolJmp + 1, &rel, 4);
-    }
+    uint8_t consolJmp[5]{};
+    (void)render::BuildRelJmpBytes(s.consolidateEntry, sizeof consolJmp, mem + kOffTrampConsolHook, consolJmp);
 
     const rollback::PatchSite sites[8] = {
         render::MakeRel32DispSite(s.sortCall, mem + kOffTrampSort),

@@ -417,10 +417,10 @@ std::atomic<uint64_t> s_upTaken{0}, s_upUnder{0}, s_upMade{0}, s_upBack{0}, s_up
 // texture upload, or FRayTracingScene::InstanceUploadBuffer exceeds 8 MiB, blocking in D3D12/dxgmms2.sys (~8-31 ms on NVIDIA,
 // ~35-40 ms on AMD SAM/ReBAR). Enabled ONLY when the embedded non-deleting destructor call site (exe+0x24EFA87 -> 0x2515230)
 // is verified and hooked so teardown quiescence covers 100% of FD3D12PoolAllocator destruction paths.
-// Bounded strictly to min(GpuPoolKeepMB / 2, 128 MiB), drops to 0 immediately on MemoryRelief / VramDemote / LoadPeakKeepsBack /
+// Bounded strictly to min(GpuPoolKeepMB / 2, 192 MiB), drops to 0 immediately on MemoryRelief / VramDemote / LoadPeakKeepsBack /
 // LoadPeakDrainNow(), and expires unused spares automatically after kUpStreamIdleTtlMs.
 constexpr uint32_t kUpStreamMaxPoolSize = 64u << 20;
-constexpr uint64_t kUpStreamCapMax = 128ull << 20;
+constexpr uint64_t kUpStreamCapMax = 192ull << 20;
 constexpr uint64_t kUpStreamIdleTtlMs = 180000;  // 3 minutes idle TTL
 
 struct UpStreamSpare {
@@ -457,7 +457,7 @@ int UpStreamTargetDepth(uint32_t want, uint64_t cap)
     if (want == 0 || want > kUpStreamMaxPoolSize || cap < want) return 0;
     if (want <= (16u << 20)) return cap >= (96ull << 20) ? 2 : 1;
     if (want <= (32u << 20)) return cap >= (80ull << 20) ? 2 : 1;
-    return 1;  // 64 MiB: depth 1 only (reactive)
+    return cap >= (192ull << 20) ? 2 : 1;  // 64 MiB: depth 2 when 192 MiB cap fits 2x64 + 1x32/2x32 (double-buffered dense-RT upload bursts)
 }
 
 // Under g_lock: count active (pending/making/ready, non-cancelled) spares of (alloc, type, size).
@@ -1732,7 +1732,7 @@ void SetGpuPoolSpareUploadStream(bool on, int keepBudgetMB, bool relief)
 }
 
 // Proactive upload-pool hint from FRayTracingScene::InstanceUploadBuffer stepped growth.
-// Pre-warms the matching overflow bucket (and the next rung up to 32 MiB once >= 75% of the current bucket)
+// Pre-warms the matching overflow bucket (and the next rung up to 64 MiB once >= 75% of the current bucket)
 // ONLY when streaming upload spares and the non-deleting destructor hook are active and healthy.
 void GpuPoolSpareHintUpload(uint32_t bytes)
 {
@@ -1749,12 +1749,16 @@ void GpuPoolSpareHintUpload(uint32_t bytes)
         const uint32_t maxAlloc = g_upStreamLearned.maxAlloc;
         const uint32_t want = PoolSizeFor(defSize, maxAlloc, bytes);
         const uint64_t cap = g_upStreamCap.load(std::memory_order_relaxed);
-        if (want > defSize && want <= (32u << 20) && want <= maxAlloc) {
+        if (want > defSize && want <= kUpStreamMaxPoolSize && want <= maxAlloc) {
             hinted = true;
             UpStreamQueueLocked(alloc, type, want, UpStreamTargetDepth(want, cap), false, &wake);
-            if (bytes >= (want / 4) * 3 && want <= (16u << 20) && (want * 2) <= maxAlloc && cap >= (64ull << 20) &&
-                UpStreamCountLocked(alloc, type, want * 2) == 0) {
-                UpStreamQueueLocked(alloc, type, want * 2, 1, false, &wake);
+            const uint32_t nextRung = want * 2;
+            const uint64_t minCapForNext = (nextRung >= (64u << 20)) ? (128ull << 20) : (64ull << 20);
+            if (bytes >= (want / 4) * 3 && want <= (32u << 20) && nextRung <= maxAlloc && nextRung <= kUpStreamMaxPoolSize &&
+                cap >= minCapForNext) {
+                const int nextDepth = (nextRung >= (64u << 20)) ? UpStreamTargetDepth(nextRung, cap) : 1;
+                if (UpStreamCountLocked(alloc, type, nextRung) < nextDepth)
+                    UpStreamQueueLocked(alloc, type, nextRung, nextDepth, false, &wake);
             }
         } else if (want == defSize && bytes >= (defSize / 4) * 3 && (defSize * 2) <= maxAlloc && (defSize * 2) <= (32u << 20)) {
             hinted = true;

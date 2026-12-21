@@ -45,6 +45,7 @@
 // The monitor thread only passes the key (SetStreamRegisterGranularity); all reads and writes are on the game thread.
 #include "common.h"
 #include "detour.h"
+#include "pattern.h"
 #include "rollback_safe.h"
 #include "util.h"
 
@@ -334,9 +335,7 @@ int32_t* FindStreamRegisterGranularityVar()
         const uint8_t* q = p;
         if ((*q & 0xF8) == 0x40) ++q;  // REX without W
         if (q[0] != 0x8B || (q[1] & 0xC7) != 0x05) continue;
-        int32_t rel;
-        memcpy(&rel, q + 2, 4);
-        if (q + 6 + rel == reinterpret_cast<uint8_t*>(var)) { ++reads; read = p; }
+        if (util::ReadRel32(q + 2) == reinterpret_cast<uint8_t*>(var)) { ++reads; read = p; }
     }
     if (reads != 1) { Log("[streamgran] %d reads of the variable in the code (expected 1, UWorld::AddToWorld): off", reads); return nullptr; }
     g_var = var;
@@ -682,15 +681,16 @@ void StreamHeavySkipLogStats()
 // false = the read faulted (no skip).
 bool HsReadWorld(const void* world, const void** pending, bool* matchAndGame)
 {
-    __try {
-        const uint8_t* const w = static_cast<const uint8_t*>(world);
-        *pending = *reinterpret_cast<const void* const*>(w + g_hsf.pending);
-        const uint8_t type = w[g_hsf.worldType];
-        *matchAndGame = type <= 6 && ((0x6Au >> type) & 1u) && (w[g_hsf.matchStarted] & g_hsf.matchMask) != 0;
-        return true;
-    } __except (EXCEPTION_EXECUTE_HANDLER) {
+    const void* p = nullptr;
+    uint8_t type = 0, matchByte = 0;
+    if (!util::SafeReadAt(world, static_cast<ptrdiff_t>(g_hsf.pending), p) ||
+        !util::SafeReadAt(world, static_cast<ptrdiff_t>(g_hsf.worldType), type) ||
+        !util::SafeReadAt(world, static_cast<ptrdiff_t>(g_hsf.matchStarted), matchByte)) {
         return false;
     }
+    *pending = p;
+    *matchAndGame = type <= 6 && ((0x6Au >> type) & 1u) && (matchByte & g_hsf.matchMask) != 0;
+    return true;
 }
 }  // namespace
 
@@ -702,15 +702,11 @@ bool StreamHeavySkipFindFields(const uint8_t* addToWorld, size_t searchBytes, St
     *out = StreamHeavySkipFields{};
     if (!addToWorld) return false;
     const size_t n = std::min(searchBytes, kHsSearch);
-    auto once = [&](const char* text, const uint8_t** at) {
-        const Pattern p = ParsePattern(text);
-        int hits = 0;
-        for (size_t i = 0; i + p.size() <= n; ++i)
-            if (MatchesAt(addToWorld + i, p)) { *at = addToWorld + i; ++hits; }
-        return hits == 1;
-    };
-    const uint8_t *pend = nullptr, *type = nullptr, *match = nullptr;
-    if (!once(kHsPending, &pend) || !once(kHsType, &type) || !once(kHsMatch, &match)) return false;
+    const Section head{const_cast<uint8_t*>(addToWorld), const_cast<uint8_t*>(addToWorld) + n};
+    const uint8_t* const pend = pat::FindUnique(head, kHsPending);
+    const uint8_t* const type = pat::FindUnique(head, kHsType);
+    const uint8_t* const match = pat::FindUnique(head, kHsMatch);
+    if (!pend || !type || !match) return false;
     const uint32_t pending = util::ReadUnaligned<uint32_t>(pend + 3), worldType = util::ReadUnaligned<uint32_t>(type + 4),
                    matchByte = util::ReadUnaligned<uint32_t>(match + 3);
     const uint8_t mask = match[7];

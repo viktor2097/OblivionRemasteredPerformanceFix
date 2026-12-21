@@ -116,6 +116,16 @@ struct FakeNode { FakeRef* ref; FakeNode* next; };
 inline void* refVtable[0x80];
 inline float FakeScale(const uint8_t* ref) { return reinterpret_cast<const FakeRef*>(ref)->scale; }
 
+inline void InitRef(FakeRef& r, uint32_t id, FakeForm* base, uint8_t type = 0x32, float scale = 1.0f)
+{
+    r = {};
+    r.vt = refVtable;
+    r.type = type;
+    r.id = id;
+    r.base = base;
+    r.scale = scale;
+}
+
 inline void Stock(uint8_t* world, uint32_t ref, uint32_t base, void* cls, double scale, const uint8_t* params, uint8_t** out, bool* took)
 {
     alignas(16) double xf[12] = {0, 0, 0, 1, 10, 20, 30, 0, scale, scale, scale, 0};
@@ -229,13 +239,11 @@ inline void CreateAheadSelfTest(const opf::GameModule& game)
     // nothing is built before a stock character create gave the parameters and the world
     static FakeForm formB1{nullptr, 0, 0xB1}, formItem{nullptr, 0, 0x77};
     static FakeRef r1{}, r2{}, r3{}, r4{}, r5{};
-    r1 = {}; r2 = {}; r3 = {}; r4 = {}; r5 = {};
-    r1.vt = r2.vt = r3.vt = r4.vt = r5.vt = refVtable;
-    r1.type = 0x32; r1.id = 0x1001; r1.base = &formB1; r1.pos[0] = 4096; r1.pos[1] = -8192; r1.pos[2] = 100; r1.scale = 1.0f;
-    r2.type = 0x33; r2.id = 0x1002; r2.base = &formB1; r2.scale = 1.03f;
-    r3.type = 0x20; r3.id = 0x1003; r3.base = &formItem; r3.scale = 1.0f;          // an item: never noted
-    r4.type = 0x32; r4.id = 0x1004; r4.base = &formB1; r4.scale = 1.0f; r4.paired = &r4;  // has its actor already
-    r5.type = 0x32; r5.id = 0xFF000009; r5.base = &formB1; r5.scale = 1.0f;        // a run-time reference: spares only
+    InitRef(r1, 0x1001, &formB1); r1.pos[0] = 4096; r1.pos[1] = -8192; r1.pos[2] = 100;
+    InitRef(r2, 0x1002, &formB1, 0x33, 1.03f);
+    InitRef(r3, 0x1003, &formItem, 0x20);                                // an item: never noted
+    InitRef(r4, 0x1004, &formB1); r4.paired = &r4;                       // has its actor already
+    InitRef(r5, 0xFF000009, &formB1);                                    // a run-time reference: spares only
     static FakeNode n5{&r5, nullptr}, n4{&r4, &n5}, n3{&r3, &n4}, n2{&r2, &n3};
     alignas(8) static uint8_t cell[0x100];
     memset(cell, 0, sizeof cell);
@@ -323,12 +331,9 @@ inline void CreateAheadSelfTest(const opf::GameModule& game)
     // an actor the engine took away is forgotten, never touched; a finished one is not ours
     Stock(world, 0x901, 0xB1, &clsA, 1.0, tmpl, &got, &took);
     static FakeRef r6{}, r7{}, r8{};
-    r6 = {}; r7 = {}; r8 = {};
-    r6.vt = r7.vt = r8.vt = refVtable;
-    r6.type = r7.type = r8.type = 0x32;
-    r6.id = 0x1006; r7.id = 0x1007; r8.id = 0x1008;
-    r6.base = r7.base = r8.base = &formB1;
-    r6.scale = r7.scale = r8.scale = 1.0f;
+    InitRef(r6, 0x1006, &formB1);
+    InitRef(r7, 0x1007, &formB1);
+    InitRef(r8, 0x1008, &formB1);
     static FakeNode m8{&r8, nullptr}, m7{&r7, &m8};
     FakeNode head2{&r6, &m7};
     memcpy(cell + 0xB8, &head2, sizeof head2);
@@ -357,8 +362,7 @@ inline void CreateAheadSelfTest(const opf::GameModule& game)
 
     // no create came: destroyed after the hold time and not noted again at once
     static FakeRef r9{};
-    r9 = {};
-    r9.vt = refVtable; r9.type = 0x32; r9.id = 0x1009; r9.base = &formB1; r9.scale = 1.0f;
+    InitRef(r9, 0x1009, &formB1);
     FakeNode head3{&r9, nullptr};
     memcpy(cell + 0xB8, &head3, sizeof head3);
     // make room: the spares' base forms are forgotten after 90 s
@@ -390,12 +394,9 @@ inline void CreateAheadSelfTest(const opf::GameModule& game)
 
     // a save, a pending fast travel, the key off
     static FakeRef ra{}, rb{}, rc{};
-    ra = {}; rb = {}; rc = {};
-    ra.vt = rb.vt = rc.vt = refVtable;
-    ra.type = rb.type = rc.type = 0x32;
-    ra.id = 0x100A; rb.id = 0x100B; rc.id = 0x100C;
-    ra.base = rb.base = rc.base = &formB1;
-    ra.scale = rb.scale = rc.scale = 1.0f;
+    InitRef(ra, 0x100A, &formB1);
+    InitRef(rb, 0x100B, &formB1);
+    InitRef(rc, 0x100C, &formB1);
     const auto one = [&](FakeRef* r) {
         FakeNode h{r, nullptr};
         memcpy(cell + 0xB8, &h, sizeof h);
@@ -483,12 +484,10 @@ inline void CreateAheadSelfTest(const opf::GameModule& game)
     Stock(world, 0x910, 0xB1, &clsA, 1.0, tmpl, &got, &took);  // a stock create gives the world and the parameters
     static FakeForm formC1{nullptr, 0, 0xC1};
     static FakeRef lv1{}, lv2{}, lv3{}, lv4{};
-    lv1 = {}; lv2 = {}; lv3 = {}; lv4 = {};
-    lv1.vt = lv2.vt = lv3.vt = lv4.vt = refVtable;
-    lv1.type = lv3.type = lv4.type = 0x32; lv2.type = 0x33;
-    lv1.id = 0xFF000301; lv2.id = 0xFF000302; lv3.id = 0xFF000303; lv4.id = 0xFF000304;
-    lv1.base = lv3.base = lv4.base = &formB1; lv2.base = &formC1;
-    lv1.scale = lv2.scale = lv3.scale = lv4.scale = 1.0f;
+    InitRef(lv1, 0xFF000301, &formB1);
+    InitRef(lv2, 0xFF000302, &formC1, 0x33);
+    InitRef(lv3, 0xFF000303, &formB1);
+    InitRef(lv4, 0xFF000304, &formB1);
     static FakeNode lk3{&lv3, nullptr}, lk2{&lv2, &lk3};
     FakeNode headL{&lv1, &lk2};
     memcpy(cell + 0xB8, &headL, sizeof headL);
@@ -542,12 +541,7 @@ inline void CreateAheadSelfTest(const opf::GameModule& game)
         for (int i = 0; i < 6; ++i) CreateAheadFrame(8000, false, false);  // its three spares
     };
     const auto note = [&](uint32_t id, FakeForm& form, float scale) {
-        rf = {};
-        rf.vt = refVtable;
-        rf.type = 0x32;
-        rf.id = id;
-        rf.base = &form;
-        rf.scale = scale;
+        InitRef(rf, id, &form, 0x32, scale);
         FakeNode h{&rf, nullptr};
         memcpy(cell + 0xB8, &h, sizeof h);
         CreateAheadCell(cell);

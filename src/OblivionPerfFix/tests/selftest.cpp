@@ -2,13 +2,15 @@
 // the fixes to that private copy and checks the result against build 19115871. No game code runs,
 // with one exception: the descriptor heap guard test calls the engine's 5-instruction leaf
 // FD3D12SubAllocatedOnlineHeap::GetTotalSize on a fake object.
-// Usage: selftest.exe [path\to\OblivionRemastered-Win64-Shipping.exe]
+// Usage: selftest.exe [--compat] [path\to\OblivionRemastered-Win64-Shipping.exe]
 #include "common.h"
+#include "test_common.h"
 
 #include <audioclient.h>
 #include <audiopolicy.h>
 #include <d3d12.h>
 #include <dxgi1_4.h>
+#include <io.h>
 #include <unknwn.h>
 #include <mmdeviceapi.h>
 #pragma comment(lib, "ole32.lib")
@@ -83,9 +85,9 @@ static std::vector<SubmitCall> TakeCalls()
 }
 
 // ---- fakes for the cloth config cache test (layout as verified in build 19115871) ----
-struct FakeUeArray { void* data; int32_t num, max; };
+using opf_test::FakeUeArray;
+using opf_test::FakeUeString;
 struct FakeShared { void* object; void* controller; };
-struct FakeUeString { const wchar_t* data; int32_t num, max; };
 struct ClothView { const void* data; int32_t num, pad; };
 struct FakeFacade {
     void* vtable;
@@ -268,7 +270,7 @@ static uint64_t g_fakeBuddyLag = 0, g_fakePoolLag = 0;
 static bool g_fakePoolForce = false;
 static void FakeBuddyClean(void*, uint64_t lag) { g_fakeBuddyLag = lag; }
 // Stands in for TArray<80-byte>::ResizeGrow: ArrayMax from ArrayNum the way the game's does (Num + 3/8 Num + 16).
-struct FakeTArray { void* data; int32_t num, max; };
+using FakeTArray = opf_test::FakeUeArray;
 static int32_t g_fakeGrowSawNum = 0, g_fakeGrowOldNum = 0;
 static void FakeResizeGrow(void* array, int32_t oldNum)
 {
@@ -414,7 +416,10 @@ struct FakeDelInst { void* vtable; uint64_t pad; uint64_t handle; void* weak; in
 static_assert(offsetof(FakeDelInst, weak) == 0x18 && offsetof(FakeDelInst, id) == 0x20 && offsetof(FakeDelInst, costUs) == 0x28,
               "fake delegate layout");
 
+static int g_passed = 0;
 static int g_failures = 0;
+static bool g_compatMode = false;
+static FILE* g_compatOut = nullptr;
 
 // The self-test's own log (selftest.log) has a line containing text.
 // Frame fence: fakes for RHIThreadFence (hands out events with the engine's layout: subsequents list head at +0,
@@ -489,7 +494,7 @@ uint32_t FakeConfigure(void** ctx, const void* desc)
     waitObj = t[16] != 0;
     return 0;
 }
-bool Near(float a, float b) { return a > b - 1e-6f && a < b + 1e-6f; }
+bool Near(float a, float b) { return opf_test::NearF(a, b); }
 // ffxQuery answering FFX_API_QUERY_DESC_TYPE_GET_PROVIDER_VERSION (6) like a driver provider (bit 31 of the id set)
 uint64_t queryType = 0;
 void* queryCtx = nullptr;
@@ -525,8 +530,13 @@ uint32_t FakeQueryDll(void** ctx, void* desc)
 
 static void Check(bool ok, const char* what)
 {
-    printf("%s  %s\n", ok ? "PASS" : "FAIL", what);
-    if (!ok) ++g_failures;
+    if (ok) {
+        ++g_passed;
+        if (!g_compatMode) printf("PASS  %s\n", what);
+    } else {
+        ++g_failures;
+        fprintf(g_compatOut ? g_compatOut : stdout, "FAIL  %s\n", what);
+    }
 }
 
 // PerceptionLosPrefetch's sites, captured before any test rewrites the mapped exe (the lab PerceptionIgnoreReuse test installs
@@ -1296,12 +1306,32 @@ void Build(const char* kinds)
 int wmain(int argc, wchar_t** argv)
 {
     setvbuf(stdout, nullptr, _IONBF, 0);  // every line reaches a pipe or file, even if a check crashes
-    const wchar_t* exe = argc > 1 ? argv[1]
-        : L"C:\\Program Files (x86)\\Steam\\steamapps\\common\\Oblivion Remastered\\OblivionRemastered\\Binaries\\Win64\\OblivionRemastered-Win64-Shipping.exe";
+    const wchar_t* exe =
+        L"C:\\Program Files (x86)\\Steam\\steamapps\\common\\Oblivion Remastered\\OblivionRemastered\\Binaries\\Win64\\OblivionRemastered-Win64-Shipping.exe";
+    for (int i = 1; i < argc; ++i) {
+        if (wcscmp(argv[i], L"--compat") == 0) {
+            g_compatMode = true;
+        } else {
+            exe = argv[i];
+        }
+    }
     HMODULE module = LoadLibraryExW(exe, nullptr, DONT_RESOLVE_DLL_REFERENCES);
     if (!module) {
         printf("cannot map %ls (error %lu)\n", exe, GetLastError());
         return 2;
+    }
+    if (g_compatMode) {
+        const int dupFd = _dup(_fileno(stdout));
+        if (dupFd >= 0) {
+            g_compatOut = _fdopen(dupFd, "w");
+            if (g_compatOut) {
+                setvbuf(g_compatOut, nullptr, _IONBF, 0);
+                FILE* nulStream = nullptr;
+                (void)freopen_s(&nulStream, "NUL", "w", stdout);
+            } else {
+                _close(dupFd);
+            }
+        }
     }
     // [General] LogFile: 1 (default) = the log is written as before; 0 = nothing is created, renamed or written at start-up
     // and the log appears only with the first [gpucrash] line. Run in its own folder before selftest.log is opened.
@@ -2334,8 +2364,8 @@ int wmain(int argc, wchar_t** argv)
             Check(pickTwo && pickOne && pickNone && pickDiffer,
                   "FrameGenOffRaceFix late \"on\" check: the list needs >= 2 agreeing engine calls (1 or 0 or a different one: unavailable)");
             // the list's memory stack: a heap chunk (top <= end) is one; empty is not yet; anything else is not one
-            uint8_t* const chunk = static_cast<uint8_t*>(VirtualAlloc(nullptr, 0x10000, MEM_COMMIT | MEM_RESERVE, PAGE_READWRITE));
-            uint8_t* const reserved = static_cast<uint8_t*>(VirtualAlloc(nullptr, 0x10000, MEM_RESERVE, PAGE_NOACCESS));
+            opf_test::ExecPage chunk(0x10000, PAGE_READWRITE);
+            opf_test::ExecPage reserved(0x10000, PAGE_NOACCESS, MEM_RESERVE);
             alignas(16) uint8_t fl[0x100] = {};
             const auto set = [&](const void* top, const void* end) { memcpy(fl + 0x98, &top, 8); memcpy(fl + 0xA0, &end, 8); };
             set(chunk + 0x100, chunk + 0x10000);
@@ -2346,19 +2376,17 @@ int wmain(int argc, wchar_t** argv)
             const bool plEmpty = ImmediateCommandListPlausible(fl, 0x98, 0xA0, &why) == 0;
             set(chunk + 0x200, chunk + 0x100);
             const bool plReversed = ImmediateCommandListPlausible(fl, 0x98, 0xA0, &why) == -1;
-            set(chunk, nullptr);
+            set(chunk.ptr(), nullptr);
             const bool plHalf = ImmediateCommandListPlausible(fl, 0x98, 0xA0, &why) == -1;
-            set(reserved, reserved + 0x1000);
+            set(reserved.ptr(), reserved + 0x1000);
             const bool plUnmapped = ImmediateCommandListPlausible(fl, 0x98, 0xA0, &why) == -1;
             set(game.text.begin, game.text.begin + 0x100);
             const bool plImage = ImmediateCommandListPlausible(fl, 0x98, 0xA0, &why) == -1;
-            set(chunk, chunk + 0x100);
+            set(chunk.ptr(), chunk + 0x100);
             const bool plOffsets = ImmediateCommandListPlausible(fl, 0x98, 0xA8, &why) == -1;
             Check(plOk && plFull && plEmpty, "FrameGenOffRaceFix late \"on\" check: a heap memory stack is a command list's; an empty one is not proof yet");
             Check(plReversed && plHalf && plUnmapped && plImage && plOffsets,
                   "FrameGenOffRaceFix late \"on\" check: top > end, one null, unmapped, inside the exe or other offsets: not a command list");
-            VirtualFree(chunk, 0, MEM_RELEASE);
-            VirtualFree(reserved, 0, MEM_RELEASE);
         }
         Check(ff.rhiThreadFlag != nullptr, "frame fence: the RHI-thread flag BeginFrame reads");
         // The real BeginFrame runs below (through the detour and the trampoline) on a fake immediate command list: it
@@ -3284,8 +3312,8 @@ int wmain(int argc, wchar_t** argv)
             static uintptr_t heapLink[4];
             heapLink[0] = reinterpret_cast<uintptr_t>(&heapLink[2]);
             Check(!TrapTargetGuardTestIsActor(heapLink), "a heap link is not an actor");
-            auto* page = static_cast<uint8_t*>(VirtualAlloc(nullptr, 0x1000, MEM_RESERVE, PAGE_NOACCESS));
-            Check(page && !TrapTargetGuardTestIsActor(page), "memory given back to Windows: not an actor, no crash");
+            opf_test::ExecPage page(0x1000, PAGE_NOACCESS, MEM_RESERVE);
+            Check(page != nullptr && !TrapTargetGuardTestIsActor(page.ptr()), "memory given back to Windows: not an actor, no crash");
 
             // The update through the guard, with the game's update and removal replaced by fakes.
             struct Entry { uint32_t flags, pad; Entry* next; void* unused; void* actor; uint8_t rest[0x40]; };
@@ -3611,17 +3639,17 @@ int wmain(int argc, wchar_t** argv)
             setDisp(36, 38, 6, kOuterCount);
             setDisp(42, 45, 7, kInnerCount);
             setDisp(82, 84, 6, kStubPtr);
-            auto* code = static_cast<uint8_t*>(VirtualAlloc(nullptr, 4096, MEM_COMMIT | MEM_RESERVE, PAGE_EXECUTE_READWRITE));
+            opf_test::ExecPage code(4096);
             if (code) {
-                memcpy(code, walkCode, sizeof walkCode);
-                memcpy(code + kStubPtr, &iw.stub, sizeof(void*));
+                code.write(0, walkCode, sizeof walkCode);
+                code.write(kStubPtr, &iw.stub, sizeof(void*));
                 auto counts = [&](uint32_t outer, uint32_t inner) {
-                    memcpy(code + kOuterCount, &outer, 4);
-                    memcpy(code + kInnerCount, &inner, 4);
-                    FlushInstructionCache(GetCurrentProcess(), code, 4096);
+                    code.write(kOuterCount, &outer, 4);
+                    code.write(kInnerCount, &inner, 4);
+                    code.flush();
                 };
                 using FakeWalk = uint32_t (*)(void*, void*, void*, void*);
-                const auto walk = reinterpret_cast<FakeWalk>(code);
+                const auto walk = code.as<FakeWalk>();
                 static int scenario = 0;
                 static uint64_t args[5];
                 struct Run {
@@ -3678,7 +3706,6 @@ int wmain(int argc, wchar_t** argv)
                 Check(iw.runs == 8, "stub, fix switched off: nothing checked");
                 LogInventoryScriptWalkStats();
                 reset();
-                VirtualFree(code, 0, MEM_RELEASE);
             }
         }
     }
@@ -3849,15 +3876,13 @@ int wmain(int argc, wchar_t** argv)
             std::vector<uint8_t> h = orig;
             WorldSoundPositionTestCall(1, h.data(), static_cast<uint32_t>(h.size()), fake);
             Check(fakeCalls == 1 && fakeData == h.data() && h == want, "WorldSoundPositionFix: the hook changes a writable bank, then loads it");
-            uint8_t* const ro = static_cast<uint8_t*>(VirtualAlloc(nullptr, orig.size(), MEM_COMMIT | MEM_RESERVE, PAGE_READWRITE));
-            DWORD oldp = 0;
+            opf_test::ExecPage ro(orig.size(), PAGE_READWRITE);
             if (ro) {
-                memcpy(ro, orig.data(), orig.size());
-                VirtualProtect(ro, orig.size(), PAGE_READONLY, &oldp);
-                WorldSoundPositionTestCall(6, ro, static_cast<uint32_t>(orig.size()), fake);
-                Check(fakeCalls == 2 && memcmp(ro, orig.data(), orig.size()) == 0,
+                ro.write(0, orig.data(), orig.size());
+                ro.protect(PAGE_READONLY);
+                WorldSoundPositionTestCall(6, ro.ptr(), static_cast<uint32_t>(orig.size()), fake);
+                Check(fakeCalls == 2 && opf_test::BytesEq(ro.ptr(), orig.data(), orig.size()),
                       "WorldSoundPositionFix: a read-only bank is loaded unchanged (no write, no fault)");
-                VirtualFree(ro, 0, MEM_RELEASE);
             }
             SetWorldSoundPositionFix(false);
         }
@@ -4809,7 +4834,7 @@ int wmain(int argc, wchar_t** argv)
         using BuddyFn = void (*)(void*, uint64_t);
         using PoolFn = void (*)(void*, uint64_t, bool);
         SetLumenKeepCapacityEnabled(true);
-        struct FakeArray { void* data; int32_t num, max; } fakeGroups{nullptr, 10, 4096}, fakeHeightfields{nullptr, 3, 64};
+        opf_test::FakeUeArray fakeGroups{nullptr, 10, 4096}, fakeHeightfields{nullptr, 3, 64};
         reinterpret_cast<RemoveAtFn>(sc.removeAtHook0)(&fakeGroups, 10, 5, true);
         reinterpret_cast<ShrinkFn>(sc.shrinkHook1)(&fakeHeightfields);
         Check(g_fakeRemoveAtCalls == 1 && !g_fakeRemoveAtShrink && g_fakeShrinkCalls == 0,
@@ -5255,18 +5280,16 @@ int wmain(int argc, wchar_t** argv)
             uint8_t code[]{0x41,0x56,0x48,0x83,0xEC,0x20,0x4D,0x8B,0xF0,0x48,0xB8,
                 0,0,0,0,0,0,0,0,0xFF,0xD0,0x48,0x83,0xC4,0x20,0x41,0x5E,0xC3};
             void* stub=RipTarget(site,1,5); memcpy(code+11,&stub,8);
-            void* thunk=VirtualAlloc(nullptr,sizeof code,MEM_COMMIT|MEM_RESERVE,PAGE_READWRITE);
+            opf_test::ExecPage thunk(sizeof code, PAGE_READWRITE);
             if(thunk) {
-                memcpy(thunk,code,sizeof code); DWORD old;
-                const bool executable=VirtualProtect(thunk,sizeof code,PAGE_EXECUTE_READ,&old)!=0;
+                thunk.write(0, code, sizeof code);
+                const bool executable = thunk.sealRx(sizeof code);
                 Check(executable,"clothlod: ABI test thunk executable");
                 if(executable) {
-                    FlushInstructionCache(GetCurrentProcess(),thunk,sizeof code);
-                    reinterpret_cast<void(*)(uint8_t*,float,uint8_t*)>(thunk)(solver,0,proxy);
+                    thunk.as<void(*)(uint8_t*,float,uint8_t*)>()(solver,0,proxy);
                     Check(seenTeleport[0]==1 && seenTeleport[1]==1 && seenTeleport[2]==1 && seenDt==0,
                           "clothlod: actual trampoline forwards solver, delta and caller proxy correctly");
                 }
-                VirtualFree(thunk,0,MEM_RELEASE);
             } else Check(false,"clothlod: ABI test allocation");
             SetFrozenClothStretchFix(false);
         }
@@ -8000,13 +8023,14 @@ int wmain(int argc, wchar_t** argv)
         // push rdi; push rsi; mov edi,ecx; mov rsi,rdx; sub rsp,28h; call r8; mov eax,edi; add rsp,28h; pop rsi; pop rdi; ret
         static const uint8_t kCaller[] = {0x57, 0x56, 0x89, 0xCF, 0x48, 0x89, 0xD6, 0x48, 0x83, 0xEC, 0x28, 0x41, 0xFF,
                                           0xD0, 0x89, 0xF8, 0x48, 0x83, 0xC4, 0x28, 0x5E, 0x5F, 0xC3};
-        void* const mem = VirtualAlloc(nullptr, 4096, MEM_RESERVE | MEM_COMMIT, PAGE_EXECUTE_READWRITE);
+        opf_test::ExecPage mem(4096);
         Check(mem != nullptr, "gpuscene: test caller allocated");
         if (mem) {
-            memcpy(mem, kCaller, sizeof kCaller);
+            mem.write(0, kCaller, sizeof kCaller);
+            mem.flush(sizeof kCaller);
             using CallerFn = uint32_t (*)(uint32_t need, uint8_t* gpuScene, void* target);
             const auto reserve = [&](uint32_t need, uint8_t* scene) {
-                return reinterpret_cast<CallerFn>(mem)(need, scene, RipTarget(gs.strideCall[0], 1, 5));
+                return mem.as<CallerFn>()(need, scene, RipTarget(gs.strideCall[0], 1, 5));
             };
             alignas(16) uint8_t scene[0x400] = {};
             void*& instanceBuffer = *reinterpret_cast<void**>(scene + 0x30);
@@ -8022,7 +8046,6 @@ int wmain(int argc, wchar_t** argv)
             SetGpuSceneKeepCapacityEnabled(true);
             Check(reserve(1u << 21, scene) == 1u << 21 && reserve(1u << 20, scene) == 1u << 21,
                   "gpuscene on again: kept after a grow");
-            VirtualFree(mem, 0, MEM_RELEASE);
         }
         using ResizeFn = void* (*)(void*, void**, uint32_t, const wchar_t*);
         const auto resize = reinterpret_cast<ResizeFn>(gs.resizeHook);
@@ -8664,7 +8687,7 @@ int wmain(int argc, wchar_t** argv)
             f->v[0] = f->v[1] = static_cast<float>(wcstod(s, nullptr));
             f->flags = (f->flags & 0x00FFFFFFu) | (by & 0xFF000000u);
         });
-        auto nearf = [](float a, float b) { return std::fabs(a - b) < 1e-4f; };
+        auto nearf = [](float a, float b) { return opf_test::NearF(a, b, 1e-4f); };
         FCv mn{vt, {-0.567f, -0.567f}, 0x01000020u, false}, hw{vt, {32.0f, 32.0f}, 0x00000020u, false};
         FoliageDetailTrimTestSetup(&mn);
         SetFoliageDetailTrim(0);
@@ -9333,14 +9356,14 @@ int wmain(int argc, wchar_t** argv)
         Check(!Linked(), "frame generation camera off: nothing linked");
         SetFrameGenCameraInfoEnabled(true);
         // The stub itself, as called from the game's code.
-        void* const callerMem = VirtualAlloc(nullptr, 4096, MEM_RESERVE | MEM_COMMIT, PAGE_EXECUTE_READWRITE);
+        opf_test::ExecPage callerMem(4096);
         if (callerMem) {
-            memcpy(callerMem, kCaller, sizeof kCaller);
-            FlushInstructionCache(GetCurrentProcess(), callerMem, sizeof kCaller);
+            callerMem.write(0, kCaller, sizeof kCaller);
+            callerMem.flush(sizeof kCaller);
             ResetDesc();
             const uint64_t marker = 0xDEADBEEF;
             memcpy(g_desc + 8, &marker, sizeof marker);  // the stub's own store must clear it first
-            const uint64_t back = reinterpret_cast<CallerFn>(callerMem)(g_desc - o.descDisp, g_view, o.stub);
+            const uint64_t back = callerMem.as<CallerFn>()(g_desc - o.descDisp, g_view, o.stub);
             cam = Linked();
             Check(back == reinterpret_cast<uint64_t>(g_view) && cam && cam->header.type == 0x0002000A &&
                       Same(cam->forward, g_forward, 1e-6),
@@ -9348,10 +9371,9 @@ int wmain(int argc, wchar_t** argv)
             Put(o.matrices + 4 * 0x80 + 12 * 8, moved, 3);
             ResetDesc();
             memcpy(g_desc + 8, &marker, sizeof marker);
-            const uint64_t back2 = reinterpret_cast<CallerFn>(callerMem)(g_desc - o.descDisp, g_view, o.stub);
+            const uint64_t back2 = callerMem.as<CallerFn>()(g_desc - o.descDisp, g_view, o.stub);
             Check(back2 == reinterpret_cast<uint64_t>(g_view) && !Linked(),
                   "frame generation camera: the stub with an invalid view leaves pNext cleared (the game's store)");
-            VirtualFree(callerMem, 0, MEM_RELEASE);
         } else {
             Check(false, "frame generation camera: memory for the stub caller");
         }
@@ -9869,14 +9891,26 @@ int wmain(int argc, wchar_t** argv)
     rtb::RtBatchSelfTest(game);     // RayTracingBuildBatch (last: it patches a call other searches might read)
     // obseparity review S2: no fix's search or install met a [hook] case on the clean exe (only the hook test's own)
     Check(ForeignHooksMet() == hooks_test::g_hooksAfterRun, "hooks: zero [hook] lines from the other fixes' searches and writes the self-test runs, on the clean exe");
-    scantest::Report();
-    LogFlush();
-    printf("\n--- selftest.log ---\n");
-    if (FILE* f = _wfsopen(L"selftest.log", L"r", _SH_DENYNO)) {
-        char line[1024];
-        while (fgets(line, sizeof line, f)) fputs(line, stdout);
-        fclose(f);
+    if (!g_compatMode) {
+        scantest::Report();
+        LogFlush();
+        printf("\n--- selftest.log ---\n");
+        if (FILE* f = _wfsopen(L"selftest.log", L"r", _SH_DENYNO)) {
+            char line[1024];
+            while (fgets(line, sizeof line, f)) fputs(line, stdout);
+            fclose(f);
+        }
+        printf("\n%s (%d failure(s))\n", g_failures ? "SELFTEST FAILED" : "SELFTEST OK", g_failures);
+    } else {
+        LogFlush();
+        FILE* const out = g_compatOut ? g_compatOut : stdout;
+        fprintf(out, "COMPAT SUMMARY: %d passed, %d failed (EXE TimeDateStamp=0x%08X)\n",
+                g_passed, g_failures, game.timeDateStamp);
+        if (g_compatOut) {
+            fflush(g_compatOut);
+            fclose(g_compatOut);
+            g_compatOut = nullptr;
+        }
     }
-    printf("\n%s (%d failure(s))\n", g_failures ? "SELFTEST FAILED" : "SELFTEST OK", g_failures);
     return g_failures ? 1 : 0;
 }

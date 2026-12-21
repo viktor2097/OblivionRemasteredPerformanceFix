@@ -89,11 +89,8 @@ constexpr uint32_t kOffZoom = 0x580, kOffZoomMin = 0x630, kOffZoomMax = 0x634;
 constexpr uint32_t kObjClass = ue::kObjClass, kObjName = ue::kObjName, kObjOuter = ue::kObjOuter;
 int IconCount(const uint8_t* self)
 {
-    __try {
-        return *reinterpret_cast<const int*>(self + kOffMap + 8) - *reinterpret_cast<const int*>(self + kOffMap + 0x34);
-    } __except (EXCEPTION_EXECUTE_HANDLER) {
-        return -1;
-    }
+    int num = 0, freeN = 0;
+    return util::SafeReadAt(self, kOffMap + 8, num) && util::SafeReadAt(self, kOffMap + 0x34, freeN) ? num - freeN : -1;
 }
 bool SparseAllocated(const uint8_t* set, uint32_t bitsInline, uint32_t bitsPtr, int idx)
 {
@@ -145,13 +142,7 @@ TArr CopyList(const TArr& src)
 void DestroyEntry(uint8_t* e)
 {
     if (void* s = *reinterpret_cast<void**>(e + 0x40)) g_free(s);
-    uint8_t* const ctrl = *reinterpret_cast<uint8_t**>(e + 0x20);
-    if (ctrl && _InterlockedExchangeAdd(reinterpret_cast<volatile long*>(ctrl + 8), -1) == 1) {
-        void** const vt = *reinterpret_cast<void***>(ctrl);
-        reinterpret_cast<void (*)(void*)>(vt[0])(ctrl);
-        if (_InterlockedExchangeAdd(reinterpret_cast<volatile long*>(ctrl + 0xC), -1) == 1)
-            reinterpret_cast<void (*)(void*, uint32_t)>(vt[1])(ctrl, 1);
-    }
+    menu_ue::ReleaseSharedCtrl(*reinterpret_cast<uint8_t**>(e + 0x20));
 }
 void DestroyList(TArr& a)
 {
@@ -220,7 +211,7 @@ struct Carry {
 } g_carry;
 constexpr int kWhyEvent = 1000, kWhySafety = 2000, kWhyWork = 2001;  // below 1000: a notification id; 1000 + an event's kind
 MapIconWork g_work{};                // every list built so far (entries, time) and every list that reused its icons
-constexpr int32_t kItemGone = (1 << 21) | (1 << 28) | (1 << 29);  // garbage, unreachable, pending kill (UE 5.3 EInternalObjectFlags)
+constexpr int32_t kItemGone = menu_ue::kItemDead;  // garbage, unreachable, pending kill (UE 5.3 EInternalObjectFlags)
 // The widget's GUObjectArray item if it is this live object: its index and serial number.
 bool CarryItem(Pending* p)
 {
@@ -641,10 +632,10 @@ constexpr int kNumQuiet = sizeof kQuiet / sizeof kQuiet[0];
 // Checked by name, owning class WBP_Modern_MapWidget_C (not a subclass override) and signature (1 parameter, 8 bytes).
 constexpr const wchar_t* kHoverEv[] = {L"OnCursorHoverIcon", L"OnCursorUnhoverIcon"};
 constexpr const wchar_t* kMapWidgetClass = L"WBP_Modern_MapWidget_C";
-constexpr size_t kFnNumParms = 0xB4, kFnParmsSize = 0xB6;  // UFunction (UE 5.3), as guards/persuasion_subtitle.cpp
+constexpr size_t kFnNumParms = ue::kFuncNumParms, kFnParmsSize = ue::kFuncParmsSize;  // UFunction (UE 5.3)
 constexpr const wchar_t* kUbergraph = L"ExecuteUbergraph_WBP_Modern_MapWidget";
 constexpr const wchar_t* kMapIconClass = L"WBP_Modern_MapIcon_C";
-constexpr size_t kStructScript = 0x60;  // UStruct Script TArray<uint8> (data, num), as in our Blueprint dump helper
+constexpr size_t kStructScript = ue::kStructScript;  // UStruct Script TArray<uint8> (data, num)
 NameId g_nameUpdate{}, g_nameQuiet[kNumQuiet]{}, g_nameHover[2]{}, g_nameMapClass{}, g_nameUbergraph{}, g_nameIconClass{};
 bool g_hoverShapeLogged = false;
 bool g_namesResolved = false;
@@ -732,29 +723,20 @@ bool HoverShapeOk(const void* fn)
 }
 uint8_t KindOf(const void* fn)
 {
-    NameId n{};
-    __try {
-        memcpy(&n, static_cast<const uint8_t*>(fn) + kObjName, sizeof n);
-    } __except (EXCEPTION_EXECUTE_HANDLER) {
-        return 0;
-    }
+    const NameId n = ue::NameOf(fn);
+    if (!n.valid()) return 0;
     if (SameName(n, g_nameUpdate)) return 1;
     for (const NameId& q : g_nameQuiet)
         if (SameName(n, q)) return 2;
     for (const NameId& h : g_nameHover)
         if (SameName(n, h)) {
+            const uint8_t* outer = nullptr;
             NameId cn{};
             uint8_t parms = 0;
             uint16_t size = 0;
-            __try {
-                const uint8_t* const outer = *reinterpret_cast<const uint8_t* const*>(static_cast<const uint8_t*>(fn) + kObjOuter);
-                if (!outer) return 0;
-                memcpy(&cn, outer + kObjName, sizeof cn);
-                parms = *(static_cast<const uint8_t*>(fn) + kFnNumParms);
-                size = *reinterpret_cast<const uint16_t*>(static_cast<const uint8_t*>(fn) + kFnParmsSize);
-            } __except (EXCEPTION_EXECUTE_HANDLER) {
+            if (!util::SafeReadAt(fn, kObjOuter, outer) || !outer || !util::SafeReadAt(outer, kObjName, cn) ||
+                !util::SafeReadAt(fn, kFnNumParms, parms) || !util::SafeReadAt(fn, kFnParmsSize, size))
                 return 0;
-            }
             if (!SameName(cn, g_nameMapClass) || parms != 1 || size != 8) return 0;
             if (!HoverShapeOk(fn)) {  // review maponcerev S2-2: a game update changed the Blueprint: the events count as changes
                 if (!g_hoverShapeLogged) {
@@ -771,12 +753,8 @@ uint8_t KindOf(const void* fn)
 // A hover event (kind 3) called with a null icon: its Blueprint body does nothing (see kHoverEv).
 bool NullHoverEvent(const void* params)
 {
-    if (!params) return false;
-    __try {
-        return *static_cast<void* const*>(params) == nullptr;
-    } __except (EXCEPTION_EXECUTE_HANDLER) {
-        return false;
-    }
+    void* p = nullptr;
+    return util::SafeRead(params, p) && p == nullptr;
 }
 // ---- MapPopupSpreadMouseQuiet (worker mapspreadrace 2026-12-13, S-051; findings "mapa1", "mapspreadrace") ----
 // While the map is open, Slate sends the map widget a mouse move every frame (FSlateApplication's synthesized moves; about 40
@@ -809,34 +787,24 @@ bool NullHoverEvent(const void* params)
 //       when the object's class is the event's own class (the virtual call resolves on it).
 // A pointer move that hovers a marker still disturbs (OnCursorHoverIcon with an icon); drag, zoom, filter and every other
 // map native or event still do. A shape that differs (a game update, a map mod's Blueprint) leaves those events ordinary.
-constexpr size_t kFnFlags = 0xB0;         // UFunction::FunctionFlags (UE 5.3; NumParms +0xB4 follows)
-constexpr uint32_t kFuncNative = 0x400;   // FUNC_Native
-constexpr size_t kStructChildren = 0x48, kFieldNext = 0x28;  // UStruct::Children, UField::Next (UE 5.3)
+constexpr size_t kFnFlags = ue::kFuncFlags;               // UFunction::FunctionFlags (UE 5.3; NumParms +0xB4 follows)
+constexpr uint32_t kFuncNative = 0x400;                    // FUNC_Native
+constexpr size_t kStructChildren = ue::kStructChildren, kFieldNext = ue::kUFieldNext;  // UStruct::Children, UField::Next (UE 5.3)
 NameId g_nameMouseMove{}, g_nameFilterFocus{}, g_nameNavigate{}, g_nameNotEqualBool{}, g_nameGetSubsystem{};
 NameId g_nameDesiredFocus{}, g_nameInputMethod{};  // MapOpenSplitIcons (QuietShape)
 int g_ptrStep = 0;  // the first pointer-shape check that failed (lab log)
 template <class T>
-T Rd(const uint8_t* p)
-{
-    T v;
-    memcpy(&v, p, sizeof v);
-    return v;
-}
+T Rd(const uint8_t* p) { return util::ReadUnaligned<T>(p); }
 bool NameIs(const void* obj, const NameId& n)
 {
-    NameId x{};
-    memcpy(&x, static_cast<const uint8_t*>(obj) + kObjName, sizeof x);
-    return SameName(x, n);
+    return SameName(Rd<NameId>(static_cast<const uint8_t*>(obj) + kObjName), n);
 }
 // (a) a UFunction with no Blueprint body that is not native: ProcessEvent does nothing with it
 bool NoOpEvent(const void* fn)
 {
-    __try {
-        const uint8_t* const f = static_cast<const uint8_t*>(fn);
-        return !(Rd<uint32_t>(f + kFnFlags) & kFuncNative) && Rd<int>(f + kStructScript + 8) == 0;
-    } __except (EXCEPTION_EXECUTE_HANDLER) {
-        return false;
-    }
+    uint32_t fl = 0;
+    int n = -1;
+    return util::SafeReadAt(fn, kFnFlags, fl) && !(fl & kFuncNative) && util::SafeReadAt(fn, kStructScript + 8, n) && n == 0;
 }
 const uint8_t* PtrFailP(int step)
 {
@@ -959,22 +927,16 @@ uint8_t MouseKindOf(const void* fn)
 // same address, e.g. the class reloaded after GC, must not stay quiet): still not native, script length still 0 / 72.
 bool MouseKindStill(const void* fn, uint8_t kind)
 {
-    __try {
-        const uint8_t* const f = static_cast<const uint8_t*>(fn);
-        return !(Rd<uint32_t>(f + kFnFlags) & kFuncNative) && Rd<int>(f + kStructScript + 8) == (kind == 5 ? 0 : 72);
-    } __except (EXCEPTION_EXECUTE_HANDLER) {
-        return false;
-    }
+    uint32_t fl = 0;
+    int n = -1;
+    return util::SafeReadAt(fn, kFnFlags, fl) && !(fl & kFuncNative) &&
+           util::SafeReadAt(fn, kStructScript + 8, n) && n == (kind == 5 ? 0 : 72);
 }
 // (d)'s virtual call resolves on the object's class: kind 6 counts only on an object of the event's own class
 bool OwnClass(const void* self, const void* fn)
 {
-    __try {
-        return Rd<const void*>(static_cast<const uint8_t*>(self) + kObjClass) ==
-               Rd<const void*>(static_cast<const uint8_t*>(fn) + kObjOuter);
-    } __except (EXCEPTION_EXECUTE_HANDLER) {
-        return false;
-    }
+    const void *c = nullptr, *o = nullptr;
+    return util::SafeReadAt(self, kObjClass, c) && util::SafeReadAt(fn, kObjOuter, o) && c == o;
 }
 // MapOpenSplitIcons: the quiet events that come while a list waits (every open: GetDesiredFocusTarget, the focus events; with a
 // gamepad also the input method's), let through only with the audited Blueprint body (Kismet, UE 5.3 opcodes), which reads no icon:
@@ -1361,12 +1323,12 @@ void KName(const void* obj, char* out, size_t size)
     }
 }
 constexpr uint32_t kRenFlags = 1 | 4 | 16 | 32;  // ForceNoResetLoaders | DoNotDirty | DontCreateRedirectors | NonTransactional
-constexpr size_t kObjIndexOff = 0x0C;
+constexpr size_t kObjIndexOff = ue::kObjInternalIndex;
 struct KItem {
     void* object;
     int32_t flags, cluster, serial, pad;
 };
-constexpr int32_t kRootBit = 1 << 30;
+constexpr int32_t kRootBit = menu_ue::kItemRootSet;
 constexpr int32_t kBadItem = (1 << 21) | (1 << 26) | (1 << 27) | (1 << 28) | (1 << 29);  // garbage, async, unreachable, pending kill
 // MapIconKeep bit 4 (design 2c, step 2 research 12-10): a kept icon also keeps its Slate tree. The pattern is Epic's own
 // FUserWidgetPool::Release(Widget, bReleaseSlate = false) (UE 5.3 UserWidgetPool.h): one shared reference to the icon's
@@ -1407,12 +1369,7 @@ void ReleasePin(Pin& p)
 {
     uint8_t* const c = p.ctrl;
     p = Pin{};
-    if (!c) return;
-    if (_InterlockedDecrement(reinterpret_cast<volatile long*>(c + 8)) == 0) {
-        void** const vt = *reinterpret_cast<void***>(c);
-        reinterpret_cast<CtrlFn>(vt[0])(c);
-        if (_InterlockedDecrement(reinterpret_cast<volatile long*>(c + 12)) == 0) reinterpret_cast<CtrlDelFn>(vt[1])(c, 1);
-    }
+    menu_ue::ReleaseSharedCtrl(c);
 }
 // TWeakPtr::Pin: a shared reference only while the object lives (shared count > 0)
 bool TakePin(void* w, Pin* out)
@@ -1437,23 +1394,15 @@ bool TakePin(void* w, Pin* out)
 }
 uint8_t* GcWidgetOf(const void* w)
 {
-    if (!g_gcWidgetOff || !w) return nullptr;
-    __try {
-        return *reinterpret_cast<uint8_t* const*>(static_cast<const uint8_t*>(w) + g_gcWidgetOff);
-    } __except (EXCEPTION_EXECUTE_HANDLER) {
-        return nullptr;
-    }
+    uint8_t* p = nullptr;
+    return g_gcWidgetOff && util::SafeReadAt(w, g_gcWidgetOff, p) ? p : nullptr;
 }
 bool WeakValid(const void* w, int off)
 {
-    if (!w || off <= 0) return false;
-    __try {
-        const uint8_t* const o = *reinterpret_cast<const uint8_t* const*>(static_cast<const uint8_t*>(w) + off);
-        const uint8_t* const c = *reinterpret_cast<const uint8_t* const*>(static_cast<const uint8_t*>(w) + off + 8);
-        return o && c && *reinterpret_cast<const volatile long*>(c + 8) > 0;
-    } __except (EXCEPTION_EXECUTE_HANDLER) {
-        return false;
-    }
+    const uint8_t *o = nullptr, *c = nullptr;
+    long n = 0;
+    return off > 0 && util::SafeReadAt(w, off, o) && o && util::SafeReadAt(w, off + 8, c) && c &&
+           util::SafeReadAt(c, 8, n) && n > 0;
 }
 // review S3-14: a stale reference (the icon has another Slate tree) is freed without touching the icon: with nothing else
 // holding it, the SObjectWidget's WidgetObject is cleared first, so its ResetWidget skips NativeDestruct /
@@ -1664,11 +1613,7 @@ bool PropCacheAdd(int slot, const void* cls, const char* name, int off, int size
 int PropOff(const void* obj, const char* name, int* size = nullptr, bool quiet = false)
 {
     const uint8_t* cls = nullptr;
-    __try {
-        cls = *reinterpret_cast<const uint8_t* const*>(static_cast<const uint8_t*>(obj) + kObjClass);
-    } __except (EXCEPTION_EXECUTE_HANDLER) {
-        return -1;
-    }
+    if (!util::SafeReadAt(obj, kObjClass, cls)) return -1;
     int slot = -1;
     if (const PropKey* const k = PropCacheFind(cls, name, &slot)) {
         if (size) *size = k->size;
@@ -1677,14 +1622,14 @@ int PropOff(const void* obj, const char* name, int* size = nullptr, bool quiet =
     if (!g_kpool.load(std::memory_order_acquire)) return -1;  // names not readable yet: not cached (rev P-5)
     int off = -1, sz = 0;
     __try {
-        for (const uint8_t* c = cls; c && off < 0; c = *reinterpret_cast<const uint8_t* const*>(c + 0x40))
-            for (const uint8_t* f = *reinterpret_cast<const uint8_t* const*>(c + 0x50); f;
-                 f = *reinterpret_cast<const uint8_t* const*>(f + 0x18)) {
+        for (const uint8_t* c = cls; c && off < 0; c = *reinterpret_cast<const uint8_t* const*>(c + ue::kStructSuper))
+            for (const uint8_t* f = *reinterpret_cast<const uint8_t* const*>(c + ue::kStructChildProperties); f;
+                 f = *reinterpret_cast<const uint8_t* const*>(f + ue::kFFieldNext)) {
                 char nm[96];
                 KName(f + 0x08, nm, sizeof nm);
                 if (!_stricmp(nm, name)) {  // FNames compare without case (mapsmoke: "icon_sizebox", not "Icon_SizeBox")
-                    off = *reinterpret_cast<const int*>(f + 0x44);
-                    sz = *reinterpret_cast<const int*>(f + 0x34);
+                    off = *reinterpret_cast<const int*>(f + ue::kPropOffset);
+                    sz = *reinterpret_cast<const int*>(f + ue::kPropElementSize);
                     break;
                 }
             }
@@ -1698,12 +1643,8 @@ int PropOff(const void* obj, const char* name, int* size = nullptr, bool quiet =
 }
 void* PtrField(const void* obj, int off)
 {
-    if (!obj || off < 0) return nullptr;
-    __try {
-        return *reinterpret_cast<void* const*>(static_cast<const uint8_t*>(obj) + off);
-    } __except (EXCEPTION_EXECUTE_HANDLER) {
-        return nullptr;
-    }
+    void* p = nullptr;
+    return off >= 0 && util::SafeReadAt(obj, off, p) ? p : nullptr;
 }
 // the icon's popup (map_popup) is Hidden (2), as in the class's archetype: the icon was never hovered
 bool PopupUnshown(void* icon)
@@ -1712,12 +1653,8 @@ bool PopupUnshown(void* icon)
     void* const pop = PtrField(icon, po);
     if (!pop) return false;
     const int vo = g_testVisOff ? g_testVisOff : PropOff(pop, "Visibility");
-    if (vo < 0) return false;
-    __try {
-        return static_cast<const uint8_t*>(pop)[vo] == 2;
-    } __except (EXCEPTION_EXECUTE_HANDLER) {
-        return false;
-    }
+    uint8_t vis = 0;
+    return vo >= 0 && util::SafeReadAt(pop, vo, vis) && vis == 2;
 }
 void* Outermost(void* obj)
 {
@@ -1756,9 +1693,9 @@ int CallBool(void* obj, const char* name)
         void* fn = nullptr;
         int ret = -1;
         __try {
-            for (const uint8_t* c = cls; c && !fn; c = *reinterpret_cast<const uint8_t* const*>(c + 0x40))
-                for (const uint8_t* f = *reinterpret_cast<const uint8_t* const*>(c + 0x48); f;
-                     f = *reinterpret_cast<const uint8_t* const*>(f + 0x28)) {  // UStruct::Children, UField::Next
+            for (const uint8_t* c = cls; c && !fn; c = *reinterpret_cast<const uint8_t* const*>(c + ue::kStructSuper))
+                for (const uint8_t* f = *reinterpret_cast<const uint8_t* const*>(c + ue::kStructChildren); f;
+                     f = *reinterpret_cast<const uint8_t* const*>(f + ue::kUFieldNext)) {  // UStruct::Children, UField::Next
                     char nm[96];
                     KName(f, nm, sizeof nm);
                     if (!_stricmp(nm, name)) {
@@ -1767,12 +1704,12 @@ int CallBool(void* obj, const char* name)
                     }
                 }
             if (fn)
-                for (const uint8_t* q = *reinterpret_cast<const uint8_t* const*>(static_cast<uint8_t*>(fn) + 0x50); q;
-                     q = *reinterpret_cast<const uint8_t* const*>(q + 0x18)) {
+                for (const uint8_t* q = *reinterpret_cast<const uint8_t* const*>(static_cast<uint8_t*>(fn) + ue::kStructChildProperties); q;
+                     q = *reinterpret_cast<const uint8_t* const*>(q + ue::kFFieldNext)) {
                     char pn[64];
                     KName(q + 0x08, pn, sizeof pn);
                     if (!_stricmp(pn, "ReturnValue")) {
-                        ret = *reinterpret_cast<const int*>(q + 0x44);
+                        ret = *reinterpret_cast<const int*>(q + ue::kPropOffset);
                         break;
                     }
                 }
@@ -1806,20 +1743,11 @@ int CollectTree(void* w, void** out, int n, int depth)
         if (so >= 0) {
             void* const* sl = nullptr;
             int ns = 0;
-            __try {
-                sl = *reinterpret_cast<void* const* const*>(static_cast<uint8_t*>(w) + so);
-                ns = *reinterpret_cast<const int*>(static_cast<uint8_t*>(w) + so + 8);
-            } __except (EXCEPTION_EXECUTE_HANDLER) {
-                ns = 0;
-            }
+            if (!util::SafeReadAt(w, so, sl) || !util::SafeReadAt(w, so + 8, ns)) ns = 0;
             for (int i = 0; sl && i < ns && i < kMaxTree; ++i) {
                 void* slot = nullptr;
-                __try {
-                    slot = sl[i];
-                } __except (EXCEPTION_EXECUTE_HANDLER) {
-                    slot = nullptr;
-                }
-                if (slot) n = CollectTree(PtrField(slot, PropOff(slot, "Content", nullptr, true)), out, n, depth + 1);
+                if (util::SafeRead(sl + i, slot) && slot)
+                    n = CollectTree(PtrField(slot, PropOff(slot, "Content", nullptr, true)), out, n, depth + 1);
             }
         }
     }
@@ -1839,19 +1767,11 @@ bool BindingsEmpty(void* w)
 {
     const int ab = CommonArraysAt(w);
     if (ab < 0) return true;
-    __try {
-        for (int k = 0; k < 2; ++k) {
-            const uint8_t* const a = static_cast<const uint8_t*>(w) + ab + 0x10 * k;
-            void* p;
-            int32_t num, max;
-            memcpy(&p, a, 8);
-            memcpy(&num, a + 8, 4);
-            memcpy(&max, a + 12, 4);
-            if (num < 0 || max < num || max > 4096 || (!p) != (max == 0)) return false;
-            if (k == 0 && num) return false;
-        }
-    } __except (EXCEPTION_EXECUTE_HANDLER) {
-        return false;
+    for (int k = 0; k < 2; ++k) {
+        ue::TArrayView<void*> a{};
+        if (!util::SafeReadAt(w, ab + 0x10 * k, a)) return false;
+        if (a.num < 0 || a.max < a.num || a.max > 4096 || (!a.data) != (a.max == 0)) return false;
+        if (k == 0 && a.num) return false;
     }
     return true;
 }
@@ -2081,12 +2001,7 @@ void SnapIcon(void* ic, VIcon& v, bool withSlot)
             continue;
         }
         if (sz > 64) sz = 64;
-        v.sizes[f] = sz;
-        __try {
-            memcpy(v.bytes[f], static_cast<uint8_t*>(o) + off, sz);
-        } __except (EXCEPTION_EXECUTE_HANDLER) {
-            v.sizes[f] = -1;
-        }
+        v.sizes[f] = util::SafeCopyRead(v.bytes[f], static_cast<const uint8_t*>(o) + off, static_cast<size_t>(sz)) ? sz : -1;
     }
 }
 VIcon g_fresh[4];
@@ -2295,8 +2210,9 @@ void* FindFunc(const void* obj, const char* name)
     if (!obj || !g_kpool.load(std::memory_order_acquire)) return nullptr;
     __try {
         for (const uint8_t* c = *reinterpret_cast<const uint8_t* const*>(static_cast<const uint8_t*>(obj) + kObjClass); c;
-             c = *reinterpret_cast<const uint8_t* const*>(c + 0x40))
-            for (const uint8_t* f = *reinterpret_cast<const uint8_t* const*>(c + 0x48); f; f = *reinterpret_cast<const uint8_t* const*>(f + 0x28)) {
+             c = *reinterpret_cast<const uint8_t* const*>(c + ue::kStructSuper))
+            for (const uint8_t* f = *reinterpret_cast<const uint8_t* const*>(c + ue::kStructChildren); f;
+                 f = *reinterpret_cast<const uint8_t* const*>(f + ue::kUFieldNext)) {
                 char nm[96];
                 KName(f, nm, sizeof nm);
                 if (!_stricmp(nm, name)) return const_cast<uint8_t*>(f);
@@ -2307,13 +2223,9 @@ void* FindFunc(const void* obj, const char* name)
 }
 bool FuncShape(const void* fn, int parms, int size)
 {
-    if (!fn) return false;
-    __try {
-        return *(static_cast<const uint8_t*>(fn) + kFnNumParms) == parms &&
-               *reinterpret_cast<const uint16_t*>(static_cast<const uint8_t*>(fn) + kFnParmsSize) == size;
-    } __except (EXCEPTION_EXECUTE_HANDLER) {
-        return false;
-    }
+    uint8_t np = 0;
+    uint16_t ps = 0;
+    return util::SafeReadAt(fn, kFnNumParms, np) && np == parms && util::SafeReadAt(fn, kFnParmsSize, ps) && ps == size;
 }
 void* IconSetProperties(const void* icon)
 {
@@ -2346,16 +2258,14 @@ int HiddenPage(void* w)
         if (ai >= 0) {
             seen = true;
             const int so = PropOff(parent, "Slots", nullptr, true);
-            if (so < 0) return -1;
-            __try {
-                const int active = *reinterpret_cast<const int*>(static_cast<const uint8_t*>(parent) + ai);
-                void* const* const sl = *reinterpret_cast<void* const* const*>(static_cast<const uint8_t*>(parent) + so);
-                const int ns = *reinterpret_cast<const int*>(static_cast<const uint8_t*>(parent) + so + 8);
-                if (!sl || active < 0 || active >= ns || ns > 256) return -1;
-                if (sl[active] != slot) return 1;
-            } __except (EXCEPTION_EXECUTE_HANDLER) {
+            int active = -1, ns = 0;
+            void* const* sl = nullptr;
+            void* activeSlot = nullptr;
+            if (so < 0 || !util::SafeReadAt(parent, ai, active) || !util::SafeReadAt(parent, so, sl) ||
+                !util::SafeReadAt(parent, so + 8, ns) || !sl || active < 0 || active >= ns || ns > 256 ||
+                !util::SafeRead(sl + active, activeSlot))
                 return -1;
-            }
+            if (activeSlot != slot) return 1;
         }
         w = parent;
     }
@@ -3312,11 +3222,8 @@ bool PlayerKnown(const uint8_t* self)
     if (g_testPlayer) return g_testPlayer(self) != 0;
     if (g_testAnyCaller) return true;
     const int off = PropOff(self, "PlayerIcon", nullptr, true);
-    __try {
-        return off > 0 && self[off + 0x30] == 14;
-    } __except (EXCEPTION_EXECUTE_HANDLER) {
-        return false;
-    }
+    uint8_t ty = 0;
+    return off > 0 && util::SafeReadAt(self, off + 0x30, ty) && ty == 14;
 }
 bool CentresNext(uint8_t* self, uint8_t flag)
 {
@@ -3441,35 +3348,25 @@ void SizeHook(uint8_t* self)
 // Notification stub: save rcx/rdx/r8/r9 + xmm0-3, PreCall(rcx, id, rdx), restore, jmp target.
 size_t BuildNotifyStub(uint8_t* p, int id, const void* target)
 {
-    size_t n = 0;
-    auto put = [&](std::initializer_list<uint8_t> b) {
-        for (uint8_t x : b) p[n++] = x;
-    };
-    put({0x51, 0x52, 0x41, 0x50, 0x41, 0x51});  // push rcx, rdx, r8, r9
-    put({0x48, 0x83, 0xEC, 0x68});              // sub rsp, 0x68 (16-byte aligned call, 0x20 home space)
-    put({0xF3, 0x0F, 0x7F, 0x44, 0x24, 0x20});  // movdqu [rsp+20h], xmm0
-    put({0xF3, 0x0F, 0x7F, 0x4C, 0x24, 0x30});  // xmm1
-    put({0xF3, 0x0F, 0x7F, 0x54, 0x24, 0x40});  // xmm2
-    put({0xF3, 0x0F, 0x7F, 0x5C, 0x24, 0x50});  // xmm3
-    put({0x4C, 0x8B, 0xC2});                    // mov r8, rdx
-    put({0xBA});                                // mov edx, id
-    memcpy(p + n, &id, 4);
-    n += 4;
-    put({0x48, 0xB8});  // mov rax, PreCall
-    const void* cb = reinterpret_cast<const void*>(&PreCall);
-    memcpy(p + n, &cb, 8);
-    n += 8;
-    put({0xFF, 0xD0});  // call rax
-    put({0xF3, 0x0F, 0x6F, 0x44, 0x24, 0x20});
-    put({0xF3, 0x0F, 0x6F, 0x4C, 0x24, 0x30});
-    put({0xF3, 0x0F, 0x6F, 0x54, 0x24, 0x40});
-    put({0xF3, 0x0F, 0x6F, 0x5C, 0x24, 0x50});
-    put({0x48, 0x83, 0xC4, 0x68});              // add rsp, 0x68
-    put({0x41, 0x59, 0x41, 0x58, 0x5A, 0x59});  // pop r9, r8, rdx, rcx
-    put({0xFF, 0x25, 0, 0, 0, 0});              // jmp [rip]
-    memcpy(p + n, &target, 8);
-    n += 8;
-    return n;
+    x64::Emitter em(p, 128);
+    em.bytes({0x51, 0x52, 0x41, 0x50, 0x41, 0x51})  // push rcx, rdx, r8, r9
+        .bytes({0x48, 0x83, 0xEC, 0x68})             // sub rsp, 0x68 (16-byte aligned call, 0x20 home space)
+        .bytes({0xF3, 0x0F, 0x7F, 0x44, 0x24, 0x20}) // movdqu [rsp+20h], xmm0
+        .bytes({0xF3, 0x0F, 0x7F, 0x4C, 0x24, 0x30}) // xmm1
+        .bytes({0xF3, 0x0F, 0x7F, 0x54, 0x24, 0x40}) // xmm2
+        .bytes({0xF3, 0x0F, 0x7F, 0x5C, 0x24, 0x50}) // xmm3
+        .bytes({0x4C, 0x8B, 0xC2})                   // mov r8, rdx
+        .u8(0xBA).i32(id)                            // mov edx, id
+        .movRax(reinterpret_cast<uint64_t>(&PreCall))
+        .bytes({0xFF, 0xD0})                         // call rax
+        .bytes({0xF3, 0x0F, 0x6F, 0x44, 0x24, 0x20})
+        .bytes({0xF3, 0x0F, 0x6F, 0x4C, 0x24, 0x30})
+        .bytes({0xF3, 0x0F, 0x6F, 0x54, 0x24, 0x40})
+        .bytes({0xF3, 0x0F, 0x6F, 0x5C, 0x24, 0x50})
+        .bytes({0x48, 0x83, 0xC4, 0x68})             // add rsp, 0x68
+        .bytes({0x41, 0x59, 0x41, 0x58, 0x5A, 0x59}) // pop r9, r8, rdx, rcx
+        .jmpAbs(target);
+    return em.size();
 }
 size_t BuildAbsJmp(uint8_t* p, const void* target)
 {
@@ -3484,20 +3381,8 @@ size_t BuildTrampoline(uint8_t* p, uint8_t* fn, size_t len)
     em.bytes(fn, len).jmpAbs(fn + len);
     return em.size();
 }
-rollback::PatchSite MakeJmpSite(uint8_t* at, size_t len, const uint8_t* to)
-{
-    if (!at || len < 5 || len > 16 || !util::FitsRel32(at + 5, to)) return rollback::PatchSite{};
-    uint8_t code[16];
-    x64::Emitter em(code, len);
-    em.u8(0xE9).i32(static_cast<int32_t>(to - (at + 5))).nopPad(len - 5);
-    return rollback::PatchSite::MakeCode(at, code, len);
-}
-rollback::PatchSite MakeCallSite(uint8_t* call, const uint8_t* to)
-{
-    if (!call || call[0] != 0xE8 || !util::FitsRel32(call + 5, to)) return rollback::PatchSite{};
-    const int32_t r = static_cast<int32_t>(to - (call + 5));
-    return rollback::PatchSite::MakeCode(call + 1, &r, 4);
-}
+using menu_ue::MakeCallSite;
+using menu_ue::MakeJmpSite;
 
 // ---- discovery (patterns; rev130f's table) ----
 // Native tables: the three classes' {const char* name, FNativeFuncPtr} arrays (FNameNativePtrPair), found by their first
@@ -3510,34 +3395,17 @@ struct NativeTable {
     uint8_t* at = nullptr;
     int count = 0;
 };
-bool IdentifierAt(const GameModule& game, const char* s)
-{
-    if (!s || !game.rdata.Contains(reinterpret_cast<const uint8_t*>(s))) return false;
-    int n = 0;
-    for (; n < 100 && game.rdata.Contains(reinterpret_cast<const uint8_t*>(s + n)) && s[n]; ++n) {
-        const char c = s[n];
-        if (!((c >= 'A' && c <= 'Z') || (c >= 'a' && c <= 'z') || (c >= '0' && c <= '9') || c == '_')) return false;
-    }
-    return n > 0 && n < 100 && !s[n];
-}
 bool PairAt(const GameModule& game, const uint8_t* q)
 {
     const char* const name = *reinterpret_cast<const char* const*>(q);
     uint8_t* const code = *reinterpret_cast<uint8_t* const*>(q + 8);
-    return game.text.Contains(code) && IdentifierAt(game, name);
+    return game.text.Contains(code) && menu_ue::IdentifierAt(game, name);
 }
 NativeTable FindNativeTable(const GameModule& game, const char* first)
 {
     NativeTable t;
-    const size_t len = strlen(first);
-    const uint8_t* str = nullptr;
-    int copies = 0;
-    for (const uint8_t* p = game.rdata.begin + 1; p + len + 1 <= game.rdata.end; ++p)
-        if (p[-1] == 0 && p[len] == 0 && memcmp(p, first, len) == 0) {
-            str = p;
-            ++copies;
-        }
-    if (copies != 1) return t;
+    const uint8_t* const str = menu_ue::FindUniqueAsciiString(game.rdata, first);
+    if (!str) return t;
     int found = 0;
     for (const Section* sec : {&game.rdata, &game.data})
         for (uint8_t* q = sec->begin; q + 16 <= sec->end; q += 8) {
@@ -3718,10 +3586,10 @@ bool Discover(const GameModule& game, Sites* s)
     s->clear = RipTarget(clearThunk + kClearThunkJmp, 1, 5);
     if (!game.text.Contains(s->clear + kClearSpan) || !MatchesAt(s->clear, ParsePattern(kClearBytes))) return miss("ClearAllMapIcons");
     const Section clearBody{s->clear, s->clear + kClearSpan};
-    if (FindAll(clearBody, ParsePattern(kClearFilter)).size() != 1) return miss("ClearAllMapIcons' filter reset (+0x4D8, +0x598)");
-    const auto rh = FindAll(clearBody, ParsePattern(kClearRehash));
-    if (rh.size() != 1) return miss("ClearAllMapIcons' rehash call");
-    s->rehash = CallTarget(game, rh[0], 7);
+    if (!pat::FindUnique(clearBody, kClearFilter)) return miss("ClearAllMapIcons' filter reset (+0x4D8, +0x598)");
+    uint8_t* const rh = pat::FindUnique(clearBody, kClearRehash);
+    if (!rh) return miss("ClearAllMapIcons' rehash call");
+    s->rehash = CallTarget(game, rh, 7);
     if (!s->rehash || !MatchesAt(s->rehash, ParsePattern(kRehashBytes))) return miss("the icon set's rehash");
     // UpdateOrCreateMapIcons through its exec thunk (the thunk itself is not patched: its table entry carries the stub)
     uint8_t* const iconsThunk = ThunkIn(map, "UpdateOrCreateMapIcons");
@@ -3744,9 +3612,8 @@ bool Discover(const GameModule& game, Sites* s)
     if (!setup || !sw || !s->copy || CallTarget(game, setup, kSetupCopyAt) != s->copy || !MatchesAt(s->copy, ParsePattern(kCopyBytes)))
         return miss("the FMapIconData copy constructor");
     // the readers (notification stubs)
-    const auto hovers = FindAll(game.text, ParsePattern(kEntries[0].bytes));
     uint8_t* const found[kNumEntries] = {
-        hovers.size() == 1 ? hovers[0] : nullptr, setup, sw, CallTarget(game, ThunkIn(map, "GetPlayerPosition"), kPlayerPosCall),
+        pat::FindUnique(game.text, kEntries[0].bytes), setup, sw, CallTarget(game, ThunkIn(map, "GetPlayerPosition"), kPlayerPosCall),
         CallTarget(game, ThunkIn(map, "UpdatePlayerMarkerPosition"), kMarkerCall),
         CallTarget(game, ThunkIn(map, "IsIconInLeftHalfOfView"), kLeftHalfCall)};
     for (int i = 0; i < kNumEntries; ++i) {
@@ -3761,16 +3628,14 @@ bool Discover(const GameModule& game, Sites* s)
     s->calls[1] = iconPos + kIconPosCall;
     // ProcessEvent: the function by its prologue; its slot from a call in code when that call is unpatched (HitchLedger's tick
     // split may have rewritten it), else 0; PatchPe finds the slot in the map widget's own vtable and checks it against this.
-    const auto pes = FindAll(game.text, ParsePattern(kPeCall));
-    if (pes.size() == 1) {
-        memcpy(&s->peSlot, pes[0] + kPeCallSlot, 4);
+    if (const uint8_t* const pe = pat::FindUnique(game.text, kPeCall)) {
+        s->peSlot = util::ReadUnaligned<uint32_t>(pe + kPeCallSlot);
         if (s->peSlot == 0 || s->peSlot > 0x1000 || (s->peSlot & 7)) return miss("ProcessEvent's vtable slot");
     }
     s->pe = FindProcessEvent();
     if (!s->pe) return miss("ProcessEvent");
-    const auto fn = FindAllCallable(game.text, ParsePattern(kFNameCtor), "FName's TCHAR constructor");
-    if (fn.size() != 1) return miss("FName's constructor");
-    s->fname = fn[0];
+    s->fname = pat::FindUniqueCallable(game.text, kFNameCtor, "FName's TCHAR constructor");
+    if (!s->fname) return miss("FName's constructor");
     return true;
 }
 
@@ -3840,24 +3705,17 @@ constexpr char kResetBytes[] =
 // the three offsets, or why not
 const char* FindSlateOffsets(const GameModule& game, int* gc, int* sync, int* rebuilt, int* destruct, int* wobj)
 {
-    const auto g = FindAll(game.text, ParsePattern(kGetCachedBytes));
-    if (g.size() != 1) return "UWidget::GetCachedWidget";
-    int32_t a, b;
-    memcpy(&a, g[0] + 9, 4);
-    memcpy(&b, g[0] + 29, 4);
+    const uint8_t* const g = pat::FindUnique(game.text, kGetCachedBytes);
+    if (!g) return "UWidget::GetCachedWidget";
+    const int32_t a = util::ReadUnaligned<int32_t>(g + 9), b = util::ReadUnaligned<int32_t>(g + 29);
     if (a < 0x40 || a > 0x400 || b != a + 8) return "UWidget::MyGCWidget's offset";
-    const auto t = FindAll(game.text, ParsePattern(kTakeTailBytes));
-    if (t.size() != 1) return "UWidget::TakeWidget_Private's tail";
-    int32_t sy, rb;
-    memcpy(&sy, t[0] + 8, 4);
-    memcpy(&rb, t[0] + 20, 4);
-    const auto r = FindAll(game.text, ParsePattern(kResetBytes));
-    if (r.size() != 1) return "SObjectWidget::ResetWidget";
-    int32_t de, w1, w2, w3;
-    memcpy(&de, r[0] + 12, 4);
-    memcpy(&w1, r[0] + 3, 4);
-    memcpy(&w2, r[0] + 19, 4);
-    memcpy(&w3, r[0] + 37, 4);
+    const uint8_t* const t = pat::FindUnique(game.text, kTakeTailBytes);
+    if (!t) return "UWidget::TakeWidget_Private's tail";
+    const int32_t sy = util::ReadUnaligned<int32_t>(t + 8), rb = util::ReadUnaligned<int32_t>(t + 20);
+    const uint8_t* const r = pat::FindUnique(game.text, kResetBytes);
+    if (!r) return "SObjectWidget::ResetWidget";
+    const int32_t de = util::ReadUnaligned<int32_t>(r + 12), w1 = util::ReadUnaligned<int32_t>(r + 3),
+                  w2 = util::ReadUnaligned<int32_t>(r + 19), w3 = util::ReadUnaligned<int32_t>(r + 37);
     if (w1 != w2 || w1 != w3 || w1 < 0x100 || w1 > 0x800 || (w1 & 7)) return "SObjectWidget::WidgetObject's offset";
     for (const int32_t v : {sy, rb, de})
         if (v < 0x100 || v > 0x800 || (v & 7)) return "a widget vtable slot";
@@ -3880,19 +3738,19 @@ constexpr char kTakeWidgetBytes[] =
 constexpr size_t kTakeWidgetCallAt = 36;
 const char* FindAhead(const GameModule& game, uint8_t** create, uint8_t** take)
 {
-    const auto c = FindAll(game.text, ParsePattern(kCreateInternalTail));
-    if (c.size() != 1) return "UUserWidget::CreateInstanceInternal";
-    uint8_t* const at = c[0] - kCreateInternalTailAt;
+    uint8_t* const c = pat::FindUnique(game.text, kCreateInternalTail);
+    if (!c) return "UUserWidget::CreateInstanceInternal";
+    uint8_t* const at = c - kCreateInternalTailAt;
     if (!game.text.Contains(at) || !(MatchesAt(at, ParsePattern("40 55 53 57 41 54 41 56 41 57 48 8D AC 24")) || at[0] == 0xE9 ||
                                      (at[0] == 0xFF && at[1] == 0x25)))
         return "UUserWidget::CreateInstanceInternal's start";
-    const auto tail = FindAll(game.text, ParsePattern(kTakeTailBytes));
-    if (tail.size() != 1) return "UWidget::TakeWidget_Private's tail";
+    const uint8_t* const tail = pat::FindUnique(game.text, kTakeTailBytes);
+    if (!tail) return "UWidget::TakeWidget_Private's tail";
     uint8_t* hit = nullptr;
     int n = 0;
     for (uint8_t* h : FindAll(game.text, ParsePattern(kTakeWidgetBytes))) {
-        uint8_t* const to = RipTarget(h + kTakeWidgetCallAt, 1, 5);
-        if (to < tail[0] && tail[0] - to < 0x800) hit = h, ++n;
+        const uint8_t* const to = pat::FollowCall(h + kTakeWidgetCallAt);
+        if (to && to < tail && tail - to < 0x800) hit = h, ++n;
     }
     if (n != 1) return "UWidget::TakeWidget";
     *create = at;
@@ -3920,12 +3778,12 @@ std::atomic<bool> g_keepWanted{false};
 uint8_t* g_keepSingle = nullptr;  // UpdateOrCreateMapIcon, taken before the call sites are written
 const char* FindKeep(const GameModule& game, const Sites& s, uint8_t** rename, uint8_t** site, uint8_t** destructRet)
 {
-    const auto rn = FindAll(game.text, ParsePattern(kRenameBytes));
-    if (rn.size() != 1) return "UObject::Rename";
-    *rename = rn[0];
+    uint8_t* const rn = pat::FindUnique(game.text, kRenameBytes);
+    if (!rn) return "UObject::Rename";
+    *rename = rn;
     // UpdateOrCreateMapIcon: read before InstallOn redirects that call to its notification stub (k1, 12-10: read after it,
     // the search looked at the stub and the key was not installed)
-    uint8_t* const single = g_keepSingle ? g_keepSingle : s.calls[0] ? RipTarget(s.calls[0], 1, 5) : nullptr;
+    uint8_t* const single = g_keepSingle ? g_keepSingle : pat::FollowCall(s.calls[0]);
     if (!single || !game.text.Contains(single + kCreateSiteAt + 0x20) || !MatchesAt(single + kCreateSiteAt, ParsePattern(kCreateSite)))
         return "UpdateOrCreateMapIcon's CreateWidget call";
     bool cls = false;
@@ -3933,14 +3791,11 @@ const char* FindKeep(const GameModule& game, const Sites& s, uint8_t** rename, u
     for (uint8_t* q = single; q < single + kCreateSiteAt && !cls; ++q) cls = MatchesAt(q, load);
     if (!cls) return "UpdateOrCreateMapIcon's icon class load (+0x4E8)";
     *site = single + kCreateSiteAt + kCreateCallIn;
-    if (!game.text.Contains(RipTarget(*site, 1, 5))) return "CreateWidget";
-    int n = 0;
-    for (uint8_t* q = game.text.begin; q + 5 <= game.text.end; ++q)
-        if (*q == 0xE8 && RipTarget(q, 1, 5) == s.clear) {
-            *destructRet = q + 5;
-            ++n;
-        }
-    return n == 1 ? nullptr : "the one call of ClearAllMapIcons";
+    if (!game.text.Contains(pat::FollowCall(*site))) return "CreateWidget";
+    uint8_t* const clearCall = pat::FindUniqueCallTo(game.text, s.clear);
+    if (!clearCall) return "the one call of ClearAllMapIcons";
+    *destructRet = clearCall + 5;
+    return nullptr;
 }
 void InstallKeep(const GameModule& game, const Sites& s)
 {

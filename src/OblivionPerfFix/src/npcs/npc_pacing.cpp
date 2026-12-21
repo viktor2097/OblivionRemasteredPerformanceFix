@@ -231,7 +231,7 @@ constexpr char kRecentlyRendered[] =
     "48 8B CE E8 ?? ?? ?? ?? 48 8B D8 48 85 C0 74 ?? 48 8B 16 48 8B CE 0F 29 74 24 30 F3 0F 10 B0 ?? ?? ?? ?? "
     "F3 0F 58 35 ?? ?? ?? ?? FF 92 ?? ?? ?? ?? F2 0F 10 93 ?? ?? ?? ??";
 constexpr double kRenderedWithinS = 0.5;   // an actor drawn within this many seconds counts as seen
-constexpr uint32_t kUObjectOuter = 0x20;   // UObjectBase::OuterPrivate (checked live: root component's outer == pawn)
+constexpr uint32_t kUObjectOuter = static_cast<uint32_t>(ue::kObjOuter);  // UObjectBase::OuterPrivate (checked live: root component's outer == pawn)
 constexpr double kOldToUe = 1.428571;      // UE units per old engine unit
 
 // UEngine::UpdateTimeAndHandleMaxTickRate (exe+0x37FD1A0, virtual; UEngine and UGameEngine vtables): where the game
@@ -324,7 +324,7 @@ constexpr size_t kRegHeadWeakSetCall = 0x18;  // regHead (exe+0x48AD800)+0x18: c
 // Shipping PE verified: ConditionalBeginDestroy (exe+0x108CF93) sets 0x00008000u (RF_BeginDestroyed),
 // FinishDestroy (exe+0x108CFD3) sets 0x00010000u (RF_FinishDestroyed); also retain 0x60000000u usability bits.
 constexpr uint32_t kObjFlagsOff = 0x08;
-constexpr uint32_t kObjInternalIndexOff = 0x0C;
+constexpr uint32_t kObjInternalIndexOff = static_cast<uint32_t>(ue::kObjInternalIndex);
 constexpr uint32_t kRfBeginDestroyed = 0x00008000u;
 constexpr uint32_t kRfFinishDestroyed = 0x00010000u;
 constexpr uint32_t kRfDestroyed = 0x60000000u | kRfBeginDestroyed | kRfFinishDestroyed;
@@ -1100,15 +1100,15 @@ bool FindAnimEvalBusy(const GameModule& game)
             const uint32_t ppOff = Disp32(gp1 + 3);
             uint8_t* const fnameGlob = RipTarget(lf + kLayersWrapFnameAt, 3, 7);
             uint8_t* const findFn = RipTarget(lf + kLayersWrapFindFnAt, 1, 5);
-            const auto tailHits = FindAll(game.text, ParsePattern(kInitAnimLayersTail));
+            uint8_t* const tailHit = pat::FindUnique(game.text, kInitAnimLayersTail);
             if (ppOff >= 0x400 && ppOff < 0x1000 && (ppOff % 8) == 0 && game.data.Contains(fnameGlob) &&
-                game.text.Contains(findFn) && tailHits.size() == 1 &&
-                RipTarget(tailHits[0] + kInitTailFnameAt, 3, 7) == fnameGlob &&
-                RipTarget(tailHits[0] + kInitTailFindFnAt, 1, 5) == findFn) {
+                game.text.Contains(findFn) && tailHit &&
+                RipTarget(tailHit + kInitTailFnameAt, 3, 7) == fnameGlob &&
+                RipTarget(tailHit + kInitTailFindFnAt, 1, 5) == findFn) {
                 callSite = cs;
                 getPostProc = gp1;
                 layersFn = lf;
-                initTail = tailHits[0];
+                initTail = tailHit;
                 postProcOff = ppOff;
             }
         }
@@ -1171,7 +1171,7 @@ constexpr size_t kCompTimeAt = 63, kCompLastAt = 78;
 // whose root component's outer is the object itself (AActor derives from UObject directly: the class just below the root of
 // that chain). The verdict per UClass is cached (64-bit entries: the class pointer with the verdict in bit 0). -1: not known
 // (the actor class not learnt yet, or an implausible class pointer): the caller reads as before.
-constexpr uint32_t kObjClassPtr = 0x10, kStructSuperPtr = 0x40;
+constexpr uint32_t kObjClassPtr = static_cast<uint32_t>(ue::kObjClass), kStructSuperPtr = static_cast<uint32_t>(ue::kStructSuper);
 std::atomic<const uint8_t*> g_actorClass{nullptr};  // relaxed: one value once learnt (AActor's class), any thread
 std::atomic<uint64_t> g_classVerdict[512];
 bool g_alFaulted = false;  // the last ActorLocationGuarded call faulted (self-test)
@@ -2066,12 +2066,10 @@ float GateGameValue(uintptr_t key)
 float GateShownSpeed(uintptr_t key)
 {
     if (!key || !ShownHoldOn() || g.testFade) return 1.0f;
-    __try {
-        const uint8_t* const comp = *reinterpret_cast<const uint8_t* const*>(reinterpret_cast<const uint8_t*>(key) + g.fadeComp);
-        return comp ? ShownHoldSpeed(comp) : 1.0f;
-    } __except (EXCEPTION_EXECUTE_HANDLER) {
-        return 1.0f;
-    }
+    const uint8_t* comp = nullptr;
+    return util::SafeReadAt(reinterpret_cast<const uint8_t*>(key), static_cast<ptrdiff_t>(g.fadeComp), comp) && comp
+               ? ShownHoldSpeed(comp)
+               : 1.0f;
 }
 
 // The actor is at least PacingGateNearM from the player (false when its position or the player's is not known)
@@ -4025,19 +4023,19 @@ bool FindNpcPacing()
     const GameModule& game = Game();
     if (!FindPairing(game) || !FindDelegates(game) || !FindPlayer(game)) return false;
     // optional: the frame-rate cap's sleep (without it the fixed budget is used)
-    const auto paces = FindAll(game.text, ParsePattern(kMaxTickRate));
-    if (paces.size() == 1) {
-        g.numMaxTickSlots = FindSlots(game, paces[0], g.maxTickSlots, 4);
-        uint8_t* calls = FindNear(paces[0], 0x400, kMaxTickCalls);
+    uint8_t* const pace = pat::FindUnique(game.text, kMaxTickRate);
+    if (pace) {
+        g.numMaxTickSlots = FindSlots(game, pace, g.maxTickSlots, 4);
+        uint8_t* calls = FindNear(pace, 0x400, kMaxTickCalls);
         if (calls) g.getMaxTickRateSlot = Disp32(calls + kMaxTickRateSlot);
         g_capCallSite = calls ? calls + kCapCallAt : nullptr;  // CapSleepSkip
         if (g.numMaxTickSlots < 1 || g.numMaxTickSlots > 4 || !calls || g.getMaxTickRateSlot % 8 || g.getMaxTickRateSlot > 0x2000)
             g.numMaxTickSlots = 0;
-        else g.origMaxTick = reinterpret_cast<MaxTickRateFn>(paces[0]);
+        else g.origMaxTick = reinterpret_cast<MaxTickRateFn>(pace);
     }
     if (g.origMaxTick)
         Log("[pacing] frame-rate cap: UpdateTimeAndHandleMaxTickRate exe+0x%X (%d slots), GetMaxTickRate vtable +0x%X",
-            static_cast<unsigned>(paces[0] - game.base), g.numMaxTickSlots, g.getMaxTickRateSlot);
+            static_cast<unsigned>(pace - game.base), g.numMaxTickSlots, g.getMaxTickRateSlot);
     else Log("[pacing] frame-rate cap sleep not found: PacingUseSlack has no effect");
     FindFade(game);  // optional (PacingFadeAware)
     FindAnimEvalBusy(game);  // optional (parallel anim-eval deferral)

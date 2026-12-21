@@ -63,16 +63,14 @@ inline void ObjectReplaceSelfTest(const opf::GameModule& game)
 
     // thunk (the game's state at the patched call: rcx = the object, the old index at [rsp+off]):
     // push rdi; sub rsp,60h; mov [rsp+off],edx; mov rax,jump; call rax; add rsp,60h; pop rdi; ret
-    auto* thunk = static_cast<uint8_t*>(VirtualAlloc(nullptr, 64, MEM_COMMIT | MEM_RESERVE, PAGE_READWRITE));
+    opf_test::ExecPage thunk(64, PAGE_READWRITE);
     if (!thunk) return Check(false, "replace: thunk memory");
     const uint8_t t[] = {0x57, 0x48, 0x83, 0xEC, 0x60, 0x89, 0x54, 0x24, static_cast<uint8_t>(info.oldIndexOffset),
                          0x48, 0xB8, 0, 0, 0, 0, 0, 0, 0, 0, 0xFF, 0xD0, 0x48, 0x83, 0xC4, 0x60, 0x5F, 0xC3};
-    memcpy(thunk, t, sizeof t);
-    memcpy(thunk + 11, &info.stub, 8);
-    DWORD old;
-    VirtualProtect(thunk, 64, PAGE_EXECUTE_READ, &old);
-    FlushInstructionCache(GetCurrentProcess(), thunk, 64);
-    const auto run = reinterpret_cast<void (*)(void* obj, int32_t index)>(thunk);
+    thunk.write(0, t, sizeof t);
+    thunk.write(11, &info.stub, 8);
+    (void)thunk.sealRx(64);
+    const auto run = thunk.as<void (*)(void* obj, int32_t index)>();
 
     uint8_t* const realArray = info.objectArray;
     memset(g_array, 0, sizeof g_array);

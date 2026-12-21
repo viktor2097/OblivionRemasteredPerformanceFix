@@ -659,8 +659,8 @@ inline void Run(const opf::GameModule& game)
     }
     {  // another mod's hook: a jump written over a call / a merge (each site alone), or a call retargeted to their code
         const void* const foreign = reinterpret_cast<const void*>(GetProcAddress(GetModuleHandleW(L"kernel32.dll"), "Sleep"));
-        uint8_t* const theirs = AllocNearGame(4096);
-        Check(foreign && theirs, "gonecmd: test set-up, another mod's code near the exe");
+        auto theirs = opf_test::ExecPage::NearGame(4096);
+        Check(foreign != nullptr && theirs != nullptr, "gonecmd: test set-up, another mod's code near the exe");
         if (foreign && theirs) {
             hooks_test::Form(1, theirs, theirs, foreign, nullptr);  // their function: FF 25 [rip+0] -> kernel32
             for (int i = 0; i < N; ++i) {
@@ -691,7 +691,6 @@ inline void Run(const opf::GameModule& game)
                          GoneCmdSiteName(i));
                 Check(refused && kept && logged && NoneInstalled(), line);
             }
-            VirtualFree(theirs, 0, MEM_RELEASE);
             Check(allSame(), "gonecmd: the handlers put back after the foreign-hook cases");
         }
     }
@@ -839,37 +838,36 @@ inline void Run(const opf::GameModule& game)
         Check(atMerge[i].ok && atMerge[i].rsp != reinterpret_cast<DWORD64>(g_stack) + 8 && bad == nIps, line);
     }
     // the call sites' stub logic through our caller, with a fake helper
-    uint8_t* const code = AllocNearGame(4096);
-    Check(code != nullptr, "gonecmd: test set-up, a caller and a stub with a fake helper");
-    if (code) {
-        alignas(16) static uint64_t regs[2];
-        volatile uint64_t counter = 0;
-        GoneCmdTestBuildStub(code + 0x80, code + 0x80, code + 0x100, &counter);
-        // the fake helper must be reachable by rel32 from the stub: a jump at code+0x100 to FakeHelper
-        hooks_test::Form(1, code + 0x100, code + 0x100, reinterpret_cast<const void*>(&FakeHelper), nullptr);
-        BuildCaller(code, code + 0x80, regs);
-        DWORD old;
-        const bool rx = VirtualProtect(code, 4096, PAGE_EXECUTE_READ, &old) != FALSE;
-        FlushInstructionCache(GetCurrentProcess(), code, 4096);
-        Check(rx, "gonecmd: test set-up, the caller made executable");
-        if (rx) {
-            using Caller = void (*)(void* object);
-            const Caller caller = reinterpret_cast<Caller>(code);
-            alignas(16) static uint8_t object[0x200];
-            g_helperCalls = 0;
-            caller(object);
-            Check(g_helperCalls == 1 && g_gotRcx == object && regs[1] == 0x5151 && counter == 0,
-                  "gonecmd: the stub, object present: the helper runs with the same rcx, its answer in rax, not counted");
-            regs[0] = regs[1] = 0xFFFF;
-            caller(nullptr);
-            Check(g_helperCalls == 1 && regs[0] == 0 && regs[1] == 0 && counter == 1,
-                  "gonecmd: the stub, object gone: returns at once with rax = rcx = 0, counted once");
+    {
+        auto code = opf_test::ExecPage::NearGame(4096);
+        Check(code != nullptr, "gonecmd: test set-up, a caller and a stub with a fake helper");
+        if (code) {
+            alignas(16) static uint64_t regs[2];
+            volatile uint64_t counter = 0;
+            GoneCmdTestBuildStub(code + 0x80, code + 0x80, code + 0x100, &counter);
+            // the fake helper must be reachable by rel32 from the stub: a jump at code+0x100 to FakeHelper
+            hooks_test::Form(1, code + 0x100, code + 0x100, reinterpret_cast<const void*>(&FakeHelper), nullptr);
+            BuildCaller(code, code + 0x80, regs);
+            const bool rx = code.sealRx();
+            Check(rx, "gonecmd: test set-up, the caller made executable");
+            if (rx) {
+                using Caller = void (*)(void* object);
+                const Caller caller = code.as<Caller>();
+                alignas(16) static uint8_t object[0x200];
+                g_helperCalls = 0;
+                caller(object);
+                Check(g_helperCalls == 1 && g_gotRcx == object && regs[1] == 0x5151 && counter == 0,
+                      "gonecmd: the stub, object present: the helper runs with the same rcx, its answer in rax, not counted");
+                regs[0] = regs[1] = 0xFFFF;
+                caller(nullptr);
+                Check(g_helperCalls == 1 && regs[0] == 0 && regs[1] == 0 && counter == 1,
+                      "gonecmd: the stub, object gone: returns at once with rax = rcx = 0, counted once");
+            }
         }
-        VirtualFree(code, 0, MEM_RELEASE);
     }
     {  // a detour stub's present path: the moved instructions run and the jump back reaches the resume point (a landing of
        // ours), not counted; a null register: counted, the way out taken (a bare ret here), the landing not reached
-        uint8_t* const pc = AllocNearGame(4096);
+        auto pc = opf_test::ExecPage::NearGame(4096);
         Check(pc != nullptr, "gonecmd: test set-up, callers, detour stubs and a landing");
         if (pc) {
             alignas(16) static uint64_t regs[2];
@@ -905,13 +903,11 @@ inline void Run(const opf::GameModule& game)
                                                         cl, d[dc].site);
             BuildPresentCaller(pc + 0xC0, pc + 0x280, regs);
             BuildLanding(pc + 0x340, &landed2);
-            DWORD old;
-            const bool rx = a && b && c && e && VirtualProtect(pc, 4096, PAGE_EXECUTE_READ, &old) != FALSE;
-            FlushInstructionCache(GetCurrentProcess(), pc, 4096);
+            const bool rx = a && b && c && e && pc.sealRx();
             Check(rx, "gonecmd: test set-up, the detour test code made executable");
             if (rx) {
                 using PCaller = void (*)(void* rbxValue, void* rdiValue);
-                const PCaller cw = reinterpret_cast<PCaller>(pc), ck = reinterpret_cast<PCaller>(pc + 0x40);
+                const PCaller cw = pc.as<PCaller>(), ck = pc.as<PCaller>(0x40);
                 cw(objA, nullptr);
                 const bool w1 = landed == 1 && regs[1] == vA && counter == 0;
                 regs[0] = regs[1] = 0xFFFF;
@@ -927,7 +923,7 @@ inline void Run(const opf::GameModule& game)
                                 "back lands, not counted; null: counted, the way out, no landing");
                 Check(k1 && k2 && k3, "gonecmd: PairKnockExplosion's stub: both present, `mov rax,[rbx+748h]` runs and lands; rdi "
                                       "or rbx null: counted, the way out");
-                const PCaller cp = reinterpret_cast<PCaller>(pc + 0x80);
+                const PCaller cp = pc.as<PCaller>(0x80);
                 regs[1] = ~*global;
                 cp(objA, nullptr);
                 const bool p1 = landed == 3 && regs[1] == *global && counter == 3;
@@ -935,7 +931,7 @@ inline void Run(const opf::GameModule& game)
                 const bool p2 = landed == 3 && counter == 4;
                 Check(p1 && p2, "gonecmd: Destroy_EffectSetting_Menu_Handler's stub (built away from the game): object present, the re-aimed "
                                 "`mov rcx,[rip+x]` reads the game's global and lands, not counted; null: counted, the way out");
-                const PCaller cd = reinterpret_cast<PCaller>(pc + 0xC0);
+                const PCaller cd = pc.as<PCaller>(0xC0);
                 cd(nullptr, objA);  // rdi present
                 const bool d1 = landed == 4 && landed2 == 0 && counter == 4;
                 regs[0] = 0xFFFF;
@@ -945,7 +941,6 @@ inline void Run(const opf::GameModule& game)
                                 "`mov rdx,rdi; mov rcx,rsi` run and the jump back lands, not counted; rdi null: counted, rax = 0, "
                                 "the null path goes on at the continue point (not the way out)");
             }
-            VirtualFree(pc, 0, MEM_RELEASE);
         }
     }
     if (known) {  // the installed handlers on the mapped exe: a command whose object is gone returns, no crash
@@ -960,7 +955,7 @@ inline void Run(const opf::GameModule& game)
             Check(!faults && s1 == s0 + 1, line);
         }
         // detour sites: first under SEH (no crash, counted), then through the register check (every non-volatile restored)
-        uint8_t* const rc = AllocNearGame(4096);
+        auto rc = opf_test::ExecPage::NearGame(4096);
         Check(rc != nullptr, "gonecmd: test set-up, the register check");
         if (rc) {
             static const uint64_t gpr[8] = {0x1111111111111111ull, 0x2222222222222222ull, 0x3333333333333333ull,
@@ -970,11 +965,9 @@ inline void Run(const opf::GameModule& game)
             for (int k = 0; k < 10; ++k)
                 for (int b = 0; b < 16; ++b) xmm[k][b] = static_cast<uint8_t>(0xA0 + k * 3 + b);
             BuildRegCheck(rc, gpr, &xmm[0][0]);
-            DWORD old;
-            const bool rx = VirtualProtect(rc, 4096, PAGE_EXECUTE_READ, &old) != FALSE;
-            FlushInstructionCache(GetCurrentProcess(), rc, 4096);
+            const bool rx = rc.sealRx();
             using Thunk = void (*)(void* fn, void* entry, RegOut* out);
-            const Thunk thunk = reinterpret_cast<Thunk>(rc);
+            const Thunk thunk = rc.as<Thunk>();
             for (int i = NC; rx && i < N; ++i) {
                 const WantDet& w = kDet[i - NC];
                 if (w.counts == kCountsNotRun) continue;
@@ -1019,7 +1012,6 @@ inline void Run(const opf::GameModule& game)
                          "and rsp as before", GoneCmdSiteName(i));
                 Check(fake && !wf && t1 == t0 + 1 && t2 == t1 + 1 && wRegs, line);
             }
-            VirtualFree(rc, 0, MEM_RELEASE);
         }
     }
     snprintf(line, sizeof line, "[gonecmd] GoneObjectCommandGuard: %d of %d sites guarded", N, N);

@@ -576,36 +576,25 @@ static int32_t RunStockSpanAllocCopy(const GameModule& game, uint8_t* alloc, int
     constexpr uint32_t kEndRva = 0x1DF8A1Du;
     constexpr size_t kCodeLen = kEndRva - kStartRva;
 
-    uint8_t* const mem = static_cast<uint8_t*>(VirtualAlloc(nullptr, 4096, MEM_COMMIT | MEM_RESERVE, PAGE_EXECUTE_READWRITE));
+    opf_test::ExecPage mem(4096);
     if (!mem) return -999;
-    memset(mem, 0xCC, 4096);
+    mem.fill(0xCC);
 
-    auto writeJmp = [](uint8_t* p, const void* dst) {
-        const uint8_t j[6] = {0xFF, 0x25, 0, 0, 0, 0};
-        memcpy(p, j, 6);
-        memcpy(p + 6, &dst, 8);
-    };
-    writeJmp(mem + 0x200, game.base + 0x37326D0u);  // real mapped SearchFreeList
-    writeJmp(mem + 0x220, reinterpret_cast<const void*>(consolFn));
+    opf_test::EmitJmpAbs(mem + 0x200, game.base + 0x37326D0u);  // real mapped SearchFreeList
+    opf_test::EmitJmpAbs(mem + 0x220, reinterpret_cast<const void*>(consolFn));
 
-    memcpy(mem, game.base + kStartRva, kCodeLen);
+    mem.write(0, game.base + kStartRva, kCodeLen);
     // Relocate the 3 calls inside 0x1DF8960..0x1DF8A1D:
     // +0x13 (0x1DF8973): call SearchFreeList -> mem + 0x200
     // +0x2C (0x1DF898C): call Consolidate -> mem + 0x220
     // +0x3A (0x1DF899A): call SearchFreeList -> mem + 0x200
-    auto patchRel = [&](size_t off, uint8_t* dst) {
-        const int32_t rel = static_cast<int32_t>(dst - (mem + off + 5));
-        memcpy(mem + off + 1, &rel, 4);
-    };
-    patchRel(0x13, mem + 0x200);
-    patchRel(0x2C, mem + 0x220);
-    patchRel(0x3A, mem + 0x200);
-    FlushInstructionCache(GetCurrentProcess(), mem, 4096);
+    opf_test::PatchRel32(mem + 0x13 + 1, mem + 0x200);
+    opf_test::PatchRel32(mem + 0x2C + 1, mem + 0x220);
+    opf_test::PatchRel32(mem + 0x3A + 1, mem + 0x200);
+    mem.flush();
 
     using Fn = int32_t (*)(uint8_t*, int32_t);
-    const int32_t res = reinterpret_cast<Fn>(mem)(alloc, num);
-    VirtualFree(mem, 0, MEM_RELEASE);
-    return res;
+    return mem.as<Fn>()(alloc, num);
 }
 
 // ---- Consolidate differential harness ----

@@ -32,11 +32,12 @@ static void BufferFloorRun(const GameModule& game)
     if (!haveInfo || !gs.strideCall[0]) return;
     SetGpuSceneKeepCapacityEnabled(true);
     static const uint8_t kCaller[] = {0x57, 0x56, 0x89, 0xCF, 0x48, 0x89, 0xD6, 0x48, 0x83, 0xEC, 0x28, 0x41, 0xFF, 0xD0, 0x89, 0xF8, 0x48, 0x83, 0xC4, 0x28, 0x5E, 0x5F, 0xC3};
-    void* const mem = VirtualAlloc(nullptr, 4096, MEM_RESERVE | MEM_COMMIT, PAGE_EXECUTE_READWRITE);
+    opf_test::ExecPage mem(4096);
     if (!mem) return;
-    memcpy(mem, kCaller, sizeof kCaller);
+    mem.write(0, kCaller, sizeof kCaller);
+    mem.flush(sizeof kCaller);
     using CallerFn = uint32_t (*)(uint32_t need, uint8_t* gpuScene, void* target);
-    const auto reserve = [&](uint32_t need, uint8_t* scene) { return reinterpret_cast<CallerFn>(mem)(need, scene, RipTarget(gs.strideCall[0], 1, 5)); };
+    const auto reserve = [&](uint32_t need, uint8_t* scene) { return mem.as<CallerFn>()(need, scene, RipTarget(gs.strideCall[0], 1, 5)); };
     // These blocks run in this order on purpose: the policy's session largest (GpuSceneKeep) carries over from one to the next.
     constexpr uint32_t S18 = 1u << 18, S19 = 1u << 19, S20 = 1u << 20, S21 = 1u << 21, S22 = 1u << 22, S23 = 1u << 23;
     const auto start = [&](uint8_t* scene) {  // a small scene whose buffer exists: under every threshold
@@ -86,5 +87,4 @@ static void BufferFloorRun(const GameModule& game)
         Check(reserve(S23, scene) == S23, "bufferfloor: a need above the floor grows the game's way");
     }
     BufferFloorTestKeys(0, 0, -1, 0);
-    VirtualFree(mem, 0, MEM_RELEASE);
 }

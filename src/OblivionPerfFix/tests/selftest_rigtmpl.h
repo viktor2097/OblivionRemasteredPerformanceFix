@@ -42,13 +42,8 @@ void FakeCopy(uint8_t* hier, uint8_t*)
     memcpy(hier + 0x70, &arr, 8);
     memcpy(hier + 0x78, &g_copyElemNum, 4);
 }
-int Owned(const uint8_t* e)
-{
-    int v;
-    memcpy(&v, e + 0xBC, 4);
-    return v;
-}
-void SetOwned(uint8_t* e, int v) { memcpy(e + 0xBC, &v, 4); }
+int Owned(const uint8_t* e) { return opf_test::ReadAt<int>(e, 0xBC); }
+void SetOwned(uint8_t* e, int v) { opf_test::WriteAt(e, 0xBC, v); }
 
 // ---- differential simulation harness (faithful UE 5.3 URigHierarchy + FRig*Element layouts) ----
 namespace prestate {
@@ -99,11 +94,7 @@ struct SimSkel {
     }
 };
 
-struct TypeSlot {
-    uint8_t** data;
-    int32_t num;
-    int32_t max;
-};
+using TypeSlot = opf_test::FakeTArrayT<uint8_t*>;
 static_assert(sizeof(TypeSlot) == 16);
 
 inline size_t ElemSizeForType(uint8_t type)
@@ -256,20 +247,10 @@ struct SimHier {
         memcpy(raw + 0xB4, &btNum, 4);
     }
 
-    uint16_t Topo() const
-    {
-        uint16_t v;
-        memcpy(&v, raw + 0x68, 2);
-        return v;
-    }
-    void SetTopo(uint16_t v) { memcpy(raw + 0x68, &v, 2); }
-    uint16_t Meta() const
-    {
-        uint16_t v;
-        memcpy(&v, raw + 0x6A, 2);
-        return v;
-    }
-    void SetMeta(uint16_t v) { memcpy(raw + 0x6A, &v, 2); }
+    uint16_t Topo() const { return opf_test::ReadAt<uint16_t>(raw, 0x68); }
+    void SetTopo(uint16_t v) { opf_test::WriteAt(raw, 0x68, v); }
+    uint16_t Meta() const { return opf_test::ReadAt<uint16_t>(raw, 0x6A); }
+    void SetMeta(uint16_t v) { opf_test::WriteAt(raw, 0x6A, v); }
 };
 
 std::unordered_map<const uint8_t*, SimHier*> g_hierMap;

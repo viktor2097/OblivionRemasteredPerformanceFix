@@ -713,10 +713,10 @@ static void TestBinned2OomAndSite1(const GameModule& game)
 
     // 2. Direct x64 CPU execution of the emitted 40-byte OOM stub on a synthetic AllocateImpl stack frame + 128-slot cache
     {
-        auto* const page = static_cast<uint8_t*>(VirtualAlloc(nullptr, 4096, MEM_COMMIT | MEM_RESERVE, PAGE_EXECUTE_READWRITE));
+        opf_test::ExecPage page(4096);
         Check(page != nullptr, "binned2 stub exec: allocated executable test page");
         if (!page) return;
-        memset(page, 0xCC, 4096);
+        page.fill(0xCC);
 
         uint8_t* const entry = page + 0x000;
         uint8_t* const stubAt = page + 0x100;
@@ -745,9 +745,8 @@ static void TestBinned2OomAndSite1(const GameModule& game)
             0x33, 0xED,                          // xor ebp, ebp (loopRan = 0)
             0xE9, 0, 0, 0, 0,                    // jmp stubAt
         };
-        const int32_t relToStub = static_cast<int32_t>(stubAt - (entry + sizeof entryCode));
-        memcpy(entryCode + sizeof entryCode - 4, &relToStub, 4);
         memcpy(entry, entryCode, sizeof entryCode);
+        opf_test::PatchRel32(entry + sizeof entryCode - 4, stubAt);
 
         // loopHead (+0x200): mirrors 0xDF1B80..0xDF1B9A identically (+ sets ebp=1 when loop body runs)
         const uint8_t loopCode[] = {
@@ -782,10 +781,10 @@ static void TestBinned2OomAndSite1(const GameModule& game)
             0xC3,                                // ret
         };
         memcpy(zeroStore, zeroCode, sizeof zeroCode);
-        FlushInstructionCache(GetCurrentProcess(), page, 4096);
+        page.flush();
 
         using HarnessFn = int (*)(void*, void*, uint32_t*, void (*)(void*, uint64_t), uint64_t*, void**);
-        const auto runStub = reinterpret_cast<HarnessFn>(entry);
+        const auto runStub = page.as<HarnessFn>();
 
         // 128 physical slots + 1 sentinel slot at index 128 to prove OOB clamp never touches past slot 127!
         FakeCachedBlock slots[129]{};
@@ -835,8 +834,6 @@ static void TestBinned2OomAndSite1(const GameModule& game)
                    "binned2 stub exec liveCount=999: clamps to 128, sentinel slot 128 untouched");
         verifyCase(0xFFFFFFFFu, 10, 128, true,
                    "binned2 stub exec liveCount=0xFFFFFFFF (unsigned corrupt): clamps to 128, sentinel slot 128 untouched");
-
-        VirtualFree(page, 0, MEM_RELEASE);
     }
 
     // 3. Win64 unwind metadata verification (RtlVirtualUnwind at all 4 required offsets) + rollback & failed RtlAddFunctionTable
@@ -912,7 +909,7 @@ static void TestBinned2OomAndSite1(const GameModule& game)
             "binned2 live OOM stub RtlVirtualUnwind (+0/+5/+0x1F/+0x23): recovers Rip/Rsp/R14/Rbx/Rbp/Rsi/Rdi identically");
 
         // 3b. Emit a fresh OOM stub + unwind info on a scratch page, cross-check against shipping EXE 0x882090C, and unwind!
-        auto* const uPage = static_cast<uint8_t*>(VirtualAlloc(nullptr, 4096, MEM_COMMIT | MEM_RESERVE, PAGE_READWRITE));
+        opf_test::ExecPage uPage(4096, PAGE_READWRITE);
         Check(uPage != nullptr, "binned2 scratch unwind test page allocated");
         if (uPage) {
             PRUNTIME_FUNCTION rf = nullptr;
@@ -937,20 +934,16 @@ static void TestBinned2OomAndSite1(const GameModule& game)
             }
             Check(exeMatch, "binned2 unwind metadata matches shipping EXE 0x882090C (same 10 codes & offsets, SizeOfProlog=0, CodeOffset=0)");
 
-            DWORD oldProt = 0;
-            const bool protOk = built && VirtualProtect(uPage, 256, PAGE_EXECUTE_READ, &oldProt) != FALSE;
-            FlushInstructionCache(GetCurrentProcess(), uPage, 256);
-            const bool added = protOk && RtlAddFunctionTable(rf, 1, reinterpret_cast<DWORD64>(uPage)) != FALSE;
+            const bool protOk = built && uPage.sealRx(256);
+            const bool added = protOk && RtlAddFunctionTable(rf, 1, reinterpret_cast<DWORD64>(uPage.ptr())) != FALSE;
             Check(added, "binned2 fresh OOM stub RtlAddFunctionTable registered");
             if (added) {
                 verifyUnwindAtFourOffsets(
-                    uPage,
+                    uPage.ptr(),
                     "binned2 fresh OOM stub RtlVirtualUnwind (+0/+5/+0x1F/+0x23): recovers Rip/Rsp/R14/Rbx/Rbp/Rsi/Rdi identically");
                 const bool deleted = RtlDeleteFunctionTable(rf) != FALSE;
                 Check(deleted, "binned2 fresh OOM stub RtlDeleteFunctionTable succeeded");
-                if (deleted) VirtualFree(uPage, 0, MEM_RELEASE);
-            } else {
-                VirtualFree(uPage, 0, MEM_RELEASE);
+                if (!deleted) (void)uPage.release();
             }
         }
 

@@ -44,23 +44,22 @@ inline void Run(const opf::GameModule& game)
           "gpuwarm: container exit exe+0x656E330 / book close exe+0x65715E0 (handler shape + scope name)");
 
     // ---- stubs on fakes
-    uint8_t* const mem = static_cast<uint8_t*>(VirtualAlloc(nullptr, 0x2000, MEM_COMMIT | MEM_RESERVE, PAGE_EXECUTE_READWRITE));
+    opf_test::ExecPage mem(0x2000);
     Check(mem != nullptr, "gpuwarm: test memory");
     if (!mem) return;
     // A: push rbx; sub rsp,30h; lea eax,[rcx+rdx]; add rsp,30h; pop rbx; ret
     static const uint8_t fa[] = {0x40, 0x53, 0x48, 0x83, 0xEC, 0x30, 0x8D, 0x04, 0x11, 0x48, 0x83, 0xC4, 0x30, 0x5B, 0xC3};
-    memcpy(mem, fa, sizeof fa);
+    mem.write(0, fa, sizeof fa);
     // T: lea eax,[rcx+7]; ret     B: xor ecx,ecx; jmp T
     static const uint8_t ft[] = {0x8D, 0x41, 0x07, 0xC3};
-    memcpy(mem + 0x40, ft, sizeof ft);
+    mem.write(0x40, ft, sizeof ft);
     uint8_t* const b = mem + 0x80;
-    b[0] = 0x33; b[1] = 0xC9; b[2] = 0xE9;
-    const int32_t rel = static_cast<int32_t>((mem + 0x40) - (b + 7));
-    memcpy(b + 3, &rel, 4);
-    FlushInstructionCache(GetCurrentProcess(), mem, 0x100);
+    b[0] = 0x33; b[1] = 0xC9;
+    opf_test::EmitJmpRel32(b + 2, mem + 0x40);
+    mem.flush(0x100);
     using F2 = int (*)(int, int);
     using F1 = int (*)(int);
-    Check(reinterpret_cast<F2>(mem)(3, 4) == 7 && reinterpret_cast<F1>(b)(5) == 7, "gpuwarm: fakes run before the patch");
+    Check(mem.as<F2>()(3, 4) == 7 && mem.as<F1>(0x80)(5) == 7, "gpuwarm: fakes run before the patch");
     static volatile uint64_t ca = 0, cb = 0;
     uint8_t moved[6];
     memcpy(moved, mem, 6);
@@ -69,8 +68,8 @@ inline void Run(const opf::GameModule& game)
     const bool pb = MenuGpuWarmTestPatch(b, 7, xorEcx, 2, mem + 0x40, &cb, mem + 0x1040);
     Check(pa && pb && mem[0] == 0xE9 && b[0] == 0xE9 && mem[5] == 0xCC && b[5] == 0xCC && b[6] == 0xCC,
           "gpuwarm: both entries jump to their stubs (rest of the moved bytes filled with int3)");
-    const int ra = reinterpret_cast<F2>(mem)(30, 12), rb = reinterpret_cast<F1>(b)(99);
-    const int ra2 = reinterpret_cast<F2>(mem)(1, 1);
+    const int ra = mem.as<F2>()(30, 12), rb = mem.as<F1>(0x80)(99);
+    const int ra2 = mem.as<F2>()(1, 1);
     Check(ra == 42 && ra2 == 2 && rb == 7 && ca == 2 && cb == 1, "gpuwarm: the stubs count each call and the functions return as before");
 
     // the input stub: fake ProcessActionMappingEvent = mov rax,rsp; mov [rax+10h],rdx; mov eax,42; ret
@@ -111,7 +110,6 @@ inline void Run(const opf::GameModule& game)
     Check(rets == 12 && pressOne && pr == 1 && in == 5,
           "gpuwarm: the input stub counts a close press (Actuated, |value| >= 0.25) and any held/actuated action with a "
           "component of at least 0.25; releases, None, -0, small drift, no action or value pass; the function returns as before");
-    VirtualFree(mem, 0, MEM_RELEASE);
 
     // ---- state machine
     g_vt[0x18 / 8] = reinterpret_cast<void*>(&FakeGetFlags);

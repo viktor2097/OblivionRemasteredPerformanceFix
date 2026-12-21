@@ -293,20 +293,14 @@ bool ShaderOnItsWay(int form)
 
 int RecordCount(const uint8_t* pawn)
 {
-    __try {
-        return *reinterpret_cast<const int*>(pawn + kRecordCount);
-    } __except (EXCEPTION_EXECUTE_HANDLER) {
-        return -1;
-    }
+    int n = -1;
+    return util::SafeReadAt(pawn, static_cast<ptrdiff_t>(kRecordCount), n) ? n : -1;
 }
 
 int KindOf(const uint8_t* cls)
 {
-    __try {
-        return cls ? *reinterpret_cast<const int*>(cls + kKind) : -1;
-    } __except (EXCEPTION_EXECUTE_HANDLER) {
-        return -1;
-    }
+    int k = -1;
+    return util::SafeReadAt(cls, static_cast<ptrdiff_t>(kKind), k) ? k : -1;
 }
 
 // Takes the record just queued off again: count back to `before`, its slot cleared (the add's check also only takes the
@@ -448,24 +442,22 @@ bool Discover(const GameModule& game, StarlightLoadFixInfo* d, const char** why)
     if (queues.size() != 1) { *why = Count(queues.size(), "the stop's queue for a later add not found", "the stop's queue for a later add found more than once"); return false; }
     bool callsRemove = false;
     for (size_t i = 0; i + 5 <= kStopScan && !callsRemove; ++i) {
-        if (stop[i] != 0xE8) continue;
-        const uint8_t* const t = RipTarget(stop + i, 1, 5);
-        callsRemove = game.text.Contains(t) && queues[0] > t && static_cast<size_t>(queues[0] - t) < kQueueMaxOffset;
+        const uint8_t* const t = pat::FollowCall(stop + i);
+        callsRemove = t && game.text.Contains(t) && queues[0] > t && static_cast<size_t>(queues[0] - t) < kQueueMaxOffset;
     }
     if (!callsRemove) { *why = "the stop does not call the remove holding the queue"; return false; }
 
     const auto sites = FindAll(game.text, ParsePattern(kAddSite));
     if (sites.size() != 1) { *why = Count(sites.size(), "the visual's add after its load not found (changed by an update or by another mod)", "the visual's add after its load found more than once"); return false; }
     uint8_t* const addSite = sites[0] + kAddCall;
-    uint8_t* const add = RipTarget(addSite, 1, 5);
+    uint8_t* const add = pat::FollowCall(addSite);
     // the call's target is checked (its rel32 is not part of the search): another program's retarget fails here
-    if (!game.text.Contains(add) || !MatchesAt(add, ParsePattern(kAdd))) { *why = "the visual's add differs"; return false; }
+    if (!add || !game.text.Contains(add) || !MatchesAt(add, ParsePattern(kAdd))) { *why = "the visual's add differs"; return false; }
     const Pattern endPattern = ParsePattern(kAddEnd);
     uint8_t* addEnd = nullptr;
     for (size_t i = 0; i + 5 <= kAddScan && !addEnd; ++i) {
-        if (add[i] != 0xE8) continue;
-        uint8_t* const t = RipTarget(add + i, 1, 5);
-        if (game.text.Contains(t) && MatchesAt(t, endPattern)) addEnd = t;
+        uint8_t* const t = pat::FollowCall(add + i);
+        if (t && game.text.Contains(t) && MatchesAt(t, endPattern)) addEnd = t;
     }
     if (!addEnd) { *why = "the add's check for queued stops not found"; return false; }
 
@@ -494,11 +486,8 @@ bool Discover(const GameModule& game, StarlightLoadFixInfo* d, const char** why)
 
 bool BuildRelPatch(uint8_t* at, uint8_t op, const uint8_t* to, size_t len, rollback::PatchSite* out)
 {
-    const int64_t rel = to - (at + 5);
-    if (rel != static_cast<int32_t>(rel) || len < 5 || len > 8) return false;
     uint8_t b[8] = {op, 0, 0, 0, 0, 0xCC, 0xCC, 0xCC};
-    const int32_t r32 = static_cast<int32_t>(rel);
-    memcpy(b + 1, &r32, 4);
+    if (len < 5 || len > 8 || !guard::EncodeRel32(b + 1, at + 5, to)) return false;
     *out = rollback::PatchSite::MakeCode(at, b, len);
     return out->snapshotOk;
 }
@@ -551,14 +540,12 @@ bool ApplyStarlightLoadFix()
         return false;
     }
     // mem+0: the start handler's first 8 bytes, then jmp [rip] back to start+8; +32 / +48 / +64: jmp [rip] to the hooks
-    memcpy(mem, d.startHandler, kStartEntry);
-    StubJump(mem + kStartEntry, d.startHandler + kStartEntry);
+    x64::Emitter(mem, 32).bytes(d.startHandler, kStartEntry).jmpAbs(d.startHandler + kStartEntry);
     StubJump(mem + 32, reinterpret_cast<const void*>(&StartHook));
     StubJump(mem + 48, reinterpret_cast<const void*>(&AddHook));
     StubJump(mem + 64, reinterpret_cast<const void*>(&StopHook));
     // +80: the hit-shader trigger handler's first 5 bytes, then jmp [rip] back; +112 / +128: jmp [rip] to its hooks
-    memcpy(mem + 80, d.shaderTrigger, kShaderTriggerEntry);
-    StubJump(mem + 80 + kShaderTriggerEntry, d.shaderTrigger + kShaderTriggerEntry);
+    x64::Emitter(mem + 80, 32).bytes(d.shaderTrigger, kShaderTriggerEntry).jmpAbs(d.shaderTrigger + kShaderTriggerEntry);
     StubJump(mem + 112, reinterpret_cast<const void*>(&ShaderTriggerHook));
     StubJump(mem + 128, reinterpret_cast<const void*>(&ShaderStopHook));
     if (!rollback::SealExecMemoryOrFree(mem, 160, "starlight-load")) {

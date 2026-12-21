@@ -437,13 +437,8 @@ __declspec(noinline) void Fill(Slot* s, const EXCEPTION_RECORD* er, const CONTEX
     if (code == kStackOverflow || lowStack) return;
     if (code == kUeAssert && er->NumberParameters >= 1) CopyAssertMessage(s, er->ExceptionInformation[0]);
     for (int i = 0; i < kRegs; ++i)
-        if (i != 4 && Readable64(s->gpr[i])) {  // not rsp: the stack follows in the walk
-            __try {
-                memcpy(s->regMem[i], reinterpret_cast<const void*>(s->gpr[i]), 64);
-                s->regMemOk |= 1u << i;
-            } __except (EXCEPTION_EXECUTE_HANDLER) {
-            }
-        }
+        if (i != 4 && Readable64(s->gpr[i]) && util::SafeCopyRead(s->regMem[i], reinterpret_cast<const void*>(s->gpr[i]), 64))
+            s->regMemOk |= 1u << i;  // not rsp: the stack follows in the walk
     memcpy(&s->ctx, cr, sizeof(CONTEXT));
     uint64_t stop = 0;
     s->depth = WalkLive(&s->ctx, s->pc, s->sp, kWalk, &stop);
@@ -2606,14 +2601,10 @@ void CrashReportFrame(const uint8_t* tes, bool travel)
     if (tes) {
         uint32_t cell = 0, world = 0;
         uint64_t cellPtr = 0, worldPtr = 0;
-        __try {  // TES: +0x50 the interior cell, +0xB0 the worldspace (row_preload.cpp); TESForm +0x10 its form id
-            cellPtr = *reinterpret_cast<const uint64_t*>(tes + 0x50);
-            worldPtr = *reinterpret_cast<const uint64_t*>(tes + 0xB0);
-            if (cellPtr) cell = *reinterpret_cast<const uint32_t*>(cellPtr + 0x10);
-            if (worldPtr) world = *reinterpret_cast<const uint32_t*>(worldPtr + 0x10);
-        } __except (EXCEPTION_EXECUTE_HANDLER) {
-            return;
-        }
+        // TES: +0x50 the interior cell, +0xB0 the worldspace (row_preload.cpp); TESForm +0x10 its form id
+        if (!util::SafeReadAt(tes, 0x50, cellPtr) || !util::SafeReadAt(tes, 0xB0, worldPtr)) return;
+        if (cellPtr && !util::SafeReadAt(reinterpret_cast<const void*>(cellPtr), 0x10, cell)) return;
+        if (worldPtr && !util::SafeReadAt(reinterpret_cast<const void*>(worldPtr), 0x10, world)) return;
         if (cell != g_lastCell) { g_lastCell = cell; CrashEvent(kEvCell, cell, cellPtr); }
         if (world != g_lastWorld && worldPtr) { g_lastWorld = world; CrashEvent(kEvWorld, world, worldPtr); }
     }

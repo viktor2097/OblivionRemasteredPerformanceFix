@@ -96,7 +96,7 @@ static void PreviewRefreshOnceRun(const GameModule& game)
     }
     // the stub: rbx of the thunk arrives as the third argument, rcx and edx pass through
     {
-        uint8_t* const mem = static_cast<uint8_t*>(VirtualAlloc(nullptr, 4096, MEM_COMMIT | MEM_RESERVE, PAGE_EXECUTE_READWRITE));
+        opf_test::ExecPage mem(4096);
         bool ok = mem != nullptr;
         if (ok) {
             struct H {
@@ -106,10 +106,11 @@ static void PreviewRefreshOnceRun(const GameModule& game)
             // push rbx; sub rsp,20h; mov rbx,r8; mov r8d,0; mov rax,stub; call rax; add rsp,20h; pop rbx; ret
             uint8_t code[] = {0x53, 0x48, 0x83, 0xEC, 0x20, 0x49, 0x8B, 0xD8, 0x41, 0xB8, 0, 0, 0, 0, 0x48, 0xB8, 0, 0, 0, 0, 0, 0, 0, 0,
                               0xFF, 0xD0, 0x48, 0x83, 0xC4, 0x20, 0x5B, 0xC3};
-            memcpy(code + 16, &mem, 8);
-            memcpy(mem + 64, code, sizeof code);
-            ok = reinterpret_cast<uint64_t (*)(uint64_t, uint8_t, uint64_t)>(mem + 64)(7, 15, 42) == 71542;
-            VirtualFree(mem, 0, MEM_RELEASE);
+            uint8_t* const stubPtr = mem.ptr();
+            memcpy(code + 16, &stubPtr, 8);
+            mem.write(64, code, sizeof code);
+            mem.flush(128);
+            ok = mem.as<uint64_t (*)(uint64_t, uint8_t, uint64_t)>(64)(7, 15, 42) == 71542;
         }
         Check(ok, "MenuPreviewRefreshOnce: the call site's stub hands over the character, the flags and the script frame");
     }

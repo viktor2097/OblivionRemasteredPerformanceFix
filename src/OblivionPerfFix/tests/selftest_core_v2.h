@@ -113,7 +113,7 @@ static void Run(const opf::GameModule& game)
         Check(!tiny.ok(), "core_v2: x64::Emitter bounds check catches overflow");
 
         // Live functional test of InstallCallRedirect on an allocated executable stub
-        auto* callerPage = static_cast<uint8_t*>(VirtualAlloc(nullptr, 4096, MEM_COMMIT | MEM_RESERVE, PAGE_EXECUTE_READWRITE));
+        opf_test::ExecPage callerPage(4096);
         Check(callerPage != nullptr, "core_v2: alloc test callerPage");
         if (callerPage) {
             // sub rsp, 28h; call rel32 (to local relay -> FakeTargetAdd); add rsp, 28h; ret
@@ -125,10 +125,10 @@ static void Run(const opf::GameModule& game)
             uint8_t* callSite = fnEm.cursor();
             fnEm.callRel32(callerPage + 64);
             fnEm.bytes({0x48, 0x83, 0xC4, 0x28, 0xC3});  // add rsp, 0x28; ret
-            FlushInstructionCache(GetCurrentProcess(), callerPage, 128);
+            callerPage.flush(128);
 
             using CallFn = int (*)(int);
-            const auto invoke = reinterpret_cast<CallFn>(callerPage);
+            const auto invoke = callerPage.as<CallFn>();
             Check(invoke(5) == 12, "core_v2: baseline call stub returns 12");
 
             // Fault injection: SealExecMemory fails -> original untouched, outOrig unchanged
@@ -172,7 +172,6 @@ static void Run(const opf::GameModule& game)
 
             if (rOk.codePage) FreeOwnCode(rOk.codePage);
             if (rDet.codePage) FreeOwnCode(rDet.codePage);
-            VirtualFree(callerPage, 0, MEM_RELEASE);
         }
     }
 

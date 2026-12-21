@@ -28,12 +28,13 @@ static void AuditFlowSliceRun(const GameModule& game)
         if (GpuSceneInfo(&gs)) {
             static const uint8_t kCaller[] = {0x57, 0x56, 0x89, 0xCF, 0x48, 0x89, 0xD6, 0x48, 0x83, 0xEC, 0x28, 0x41, 0xFF,
                                               0xD0, 0x89, 0xF8, 0x48, 0x83, 0xC4, 0x28, 0x5E, 0x5F, 0xC3};
-            void* const mem = VirtualAlloc(nullptr, 4096, MEM_RESERVE | MEM_COMMIT, PAGE_EXECUTE_READWRITE);
+            opf_test::ExecPage mem(4096);
             if (mem) {
-                memcpy(mem, kCaller, sizeof kCaller);
+                mem.write(0, kCaller, sizeof kCaller);
+                mem.flush(sizeof kCaller);
                 using CallerFn = uint32_t (*)(uint32_t need, uint8_t* gpuScene, void* target);
                 const auto reserve = [&](uint32_t need, uint8_t* scene) {
-                    return reinterpret_cast<CallerFn>(mem)(need, scene, RipTarget(gs.strideCall[0], 1, 5));
+                    return mem.as<CallerFn>()(need, scene, RipTarget(gs.strideCall[0], 1, 5));
                 };
                 constexpr uint32_t kS23 = 1u << 23;  // 8M instances (384 MiB)
                 constexpr uint32_t kS22 = 1u << 22;  // 4M instances (192 MiB, > 1/8 peak)
@@ -64,7 +65,6 @@ static void AuditFlowSliceRun(const GameModule& game)
                 ok &= reserve(kS22, scene) == kS23;
 
                 GpuSceneTestVram(-1, 0);
-                VirtualFree(mem, 0, MEM_RELEASE);
             }
         }
         Check(ok, "gpuscene: InstanceSceneData peak regrowth gated on VRAM headroom (tight stays 192M, free jumps to 384M)");

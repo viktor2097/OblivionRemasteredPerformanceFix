@@ -43,9 +43,8 @@
 // preview box opened) and sets the variable; a render-thread-safe change takes effect in render-command order, i.e. from
 // the next frame. Start-up only (the version.dll route; needs MenuOpenFlashFix's hooks), then live.
 #include "common.h"
-#include "detour.h"
+#include "menu_ue_common.h"
 #include "rollback_safe.h"
-#include "util.h"
 
 #include <algorithm>
 #include <atomic>
@@ -466,8 +465,7 @@ size_t BuildPressStub(uint8_t* out, PressBlock* block, const uint8_t* moved, siz
     const size_t bpos = n;
     for (size_t i = 0; i < nb; ++i) out[toB[i]] = static_cast<uint8_t>(bpos - (toB[i] + 1));
     put({0x48, 0xB8});                           // mov rax,imm64
-    const uint64_t b = reinterpret_cast<uint64_t>(block);
-    memcpy(out + n, &b, 8);
+    util::WriteUnaligned<uint64_t>(out + n, reinterpret_cast<uint64_t>(block));
     n += 8;
     put({0xF0, 0x48, 0xFF, 0x40, 0x28});         // lock inc qword [rax+28h]
     put({0x80, 0x7C, 0x24, 0x30, 0x01});         // cmp byte [rsp+30h],1
@@ -484,17 +482,12 @@ size_t BuildPressStub(uint8_t* out, PressBlock* block, const uint8_t* moved, siz
     const size_t h = n;
     put({0xF0, 0x48, 0xFF, 0x40, 0x20});         // lock inc qword [rax+20h]
     const size_t m = n;
-    for (size_t i = 0; i < nm; ++i) {
-        const int32_t rel = static_cast<int32_t>(m - (toM[i] + 4));
-        memcpy(out + toM[i], &rel, 4);
-    }
+    for (size_t i = 0; i < nm; ++i)
+        util::WriteUnaligned<int32_t>(out + toM[i], static_cast<int32_t>(m - (toM[i] + 4)));
     for (size_t i = 0; i < nh; ++i) out[toH[i]] = static_cast<uint8_t>(h - (toH[i] + 1));
-    memcpy(out + n, moved, movedLen);
-    n += movedLen;
-    put({0xFF, 0x25, 0, 0, 0, 0});
-    memcpy(out + n, &resume, 8);
-    n += 8;
-    return n;
+    x64::Emitter tail(out + n, kPressStubMax - n);
+    tail.bytes(moved, movedLen).jmpAbs(resume);
+    return tail.ok() ? n + tail.size() : kPressStubMax + 1;
 }
 
 // fn's first `patchLen` bytes -> jmp to the stub `build` writes at stubMem (+ int3 fill)
@@ -510,13 +503,11 @@ bool PatchWith(uint8_t* fn, size_t patchLen, uint8_t* stubMem, size_t stubMax, B
     if (!VirtualProtect(stubMem, stubMax, PAGE_EXECUTE_READWRITE, &old)) return false;
     memcpy(stubMem, buf, n);
     if (!rollback::SealExecMemory(stubMem, stubMax, {}, stubMem, n)) return false;
-    const int64_t rel = stubMem - (fn + 5);
-    if (rel != static_cast<int32_t>(rel)) return false;
+    if (!util::FitsRel32(fn + 5, stubMem)) return false;
     uint8_t patch[16];
     patch[0] = 0xE9;
-    const int32_t rel32 = static_cast<int32_t>(rel);
-    memcpy(patch + 1, &rel32, 4);
-    for (size_t i = 5; i < patchLen; ++i) patch[i] = 0xCC;
+    util::WriteUnaligned<int32_t>(patch + 1, static_cast<int32_t>(stubMem - (fn + 5)));
+    if (patchLen > 5) memset(patch + 5, 0xCC, patchLen - 5);
     const rollback::PatchSite site = rollback::PatchSite::MakeCode(fn, patch, patchLen);
     return rollback::ApplyPatchTransaction(std::span<const rollback::PatchSite>(&site, 1), nullptr, {}, false, "menuwarm").applied;
 }
@@ -555,10 +546,8 @@ uint8_t* FindScopeHandler(const GameModule& game, const char* name, size_t nameL
 // ProcessActionMappingEvent by its prologue, with the stack-slot pins; null when not exactly one or a pin is missing
 uint8_t* FindActionEvent(const GameModule& game)
 {
-    const auto hits = FindAll(game.text, ParsePattern(kActionEvent));
-    if (hits.size() != 1) return nullptr;
-    uint8_t* const f = hits[0];
-    if (!game.text.Contains(f + 0x200)) return nullptr;
+    uint8_t* const f = pat::FindUnique(game.text, kActionEvent);
+    if (!f || !game.text.Contains(f + 0x200)) return nullptr;
     const Section body{f, f + 0x200};
     if (FindAll(body, ParsePattern(kPinKeyEvent)).empty() || FindAll(body, ParsePattern(kPinValue)).empty()) return nullptr;
     return f;
@@ -579,13 +568,13 @@ bool MenuGpuWarmDiscover(const GameModule& game, uint8_t** closeAto, uint8_t** c
         Log("[gpuwarm] the close handler's scope name is not \"%s\": the menus' close messages are not counted", kScopeName);
         return false;
     }
-    const uint8_t* const close = RipTarget(h + kCloseCall, 1, 5);
+    const uint8_t* const close = pat::FollowCall(h + kCloseCall);
     // the pause menu's close: the one 16-byte aligned `xor ecx,ecx; jmp <close>` after int3 padding
     uint8_t* pause = nullptr;
     int n = 0;
     for (uint8_t* p : FindAll(game.text, ParsePattern("CC 33 C9 E9"))) {
         uint8_t* const f = p + 1;
-        if ((reinterpret_cast<uintptr_t>(f) & 15) || RipTarget(f + 2, 1, 5) != close) continue;
+        if ((reinterpret_cast<uintptr_t>(f) & 15) || pat::FollowRelJmp(f + 2) != close) continue;
         pause = f;
         ++n;
     }
@@ -593,10 +582,9 @@ bool MenuGpuWarmDiscover(const GameModule& game, uint8_t** closeAto, uint8_t** c
         Log("[gpuwarm] the pause menu's close handler not found (%d candidates): the menus' close messages are not counted", n);
         return false;
     }
-    const auto legacy = FindAll(game.text, ParsePattern(kLegacyClose));
     *closeAto = h;
     *closePause = pause;
-    *legacyClose = legacy.size() == 1 ? legacy[0] : nullptr;  // stamp only: optional
+    *legacyClose = pat::FindUnique(game.text, kLegacyClose);  // stamp only: optional
     return true;
 }
 
@@ -734,9 +722,9 @@ void MenuGpuWarmGameThreadFrame()
     const bool known = ReadMenuFreeze(&named, &mode);
     const int state = !known ? 2 : named > 0 ? 1 : mode == 0 ? 0 : 2;
     float gpu = -1;
-    if (g_gpuCycles) {
-        __try { gpu = static_cast<float>(*g_gpuCycles * g_cycleMs); } __except (EXCEPTION_EXECUTE_HANDLER) { gpu = -1; }
-    }
+    uint32_t gpuCycles = 0;
+    if (g_gpuCycles && util::SafeRead(const_cast<const uint32_t*>(g_gpuCycles), gpuCycles))
+        gpu = static_cast<float>(gpuCycles * g_cycleMs);
     const int64_t nowUs = static_cast<int64_t>(util::NowUs());
     // the close actions' names, once they exist (FNAME_Find; the input assets load with the first map)
     if (g_inputHooked && g_namesFound < kPressNameCount && g_nameTries == 36000)  // about 10 min of frames

@@ -46,117 +46,13 @@ rollback::RollbackOutcome LumenAddFastTestRollback(uint8_t* addIsmEntry, const u
 
 namespace rollback_hardening_test {
 
-struct MockHarness {
-    // Fault injection knobs (1-based call counters; 0 = disabled).
-    int failCodeOnCall = 0;         // return false on Nth writeCode call
-    size_t tearBytesOnFail = 0;     // if > 0, corrupt this many bytes BEFORE returning false on failed writeCode
-    int failCodeSecondCall = 0;     // also return false on a second writeCode call (e.g. during restore)
-    int lieCodeOnCall = 0;          // return true WITHOUT copying bytes on Nth writeCode call
-    int failPtrOnCall = 0;          // return false on Nth writePointer call
-    bool tearPtrOnFail = false;     // if true, store bogus pointer BEFORE returning false on failed writePointer
-    int failPtrSecondCall = 0;      // also return false on a second writePointer call
-    int liePtrOnCall = 0;           // return true WITHOUT storing pointer on Nth writePointer call
-    bool addFnTableResult = true;
-    bool delFnTableResult = true;
+using opf_test::BytesEq;
 
-    // Observed call telemetry.
-    int codeCalls = 0;
-    int ptrCalls = 0;
-    int addCalls = 0;
-    int delCalls = 0;
-    int freeCalls = 0;
-    int tornCalls = 0;
-    void* freedPtrs[8]{};
-    PRUNTIME_FUNCTION lastDeletedTable = nullptr;
-
-    void Reset()
-    {
-        *this = MockHarness{};
-    }
-};
-
-static MockHarness g_h;
-
-static bool MockWriteCode(void* at, std::span<const uint8_t> bytes)
-{
-    const int n = ++g_h.codeCalls;
-    if (n == g_h.lieCodeOnCall) {
-        return true;  // lie: claims success without writing target bytes
-    }
-    if (n == g_h.failCodeOnCall) {
-        if (g_h.tearBytesOnFail > 0 && at && bytes.size() > 0) {
-            const size_t tear = g_h.tearBytesOnFail < bytes.size() ? g_h.tearBytesOnFail : bytes.size();
-            memcpy(at, bytes.data(), tear);
-        }
-        return false;
-    }
-    if (n == g_h.failCodeSecondCall) {
-        return false;
-    }
-    if (at && !bytes.empty()) memcpy(at, bytes.data(), bytes.size());
-    return true;
-}
-
-static bool MockWritePointer(void** slot, void* value)
-{
-    const int n = ++g_h.ptrCalls;
-    if (n == g_h.liePtrOnCall) {
-        return true;  // lie: claims success without updating slot
-    }
-    if (n == g_h.failPtrOnCall) {
-        if (g_h.tearPtrOnFail && slot) {
-            *slot = reinterpret_cast<void*>(uintptr_t{0xDEAD0000BADDCAFEull});
-        }
-        return false;
-    }
-    if (n == g_h.failPtrSecondCall) {
-        return false;
-    }
-    if (slot) *slot = value;
-    return true;
-}
-
-static BOOLEAN MockAddFnTable(PRUNTIME_FUNCTION, DWORD, DWORD64)
-{
-    ++g_h.addCalls;
-    return g_h.addFnTableResult ? TRUE : FALSE;
-}
-
-static BOOLEAN MockDelFnTable(PRUNTIME_FUNCTION rf)
-{
-    ++g_h.delCalls;
-    g_h.lastDeletedTable = rf;
-    return g_h.delFnTableResult ? TRUE : FALSE;
-}
-
-static BOOL MockFreeCode(void* base)
-{
-    if (g_h.freeCalls < 8) g_h.freedPtrs[g_h.freeCalls] = base;
-    ++g_h.freeCalls;
-    return TRUE;
-}
-
-static void MockOnTorn(const char*, const void*, size_t, void*)
-{
-    ++g_h.tornCalls;
-}
+static opf_test::RollbackMock g_h;
 
 static opf::rollback::RollbackOps MakeMockOps()
 {
-    opf::rollback::RollbackOps ops{};
-    ops.writeCode = &MockWriteCode;
-    ops.writeCodeAtomic = &MockWriteCode;
-    ops.writePointer = &MockWritePointer;
-    ops.addFnTable = &MockAddFnTable;
-    ops.deleteFnTable = &MockDelFnTable;
-    ops.freeCode = &MockFreeCode;
-    ops.onTornInstruction = &MockOnTorn;
-    return ops;
-}
-
-static bool BytesEq(const void* a, const void* b, size_t n)
-{
-    return memcmp(a, b, n) == 0;
+    return g_h.MakeTransactionOps();
 }
 
 static void RunCoreHelperTests()

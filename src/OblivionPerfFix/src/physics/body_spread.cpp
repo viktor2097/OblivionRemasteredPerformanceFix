@@ -2,9 +2,10 @@
 // across frames (at post-actor tick) while immediately removing component maps, hiding queued bodies from
 // GT/PT scene queries via FCollisionQueryFilterCallback::PreFilter hooks, and draining on scene deletion.
 #include "common.h"
-#include "util.h"
 #include "detour.h"
+#include "pattern.h"
 #include "rollback_safe.h"
+#include "util.h"
 
 #include <algorithm>
 #include <atomic>
@@ -325,13 +326,8 @@ void Unhide(const void* key)  // writers
 // The proxy's vtable and the bytes of its slot 0 (GetHandleUnsafe), or false if unreadable.
 bool ProxyVt(const uint8_t* proxy, const void** vt, uint8_t code[5])
 {
-    __try {
-        *vt = *reinterpret_cast<const void* const*>(proxy);
-        memcpy(code, *static_cast<const uint8_t* const*>(*vt), 5);
-        return true;
-    } __except (EXCEPTION_EXECUTE_HANDLER) {
-        return false;
-    }
+    const void* slot0 = nullptr;
+    return util::SafeRead(proxy, *vt) && util::SafeRead(*vt, slot0) && util::SafeCopyRead(code, slot0, 5);
 }
 // Whether this proxy's class keeps its physics-thread handle at g_ptHandleOff (its GetHandleUnsafe is `mov rax,
 // [rcx+g_particleOff+8]; ret`, UE 5.3 SingleParticlePhysicsProxy.h). Writers (cache).
@@ -892,21 +888,17 @@ void LogBodyRemovalSpreadStats()
 
 namespace {
 
-uint8_t* CallTarget(uint8_t* call) { return call[0] == 0xE8 ? RipTarget(call, 1, 5) : nullptr; }
-
 // Whether this destructor tail-jumps (within 0x500 bytes) to a function that calls (within 0x200 bytes) the function
 // holding the DestroySolver call site (that site within 0x200 bytes of its start): ~FPhysScene_Chaos -> ~FChaosScene ->
 // FChaosSolversModule::DestroySolver.
 bool ReachesDestroySolver(const GameModule& game, uint8_t* dtor, const uint8_t* dsSite)
 {
     for (size_t i = 0; i < 0x500 && game.text.Contains(dtor + i + 5); ++i) {
-        if (dtor[i] != 0xE9) continue;
-        uint8_t* const t = RipTarget(dtor + i, 1, 5);
-        if (!game.text.Contains(t) || !game.text.Contains(t + 0x200)) continue;
+        uint8_t* const t = pat::FollowRelJmp(dtor + i);
+        if (!t || !game.text.Contains(t) || !game.text.Contains(t + 0x200)) continue;
         for (size_t j = 0; j < 0x200; ++j) {
-            if (t[j] != 0xE8) continue;
-            const uint8_t* const f = RipTarget(t + j, 1, 5);
-            if (f <= dsSite && dsSite < f + 0x200) return true;
+            const uint8_t* const f = pat::FollowCall(t + j);
+            if (f && f <= dsSite && dsSite < f + 0x200) return true;
         }
     }
     return false;
@@ -925,30 +917,27 @@ void** FindSlot(const GameModule& game, const uint8_t* target)
 
 bool Discover(const GameModule& game, Found* f, const char** why)
 {
-    const auto clears = FindAll(game.text, ParsePattern(kClearPro));
-    if (clears.size() != 1) { *why = "ClearAllInstanceBodies not found once"; return false; }
-    uint8_t* const clear = clears[0];
-    uint32_t arr, num;
-    memcpy(&arr, clear + kClearArr, 4);
-    memcpy(&num, clear + kClearNum, 4);
+    uint8_t* const clear = pat::FindUnique(game.text, kClearPro);
+    if (!clear) { *why = "ClearAllInstanceBodies not found once"; return false; }
+    const uint32_t arr = util::ReadUnaligned<uint32_t>(clear + kClearArr);
+    const uint32_t num = util::ReadUnaligned<uint32_t>(clear + kClearNum);
     if (num != arr + 8 || arr > 0x2000) { *why = "the instance-body array's offsets do not match"; return false; }
-    uint8_t* const term = CallTarget(clear + kClearTerm);
+    uint8_t* const term = pat::FollowCall(clear + kClearTerm);
     if (!term || !game.text.Contains(term) || !MatchesAt(term, ParsePattern(kTermPro))) { *why = "TermBody's bytes do not match"; return false; }
-    const auto sites = FindAll(game.text, ParsePattern(kDestroySite));
-    if (sites.size() != 1 || CallTarget(sites[0] + kDestroyCall) != clear) {
+    uint8_t* const destroySite = pat::FindUnique(game.text, kDestroySite);
+    if (!destroySite || pat::FollowCall(destroySite + kDestroyCall) != clear) {
         *why = "the instanced-mesh OnDestroyPhysicsState call not found once";
         return false;
     }
-    uint32_t weak, world, scene, handle;
-    memcpy(&weak, term + kTermWeak, 4);
-    memcpy(&world, term + kTermWorld, 4);
-    memcpy(&scene, term + kTermScene, 4);
-    memcpy(&handle, term + kTermHandle, 4);
+    const uint32_t weak = util::ReadUnaligned<uint32_t>(term + kTermWeak);
+    const uint32_t world = util::ReadUnaligned<uint32_t>(term + kTermWorld);
+    const uint32_t scene = util::ReadUnaligned<uint32_t>(term + kTermScene);
+    const uint32_t handle = util::ReadUnaligned<uint32_t>(term + kTermHandle);
     const uint32_t notify = term[kTermNotify];
-    uint8_t* const weakGet = CallTarget(term + kTermWeakGet);
-    uint8_t* const getWorld = CallTarget(term + kTermGetWorld);
-    uint8_t* const maps = CallTarget(term + kTermMaps);
-    uint8_t* const cur = CallTarget(term + kTermCurScene);
+    uint8_t* const weakGet = pat::FollowCall(term + kTermWeakGet);
+    uint8_t* const getWorld = pat::FollowCall(term + kTermGetWorld);
+    uint8_t* const maps = pat::FollowCall(term + kTermMaps);
+    uint8_t* const cur = pat::FollowCall(term + kTermCurScene);
     if (!weakGet || !getWorld || !maps || !cur || !game.text.Contains(weakGet) || !game.text.Contains(getWorld) ||
         !game.text.Contains(maps) || !game.text.Contains(cur) || weak > 0x400 || world > 0x400 || scene > 0x1000 ||
         handle > 0x400 || handle + 8 != weak) {
@@ -956,45 +945,44 @@ bool Discover(const GameModule& game, Found* f, const char** why)
         return false;
     }
     if (!MatchesAt(cur, ParsePattern(kCurScenePro))) { *why = "GetCurrentScene's bytes do not match"; return false; }
-    uint32_t hack;
-    memcpy(&hack, cur + kCurHack, 4);
+    const uint32_t hack = util::ReadUnaligned<uint32_t>(cur + kCurHack);
     const uint32_t solver = cur[kCurSolver];
-    const auto us = FindAll(game.text, ParsePattern(kUnregSite));
-    const auto ub = FindAll(game.text, ParsePattern(kUnregBlock));
-    if (us.size() != 1 || ub.size() != 1) { *why = "RemoveFromWorld's unregister loops not found once"; return false; }
-    uint8_t* const unreg = CallTarget(us[0] + kUnregCall);
-    if (!unreg || unreg != CallTarget(ub[0] + kUnregBlockCall) || us[0] > ub[0] || ub[0] - us[0] > 0x200) {
+    uint8_t* const unregSite = pat::FindUnique(game.text, kUnregSite);
+    uint8_t* const unregBlock = pat::FindUnique(game.text, kUnregBlock);
+    if (!unregSite || !unregBlock) { *why = "RemoveFromWorld's unregister loops not found once"; return false; }
+    uint8_t* const unreg = pat::FollowCall(unregSite + kUnregCall);
+    if (!unreg || unreg != pat::FollowCall(unregBlock + kUnregBlockCall) || unregSite > unregBlock || unregBlock - unregSite > 0x200) {
         *why = "RemoveFromWorld's two loops do not call the same function";
         return false;
     }
-    const auto ds = FindAll(game.text, ParsePattern(kDsSite));
-    if (ds.size() != 1) { *why = "DestroySolver's call not found once"; return false; }
-    uint8_t* const dsf = CallTarget(ds[0] + kDsCall);
+    uint8_t* const dsSite = pat::FindUnique(game.text, kDsSite);
+    if (!dsSite) { *why = "DestroySolver's call not found once"; return false; }
+    uint8_t* const dsf = pat::FollowCall(dsSite + kDsCall);
     if (!dsf || !game.text.Contains(dsf) || !MatchesAt(dsf, ParsePattern(kDsPro))) { *why = "DestroySolver's bytes do not match"; return false; }
     // the physics scene's deleting destructor (optional: without it a dying scene's queued bodies are dropped)
     uint8_t* sceneDel = nullptr;
     int delHits = 0;
     for (uint8_t* c : FindAll(game.text, ParsePattern(kSceneDelPro))) {
-        uint8_t* const dtor = CallTarget(c + kSceneDelDtor);
-        if (dtor && game.text.Contains(dtor) && ReachesDestroySolver(game, dtor, ds[0])) { sceneDel = c; ++delHits; }
+        uint8_t* const dtor = pat::FollowCall(c + kSceneDelDtor);
+        if (dtor && game.text.Contains(dtor) && ReachesDestroySolver(game, dtor, dsSite)) { sceneDel = c; ++delHits; }
     }
     void** const slot = delHits == 1 ? FindSlot(game, sceneDel) : nullptr;
     // the query filter: required (no spread without it)
-    uint8_t* const release = CallTarget(term + kTermRelease);
+    uint8_t* const release = pat::FollowCall(term + kTermRelease);
     if (!release || !game.text.Contains(release) || !MatchesAt(release, ParsePattern(kReleasePro))) {
         *why = "query filter: ReleaseActor's bytes do not match";
         return false;
     }
     const uint32_t particle = release[kReleaseParticle];
-    uint8_t* const removeAccel = CallTarget(release + kReleaseRemove);
+    uint8_t* const removeAccel = pat::FollowCall(release + kReleaseRemove);
     if (!removeAccel || !game.text.Contains(removeAccel) || !MatchesAt(removeAccel, ParsePattern(kRemoveAccelPro)) ||
         particle < 0x10 || particle > 0x100 || (particle & 7)) {
         *why = "query filter: RemoveActorFromAccelerationStructure or the particle offset does not match";
         return false;
     }
-    const auto ctors = FindAll(game.text, ParsePattern(kFilterCtor));
-    if (ctors.size() != 1) { *why = "query filter: FCollisionQueryFilterCallback's constructor not found once"; return false; }
-    void** const vt = reinterpret_cast<void**>(RipTarget(ctors[0] + kFilterCtorVt, 3, 7));
+    uint8_t* const filterCtor = pat::FindUnique(game.text, kFilterCtor);
+    if (!filterCtor) { *why = "query filter: FCollisionQueryFilterCallback's constructor not found once"; return false; }
+    void** const vt = reinterpret_cast<void**>(RipTarget(filterCtor + kFilterCtorVt, 3, 7));
     if (!game.rdata.Contains(vt) || !game.rdata.Contains(vt + kPreFilterSlot + 1)) {
         *why = "query filter: the callback's vtable is not in .rdata";
         return false;
@@ -1004,7 +992,7 @@ bool Discover(const GameModule& game, Found* f, const char** why)
     auto leadsToPre = [&](void* p) {
         uint8_t* c = static_cast<uint8_t*>(p);
         if (!game.text.Contains(c)) return static_cast<uint8_t*>(nullptr);
-        if (c[0] == 0xE9) c = RipTarget(c, 1, 5);
+        if (uint8_t* const j = pat::FollowRelJmp(c)) c = j;
         return game.text.Contains(c) && MatchesAt(c, prePat) ? c : nullptr;
     };
     uint8_t* const pre = leadsToPre(vt[kPreFilterSlot]);
@@ -1037,8 +1025,7 @@ bool Discover(const GameModule& game, Found* f, const char** why)
     const auto frozenAt = [&](const char* pat, size_t mod) {
         for (uint8_t* c : FindAll(game.text, ParsePattern(pat))) {
             if (c[1] < 0x40 || c[1] > 0x47 || c[1] == 0x44 || c[mod] < 0x80 || c[mod] > 0x87 || c[mod] == 0x84) continue;
-            uint32_t o;
-            memcpy(&o, c + mod + 1, 4);
+            const uint32_t o = util::ReadUnaligned<uint32_t>(c + mod + 1);
             if (o == 0 || o > 0x1000 || (frozen && o != frozen)) frozenOk = false;
             frozen = o;
             ++frozenSites;
@@ -1049,7 +1036,7 @@ bool Discover(const GameModule& game, Found* f, const char** why)
     if (!frozenOk) frozen = 0;
     f->frozen = frozen;
     f->frozenSites = frozenSites;
-    f->filterCtor = ctors[0];
+    f->filterCtor = filterCtor;
     f->filterSlot = vt + kPreFilterSlot;
     f->preFilter = static_cast<uint8_t*>(vt[kPreFilterSlot]);
     f->filterSlotPT = vt + kPreFilterSlotPT;
@@ -1067,9 +1054,9 @@ bool Discover(const GameModule& game, Found* f, const char** why)
     f->destroySolver = dsf;
     f->sceneDel = slot ? sceneDel : nullptr;
     f->sceneSlot = slot;
-    f->destroySite = sites[0] + kDestroyCall;
-    f->unregSite = us[0] + kUnregCall;
-    f->dsSite = ds[0] + kDsCall;
+    f->destroySite = destroySite + kDestroyCall;
+    f->unregSite = unregSite + kUnregCall;
+    f->dsSite = dsSite + kDsCall;
     f->arr = arr;
     f->weak = weak;
     f->world = world;

@@ -184,13 +184,8 @@ void* TryWeakGet(const uint64_t* weak) noexcept
 
 bool SafeLcdFlagsAlive(const uint8_t* lcd) noexcept
 {
-    if (!PlausiblePtr(lcd)) return false;
-    __try {
-        const uint32_t flags = *reinterpret_cast<const uint32_t*>(lcd + kObjFlagsOff);
-        return (flags & kRfDestroyedMask) == 0;
-    } __except (EXCEPTION_EXECUTE_HANDLER) {
-        return false;
-    }
+    uint32_t flags = 0;
+    return PlausiblePtr(lcd) && util::SafeReadAt(lcd, kObjFlagsOff, flags) && (flags & kRfDestroyedMask) == 0;
 }
 
 bool IsActiveLcdAlive() noexcept
@@ -229,12 +224,8 @@ bool IsAsyncLoadingNow() noexcept
 
 int32_t ReadConsiderNum(const void* worldPtr) noexcept
 {
-    if (!worldPtr) return 0;
-    __try {
-        return *reinterpret_cast<const int32_t*>(static_cast<const uint8_t*>(worldPtr) + 0xA0);
-    } __except (EXCEPTION_EXECUTE_HANDLER) {
-        return 0;
-    }
+    int32_t n = 0;
+    return util::SafeReadAt(worldPtr, 0xA0, n) ? n : 0;
 }
 
 bool TryPreservePoolSize(void* lcdPtr) noexcept
@@ -371,15 +362,9 @@ bool QueryTexturesConverged(int* tasksOut, int* pendingOut, int* totalOut)
     *tasksOut = -1;
     *pendingOut = -1;
     *totalOut = 0;
-    const uint8_t* mgr = nullptr;
-    __try {
-        const uint8_t* const coll = *reinterpret_cast<const uint8_t* const*>(g.base + kRvaStreamCollection);
-        if (!coll) return false;
-        mgr = *reinterpret_cast<const uint8_t* const*>(coll + 0x30);
-    } __except (EXCEPTION_EXECUTE_HANDLER) {
-        return false;
-    }
-    return QueryTexturesConvergedFromMgr(mgr, tasksOut, pendingOut, totalOut);
+    const uint8_t* const coll = util::SafeReadPtr(g.base, kRvaStreamCollection);
+    const uint8_t* const mgr = util::SafeReadPtr(coll, 0x30);
+    return mgr && QueryTexturesConvergedFromMgr(mgr, tasksOut, pendingOut, totalOut);
 }
 
 bool TryClearTimer(void* world, uint64_t* handleSlot)
@@ -470,21 +455,14 @@ void ArmOrHoldHook(void* lcdPtr)
     if (!g.installed || !lcdPtr || GetCurrentThreadId() != g.gameThreadId) return;
     auto* const lcd = static_cast<uint8_t*>(lcdPtr);
     uint32_t c0 = 0;
-    uint64_t t240 = 0, t248 = 0;
-    __try {
-        c0 = *reinterpret_cast<const uint32_t*>(lcd + 0xC0);
-        t240 = *reinterpret_cast<const uint64_t*>(lcd + 0x240);
-        t248 = *reinterpret_cast<const uint64_t*>(lcd + 0x248);
-    } __except (EXCEPTION_EXECUTE_HANDLER) {
-        return;
-    }
+    uint64_t t240 = 0;
+    if (!util::SafeReadAt(lcd, 0xC0, c0) || !util::SafeReadAt(lcd, 0x240, t240)) return;
     if (c0 != 0 || t240 != 0) {
         ResetTransitionTracking(lcd);
         if (g.activeLcd == lcd && t240 != 0) {
             g.gateArmedMs = g.armOrHoldMs;
             g.activeHandle = t240;
         }
-        (void)t248;
     }
 }
 
@@ -841,17 +819,11 @@ void LoadFastFrameEnd()
     }
 
     uint32_t c0 = 0, type = 0;
-    uint64_t t240 = 0, t248 = 0;
+    uint64_t t240 = 0;
     uint8_t b9 = 0, ba = 0, frz = 0;
-    __try {
-        c0   = *reinterpret_cast<const uint32_t*>(lcd + 0xC0);
-        type = *reinterpret_cast<const uint32_t*>(lcd + 0x20C);
-        t240 = *reinterpret_cast<const uint64_t*>(lcd + 0x240);
-        t248 = *reinterpret_cast<const uint64_t*>(lcd + 0x248);
-        b9   = lcd[0xB9];
-        ba   = lcd[0xBA];
-        frz  = lcd[0x200];
-    } __except (EXCEPTION_EXECUTE_HANDLER) {
+    if (!util::SafeReadAt(lcd, 0xC0, c0) || !util::SafeReadAt(lcd, 0x20C, type) ||
+        !util::SafeReadAt(lcd, 0x240, t240) || !util::SafeReadAt(lcd, 0xB9, b9) ||
+        !util::SafeReadAt(lcd, 0xBA, ba) || !util::SafeReadAt(lcd, 0x200, frz)) {
         ClearActiveLcd();
         return;
     }
@@ -866,7 +838,7 @@ void LoadFastFrameEnd()
                 if (IsActiveLcdAlive()) {
                     g.armGateFn(lcd);
                     uint64_t armedNow = 0;
-                    __try { armedNow = *reinterpret_cast<const uint64_t*>(lcd + 0x240); } __except (EXCEPTION_EXECUTE_HANDLER) {}
+                    (void)util::SafeReadAt(lcd, 0x240, armedNow);
                     g.gateArmedMs = now;
                     g.activeHandle = armedNow;
                     g.psoReleases.fetch_add(1, std::memory_order_relaxed);
@@ -968,7 +940,6 @@ void LoadFastFrameEnd()
         Log("[loadfast] readiness gate fired (type=%u, %.1f ms after arm, tex=0/%d, chaosDone=%d)",
             type, now - g.gateArmedMs, texTot, g.earlyCollisionDone ? 1 : 0);
     }
-    (void)t248;
 }
 
 void LogLoadFastStats()

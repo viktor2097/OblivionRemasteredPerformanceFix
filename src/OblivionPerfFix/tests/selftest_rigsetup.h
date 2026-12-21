@@ -112,14 +112,8 @@ struct FakeVm {
 };
 
 // ---------------- fakes: TArrays with the game's growth functions
-struct I32Arr {
-    int32_t* data;
-    int32_t num, max;
-};
-struct NestArr {
-    I32Arr* data;
-    int32_t num, max;
-};
+using I32Arr = opf_test::FakeTArrayT<int32_t>;
+using NestArr = opf_test::FakeTArrayT<I32Arr>;
 void FakeResizeTo(void* a, int32_t n)
 {
     I32Arr* x = static_cast<I32Arr*>(a);
@@ -337,7 +331,7 @@ void* g_vtbl[0x160 / 8] = {};     // IDNAReader definition interface
 void* g_vtblCpp[0x160 / 8] = {};  // the same with a C++ Unwrap (refused: unknown code shape)
 void* g_defVtbl[0x130 / 8] = {};
 void* g_defVtblLiar[0x130 / 8] = {};
-uint8_t* g_unwrapCode = nullptr;
+opf_test::ExecPage g_unwrapCode(0);
 uint8_t g_vbtable[8] = {0, 0, 0, 0, 8, 0, 0, 0};  // the sub-object at +8+8
 void SetupVtables()
 {
@@ -356,13 +350,13 @@ void SetupVtables()
         t[0x150 / 8] = reinterpret_cast<void*>(&VBlendMapIndices);
     }
     if (!g_unwrapCode) {
-        g_unwrapCode = static_cast<uint8_t*>(VirtualAlloc(nullptr, 4096, MEM_COMMIT | MEM_RESERVE, PAGE_EXECUTE_READWRITE));
+        g_unwrapCode = opf_test::ExecPage(4096);
         const uint8_t code[] = {0x48, 0x83, 0xE9, 0x08, 0xE9, 0x07, 0x00, 0x00, 0x00, 0xCC, 0xCC, 0xCC, 0xCC, 0xCC, 0xCC, 0xCC,
                                 0x48, 0x8B, 0x41, 0x18, 0xC3};  // sub rcx,8; jmp +7 -> mov rax,[rcx+18h]; ret
-        memcpy(g_unwrapCode, code, sizeof code);
-        FlushInstructionCache(GetCurrentProcess(), g_unwrapCode, 4096);
+        g_unwrapCode.write(0, code, sizeof code);
+        g_unwrapCode.flush();
     }
-    g_vtbl[1] = g_unwrapCode;
+    g_vtbl[1] = g_unwrapCode.ptr();
     g_vtblCpp[1] = reinterpret_cast<void*>(&CppUnwrap);
     for (auto* t : {g_defVtbl, g_defVtblLiar}) {
         for (int k = 0; k < 0x130 / 8; ++k) t[k] = nullptr;

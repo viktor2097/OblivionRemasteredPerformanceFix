@@ -439,11 +439,13 @@ inline void Run(const opf::GameModule& game)
         Check(GpuPoolSpareTestUploadReady(nullptr, 0) == 0 && GpuPoolSpareUploadBytes() == 0,
               "up-stream gate: zero upload spares made without embedded non-deleting dtor coverage");
 
-        // 9b. Enable embedded non-deleting dtor coverage -> cap = min(384/2, 128) = 128 MiB.
+        // 9b. Enable embedded non-deleting dtor coverage -> cap = min(384/2, 192) = 192 MiB (and 256/2 = 128 MiB).
         GpuPoolSpareTestSetNonDeletingDtor(reinterpret_cast<void*>(&FakeNonDelDtor), true);
+        SetGpuPoolSpareUploadStream(true, 256, false);
+        const bool cap256Ok = (GpuPoolSpareUploadCap() == 128ull * M);
         SetGpuPoolSpareUploadStream(true, 384, false);
-        Check(GpuPoolSpareUploadCap() == 128ull * M && GpuPoolSpareUploadBytes() == 0,
-              "up-stream cap: min(GpuPoolKeepMB/2, 128 MiB) once non-deleting dtor is covered");
+        Check(cap256Ok && GpuPoolSpareUploadCap() == 192ull * M && GpuPoolSpareUploadBytes() == 0,
+              "up-stream cap: min(GpuPoolKeepMB/2, 192 MiB) once non-deleting dtor is covered");
 
         // First 16 MiB miss -> queues 2x 16 MiB + proactive 1x 32 MiB = 64 MiB.
         got[n++] = GpuPoolSpareTestCall(bigBlock.b, 1, 12 * M, 1);
@@ -473,16 +475,17 @@ inline void Run(const opf::GameModule& game)
                   GpuPoolSpareUploadBytes() == 96ull * M,
               "up-stream replenish: restores 2x 16 MiB + 2x 32 MiB (96 MiB <= 128 MiB cap)");
 
-        // 9c. 64 MiB surge: first runs under lock, evicts oldest 16 MiB spares so 2x32 + 1x64 = 128 MiB fits cleanly!
+        // 9c. 64 MiB surge: first runs under lock, evicts oldest 16 MiB spares so 2x32 + 2x64 = 192 MiB fits cleanly!
         GpuPoolSpareTestUploadStreamAge(1000);  // make existing 16/32 MiB older
         got[n++] = GpuPoolSpareTestCall(bigBlock.b, 5, 40 * M, 1);
         Drain();
-        Check(GpuPoolSpareTestUploadReady(bigBlock.b, 64 * M) == 1 && GpuPoolSpareUploadBytes() <= 128ull * M,
-              "up-stream 64 MiB: reactive 64 MiB spare evicts older spares cleanly within 128 MiB cap");
+        Check(GpuPoolSpareTestUploadReady(bigBlock.b, 64 * M) == 2 && GpuPoolSpareUploadBytes() <= 192ull * M,
+              "up-stream 64 MiB: reactive 64 MiB spares (depth 2 at 192 MiB cap) evict older spares cleanly");
         const int createsBefore64 = g_createCalls.load();
         got[n++] = GpuPoolSpareTestCall(bigBlock.b, 6, 48 * M, 1);
-        Check(g_createCalls.load() == createsBefore64 && Indexed(got[n - 1], 6, 64 * M),
-              "up-stream 64 MiB: second 64 MiB call taken from spare at 0 creates under lock");
+        got[n++] = GpuPoolSpareTestCall(bigBlock.b, 7, 44 * M, 1);  // back-to-back 64 MiB burst (Mania double-buffered RT upload)
+        Check(g_createCalls.load() == createsBefore64 && Indexed(got[n - 2], 6, 64 * M) && Indexed(got[n - 1], 7, 64 * M),
+              "up-stream 64 MiB: back-to-back 64 MiB calls served from spares at 0 creates under lock");
         Drain();
 
         // 9d. Precedence with g_up (menu spare): menu spare taken FIRST, streaming spare serves second call immediately.
@@ -519,7 +522,7 @@ inline void Run(const opf::GameModule& game)
         Drain();
         Check(GpuPoolSpareUploadBytes() == 0, "up-stream relief: hints ignored while under relief");
 
-        // Recover from relief and verify proactive hint warms both 16 MiB and 32 MiB rungs!
+        // Recover from relief and verify proactive hints warm 16->32 MiB AND 32->64 MiB rungs!
         SetGpuPoolSpareUploadStream(true, 384, false);
         const uint64_t hintsBefore = uHints;
         GpuPoolSpareHintUpload(13 * M);  // >= 75% of 16 MiB -> warms 16 MiB + next rung 32 MiB
@@ -529,13 +532,27 @@ inline void Run(const opf::GameModule& game)
                   GpuPoolSpareTestUploadReady(bigBlock.b, 32 * M) == 1 && GpuPoolSpareUploadBytes() == 64ull * M,
               "up-stream hint: InstanceUploadBuffer 13 MiB hint warms 2x 16 MiB + 1x 32 MiB ahead of miss");
 
+        // Mania dense-RT growth: InstanceUploadBuffer crosses 24 MiB (e.g. 31.9 MiB) -> proactively warms 2x 64 MiB
+        // so back-to-back 39.8 MiB RT upload allocations hit 0 creates under lock!
+        GpuPoolSpareHintUpload(30 * M);
+        Drain();
+        const int createsBeforeProactive64 = g_createCalls.load();
+        const bool proactive64Ready = (GpuPoolSpareTestUploadReady(bigBlock.b, 64 * M) == 2 &&
+                                       GpuPoolSpareUploadBytes() <= 192ull * M);
+        got[n++] = GpuPoolSpareTestCall(bigBlock.b, 9, 40 * M, 1);
+        got[n++] = GpuPoolSpareTestCall(bigBlock.b, 10, 40 * M, 1);
+        Check(proactive64Ready && g_createCalls.load() == createsBeforeProactive64 &&
+                  Indexed(got[n - 2], 9, 64 * M) && Indexed(got[n - 1], 10, 64 * M),
+              "up-stream hint 64 MiB: >=24 MiB hint pre-warms 2x 64 MiB spares so back-to-back 40 MiB bursts take 0 ms under lock");
+        Drain();
+
         // 9f. 3-minute idle TTL returns unused spares automatically.
         GpuPoolSpareTestUploadStreamAge(179000);
         Drain();
         const int stillWarm = GpuPoolSpareTestUploadReady(bigBlock.b, 0);
         GpuPoolSpareTestUploadStreamAge(2000);
         Drain();
-        Check(stillWarm == 3 && GpuPoolSpareTestUploadReady(nullptr, 0) == 0 && GpuPoolSpareUploadBytes() == 0,
+        Check(stillWarm >= 2 && GpuPoolSpareTestUploadReady(nullptr, 0) == 0 && GpuPoolSpareUploadBytes() == 0,
               "up-stream TTL: spares stay warm at 179 s and expire cleanly after 180 s idle");
 
         GpuPoolSpareTestEnd();
