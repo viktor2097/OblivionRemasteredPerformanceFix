@@ -1,108 +1,111 @@
-# Oblivion Remastered Performance Fix
+# Oblivion Remastered Performance Fix — Extra Engine Optimizations (Beta Fork)
 
-[![Build](https://github.com/LTSharpe/OblivionRemasteredPerformanceFix/actions/workflows/build.yml/badge.svg)](https://github.com/LTSharpe/OblivionRemasteredPerformanceFix/actions/workflows/build.yml)
-[![Latest release](https://img.shields.io/github/v/release/LTSharpe/OblivionRemasteredPerformanceFix)](https://github.com/LTSharpe/OblivionRemasteredPerformanceFix/releases)
-[![Sponsor](https://img.shields.io/badge/Sponsor-%E2%9D%A4-ea4aaa?logo=githubsponsors&logoColor=white)](https://github.com/sponsors/LTSharpe)
+[![Build](https://github.com/viktor2097/OblivionRemasteredPerformanceFix/actions/workflows/build.yml/badge.svg)](https://github.com/viktor2097/OblivionRemasteredPerformanceFix/actions/workflows/build.yml)
+[![Latest release](https://img.shields.io/github/v/release/viktor2097/OblivionRemasteredPerformanceFix?include_prereleases)](https://github.com/viktor2097/OblivionRemasteredPerformanceFix/releases)
 
-[![Oblivion Remastered Performance Fix: +151% 1% low FPS, -100% stutters. Watch the video](docs/images/hero.jpg)](https://www.youtube.com/watch?v=ThPKByhX48o)
+> **Built on [OblivionRemasteredPerformanceFix 2.0.2](https://github.com/LTSharpe/OblivionRemasteredPerformanceFix) by [LTSharpe](https://github.com/LTSharpe).**
+> All core foundations, reverse-engineering framework, benchmark kit, and 40+ base fixes come from LTSharpe's upstream project. If you enjoy a smoother game, please support the original mod on **[Nexus Mods](https://www.nexusmods.com/oblivionremastered/mods/5709)** or **[GitHub Sponsors](https://github.com/sponsors/LTSharpe)**.
+>
+> This fork exists to beta-test additional UE 5.3 engine optimizations, loading/door speedups, and an optional distant-LOD pop-in fix across broader hardware, with the goal of upstreaming clean, verified engine fixes back into LTSharpe's main repository.
 
-**Smoother Oblivion Remastered with the same graphics and gameplay.** One small, free mod that fixes the game's own
-code: higher frame rates in towns and crowds, far fewer stutters while you travel, quicker menus and doors, and 40+ fixes
-for the game's own crashes, freezes and glitches. No lowered settings, no .ini placebo.
+**[Download Beta from GitHub Releases](https://github.com/viktor2097/OblivionRemasteredPerformanceFix/releases)** ·
+**[Upstream Project (LTSharpe)](https://github.com/LTSharpe/OblivionRemasteredPerformanceFix)**
 
-▶ **[Watch the video: stock vs 2.0 round the Imperial City](https://www.youtube.com/watch?v=ThPKByhX48o)**
+---
 
-**[Download on Nexus Mods](https://www.nexusmods.com/oblivionremastered/mods/5709)** ·
-**[Download from GitHub Releases](https://github.com/LTSharpe/OblivionRemasteredPerformanceFix/releases/latest)**
+## Benchmark Results
 
-💖 **Enjoying a smoother game? [Sponsor the work on GitHub Sponsors](https://github.com/sponsors/LTSharpe).** Entirely
-optional; the fix stays free.
+Measured at **4K (3840×2160) · All Max (Ultra) · Hardware Lumen · DLSS Performance · RTX 5090 + Ryzen 7 9800X3D**, with clean Steam restarts per pass, PresentMon-only capture (no video recording overhead), and `HlodGapFill=1` active on all open-world Extra passes.
 
-## Results
+### Gameplay & Stress Routes (2x Frame Gen)
 
-Imperial City flight at noon, 4K, FSR Performance, ray tracing on, Ultra with Shadows High, no frame generation:
+![Summary — 2x Frame Gen](docs/images/02_summary_2x_fg.png)
 
-| | Stock game | With the fix |
-|---|---|---|
-| Average FPS | 51 | **64** (+26%) |
-| 1% low FPS | 18 | **46** (+151%) |
-| Stutters (frames of 33.3 ms or more) | 302 | **0** |
+| Route | Build | Avg FPS | 1% Low | 0.1% Low | Max Frame | P99 Jitter | Hitches ≥ 20 ms |
+|---|---|---:|---:|---:|---:|---:|---:|
+| **Weye Horse Ride (63s)** | Base Game | 142.2 | 59.3 | 37.1 | 50.3 ms | 12.81 ms | 25 |
+| | PerfFix 2.0.2 | 161.4 | 119.7 | 88.8 | 15.9 ms | 3.23 ms | 0 |
+| | **2.0.2 + Extra** | **169.5** | **134.7** | **109.9** | **11.6 ms** | **1.93 ms** | **0** |
+| **Imperial City Flight (22s)** | Base Game | 135.0 | 45.5 | 26.6 | 48.7 ms | 19.53 ms | 38 |
+| | PerfFix 2.0.2 | 161.1 | 94.5 | 76.9 | 15.8 ms | 5.73 ms | 0 |
+| | **2.0.2 + Extra** | **171.4** | **130.4** | **92.4** | **12.2 ms** | **2.66 ms** | **0** |
+| **IC Market District Walk (30s)** | Base Game | 145.1 | 71.1 | 50.9 | 21.0 ms | 10.03 ms | 4 |
+| | PerfFix 2.0.2 | 163.9 | 92.6 | 73.6 | 16.8 ms | 5.90 ms | 0 |
+| | **2.0.2 + Extra** | **170.5** | **120.7** | **99.4** | **11.7 ms** | **3.56 ms** | **0** |
+| **Tamriel 300 m/s Stress (68s)** | Base Game | 92.2 | 21.9 | 12.4 | 461.6 ms | 44.93 ms | 603 |
+| | PerfFix 2.0.2 | 137.9 | 61.3 | 35.5 | 70.2 ms | 12.79 ms | 37 |
+| | **2.0.2 + Extra** | **164.0** | **94.6** | **67.2** | **18.6 ms** | **6.95 ms** | **0** |
+| **Shivering Isles 200 m/s Stress (37s)** | Base Game | 78.5 | 19.5 | 12.2 | 115.5 ms | 45.24 ms | 348 |
+| | PerfFix 2.0.2 | 141.0 | 59.5 | 28.0 | 87.6 ms | 15.17 ms | 30 |
+| | **2.0.2 + Extra** | **162.1** | **91.0** | **63.7** | **21.9 ms** | **7.66 ms** | **2** |
 
-Measured on a Ryzen 7 5800X, Radeon RX 9070 XT and 32 GB RAM. Your gain depends on your PC: it is largest where the CPU
-holds the game back (towns, crowds, travel, frame generation). [Measure it on yours](#measure-it-yourself). All results:
-[docs/guide.md](docs/guide.md#results).
+![Frame Times — 2x Frame Gen](docs/images/04_frametimes_2x_fg.png)
 
-## What you get
+### Save Load & Door Transitions (No Frame Gen)
 
-- **Smoother play:** the game's own work done in cheaper ways, on all your CPU cores. The picture stays the same
-  (checked automatically in every weather and time of day).
-- **Game bugs fixed:** 40+ fixes for crashes, freezes, sound and visual glitches, each one switchable.
-- **Works everywhere:** AMD, NVIDIA and Intel; Windows, Linux (Proton) and Mac (CrossOver); Steam and Game Pass.
-- **Works with other mods:** as `version.dll`, or as an OBSE64 plugin with the full feature set.
-- **AMD FSR 4 frame generation** on Radeon RX 9000 and better frame pacing ([guide with a one-paste install](docs/guide.md#optional-amd-ml-frame-generation-radeon-rx-9000)).
-- **Controllers:** PS4 controller over Bluetooth, steadier horse riding on every controller.
-- **Free and open source** (MIT).
+![Save Load & Door Transitions](docs/images/05_loading_and_doors.png)
 
-## Install (two minutes)
+| Transition | Base Game | PerfFix 2.0.2 | **2.0.2 + Extra** | vs Base | vs 2.0.2 |
+|---|---:|---:|---:|---:|---:|
+| Cold Save Load (Menu → IC Market) | 8.81 s | 7.69 s | **4.32 s** | -51% | -44% |
+| Early Doors (2 doors, during startup PSO) | 18.57 s | 15.76 s | **3.91 s** | -79% | -75% |
+| Steady-State Doors (4 doors, post-PSO) | 13.58 s | 9.62 s | **6.60 s** | -51% | -31% |
+| **Total All 7 Transitions** | **40.96 s** | **33.08 s** | **14.82 s** | **-64% (-26.1 s)** | **-55% (-18.3 s)** |
 
-1. Download `OblivionPerfFix-<version>.zip` from [Nexus](https://www.nexusmods.com/oblivionremastered/mods/5709) or
-   [Releases](https://github.com/LTSharpe/OblivionRemasteredPerformanceFix/releases/latest).
-2. In Steam: right-click *Oblivion Remastered* > *Manage* > *Browse local files*.
-3. Extract the zip into that folder. It puts `version.dll` and `OblivionPerfFix.ini` into
-   `OblivionRemastered\Binaries\Win64\`.
-4. Linux / Steam Deck only: add `WINEDLLOVERRIDES="version=n,b" %command%` to the game's launch options (Steam:
-   right-click *Oblivion Remastered* > *Properties* > *Launch options*).
-5. Play, then check that `OblivionPerfFix.log` appeared next to the mod's `.dll` file. If it didn't, the fix isn't loaded.
+> **Hardware note:** These results are from a high-end NVIDIA/X3D test rig. Gains on other CPUs and GPUs (especially AMD, Intel, 6-core CPUs, and 8–16 GB VRAM cards) will vary — tester reports from different setups are very welcome!
 
-**NVIDIA with DLSS and you see ghosting** (trails behind your character or moving things, most in rain, by water or in the
-dark)? That is DLSS, not the fix: add `r.NGX.DLSS.AutoExposure=1` under `[ConsoleVariables]` in the game's `Engine.ini`
-([how](docs/guide.md#faq)).
+---
 
-**To uninstall,** delete those two files (and, if you have them from 2.0.1 or earlier, `OblivionPerfFix-CollectReport.bat` and `.ps1`). Your saves never depend on the fix.
+## What’s Added on Top of PerfFix 2.0.2
 
-**To update,** extract the new zip over the old files and let it replace `OblivionPerfFix.ini`. An old ini still works: keys it
-doesn't have take their defaults, and the values it has stay, including any you changed by hand. If you changed keys by
-hand, compare them with the new ini or start from the new one. With the OBSE version the files are in `OBSE\Plugins`.
+### 1. Frame-Pacing, Rendering & CPU Optimizations (Same Graphics)
+- **D3D12 OS Shader Cache (`D3dShaderCacheNoCompress`, `D3dShaderCacheAsyncFlush`)**: Stops Windows' `D3DSCache.dll` from enabling NTFS LZNT1 compression on `.dxcache` SQLite databases and moves main-database `FlushFileBuffers` off the exclusive cache lock, eliminating 60–90 ms shader-cache WAL checkpoint stalls.
+- **PSO Wait Spin Fix (`PsoWaitNoSpin`)**: Replaces UE 5.3's busy-spin on `QueryPerformanceCounter` inside `FD3D12PipelineState::InternalGetPipelineState` with `WaitOnAddress` + TaskGraph reserve-worker handoff, preventing worker starvation.
+- **Ray Tracing, RVT, Lumen & Virtual Texture Fast Paths**: Zero-UB SBT caching, direct SBT upload, L2-resident RT hit-group cache, RT PSO cache eviction disable, parallel VT gather & fast page lookup, RVT landscape clip & primitive transform dedup, faster Lumen primitive add/remove, and Nanite/RT improvements.
+- **Streaming Upload Pools, TLAS & Instance Buffers (`GpuPoolSpareUploadStream`)**: Quiet-scheduled streaming overflow upload spares + loading-screen pre-warm ladder (VRAM-budget gated), +25% geometric RT `SceneBuffer` growth, and higher `InstanceSceneData` floor on 24+ GB GPUs.
+- **Garbage Collection & Local Map Purge (`LocalMapDestroyBatch`)**: Batches `ULocalMapComponent::BeginDestroy` from O(N×M) repeated capture-list scans down to O(N+M), eliminating 30–50 ms GC purge spikes.
+- **Physics, NPCs, Streaming & Core Overhead**: AVX2 Chaos overlap/sweep/raycast queries, Chaos push-keep & physics pre-drain, fast water quadtree, fast ISM transform builder, `EndPlay` delegate & `StateCond` caches, `ControlRig` init & `PairingSync` fast paths, `FMallocBinned2` TLS thread caches & unlock path, faster navmesh link/layer detach, and stat-gated in-memory INI parsing (eliminating ~80 ms/s of `MonitorThread` config polling).
 
-Using **Game Pass, OBSE64, Vortex / Mod Organizer 2, Linux / Steam Deck or a Mac?** There is a zip or one extra step for
-each: [install guide](docs/guide.md#install-two-minutes).
+### 2. Loading & Door Transition Improvements
+- **Faster cell loading & door transitions**: `LoadFast` patches, first-bind PSO warmup, async-work wait improvements, VT file cache / locked IO priority, and IO cell flush optimizations.
 
-## Measure it yourself
+### 3. Optional Distant LOD Pop-In Fix (`HlodGapFill=1`)
 
-The free benchmark kit (`OblivionPerfFix-<version>-Benchmark.zip` on
-[Releases](https://github.com/LTSharpe/OblivionRemasteredPerformanceFix/releases/latest)) plays the same Imperial City
-flight on your PC, with and without the fix, at your own settings, and writes a report. Double-click `Benchmark.cmd`;
-about 20 minutes. Your saves are never touched. [More](docs/guide.md#check-it-on-your-pc-before--after).
+![HlodGapFill Before vs After at 211 m](docs/images/hlod_gap_fill_before_after.jpg)
 
-## Is it safe?
+- **What it fixes:** UE5's World Partition only loads full gameplay cells (`MainGrid`) out to 128 m and relies on `HLOD0` out to 768 m, but thousands of exterior meshes (buildings, ruins, arches, bridges, glowing rune stones, obelisks, docks, fences, boardwalks, cliffs) were never baked into `HLOD0` — causing them to pop into existence at 128 m.
+- **How it works:** On first visit to any World Partition map (Cyrodiil, Shivering Isles, or modded maps), a low-priority background thread reads cooked `.utoc`/`.ucas` packages directly using the game's own Oodle decompressor, diffs missing solid geometry against existing HLODs (filtering out foliage, alpha cards, clutter, and quest-dependent/destructible actors), and saves a small per-map cache (`OblivionPerfFix-hlodgap-<Map>.bin`, ~16 ms reload thereafter). At runtime, it attaches lightweight, collision-free, non-ticking Instanced Static Meshes (`768 m` for landmarks, `320 m` shadow-free for clean smaller details) that hide automatically the exact frame the real 128 m cell loads in — zero extra ticking actors, zero z-fighting, and near-zero measured FPS impact.
+- **Optional:** Set `HlodGapFill=0` in `OblivionPerfFix.ini` (and restart) to install zero hooks and leave vanilla LODs completely untouched.
 
-- Everything happens in memory while the game runs. No game files are changed, no internet, no registry.
-- After a game update, any fix whose code no longer matches switches itself off and says so in its log.
-- Every release is built by GitHub Actions from this source, with checksums, a build attestation and a VirusTotal scan.
-  Some antivirus tools flag any `version.dll` mod on reflex. [Details](docs/guide.md#is-it-safe).
+---
 
-## Problems?
+## Install (Two Minutes)
 
-See [if the game crashes or hangs](docs/guide.md#if-the-game-crashes-or-hangs) and the [FAQ](docs/guide.md#faq), then
-[open an issue](https://github.com/LTSharpe/OblivionRemasteredPerformanceFix/issues/new/choose) with
-`OblivionPerfFix.log` (next to `version.dll`) attached. Reports from new hardware help a lot. For a crash or hang, the optional
-`OblivionPerfFix-<version>-ReportTool.zip` (same page) gathers everything a report needs into one zip; you don't need it otherwise.
+1. Download the latest beta zip from **[Releases](https://github.com/viktor2097/OblivionRemasteredPerformanceFix/releases)**:
+   - **Steam:** `OblivionPerfFix-<version>.zip`
+   - **Xbox / PC Game Pass:** `OblivionPerfFix-<version>-GamePass.zip`
+   - **OBSE64 plugin layout** (if another mod uses `version.dll`): `OblivionPerfFix-<version>-OBSE.zip`
+2. Extract into your `Oblivion Remastered` game folder so `version.dll` and `OblivionPerfFix.ini` land in `OblivionRemastered\Binaries\Win64\` (or `WinGDK\` / `Win64\OBSE\Plugins\`).
+   - *Linux / Steam Deck:* add `WINEDLLOVERRIDES="version=n,b" %command%` to Steam launch options.
+3. Launch the game and verify `OblivionPerfFix.log` is created next to the DLL.
 
-## Built by Claude
+**To uninstall:** Delete `version.dll`, `OblivionPerfFix.ini`, and any `OblivionPerfFix-hlodgap-*.bin` cache files. Your saves never depend on this mod.
 
-The profiling, reverse engineering, fixes, benchmark and docs were done by Claude, Anthropic's AI model, working in
-Claude Code. [LTSharpe](https://github.com/LTSharpe) set the goal and the rules (never change the look), made every
-decision and played every build. If it makes your game better, you can
-[sponsor the work on GitHub Sponsors](https://github.com/sponsors/LTSharpe). Entirely optional.
+---
 
-**Please share it**, and help get these fixes into an official patch.
+## Beta Testing & Bug Reports
 
-## More
+This is a **beta build** — testing reports from **AMD Radeon**, **Intel Arc**, **8–16 GB VRAM GPUs**, **6-core CPUs**, **Game Pass**, and **Linux/Proton** are especially valuable.
 
-[Full guide](docs/guide.md) · [How each fix works](docs/how-it-works.md) · [Changelog](CHANGELOG.md) ·
-[Research and measurements](docs/research.md) · [Benchmark suite](docs/benchmark.md) ·
-[For developers](AGENTS.md) · [Contributing](CONTRIBUTING.md)
+If you hit a crash, visual artifact, ghost object, or stutter:
+1. Open an issue on **[this fork's Issues page](https://github.com/viktor2097/OblivionRemasteredPerformanceFix/issues)** (please don't report beta-fork bugs to LTSharpe's upstream tracker!).
+2. Attach `OblivionPerfFix.log` (and `OblivionPerfFix-crash.txt` if it crashed), plus your CPU/GPU, resolution, and settings.
+3. To check whether a visual or gameplay quirk comes from the LOD gap filler, set `HlodGapFill=0` in `OblivionPerfFix.ini`.
 
-Code contributions by Mishu117, mkusm, cgisquet, bpodwinski and luisAzcuaga, thank you
-([credits](docs/guide.md#credits-and-licence)). MIT licence. Not affiliated with Bethesda Softworks, ZeniMax, Virtuos,
-Epic Games or AMD.
+---
+
+## Safety, Credits & Licence
+
+- **In-memory only:** No game files or saves are modified. If a future game patch changes an engine function, affected fixes switch themselves off safely and log it.
+- **Transparent builds:** Releases are compiled directly from source via GitHub Actions on clean Windows runners with build provenance attestation.
+- **Workflow & Credits:** Fork optimizations, Kernel ETW profiling, reverse engineering, and verification were directed by [viktor2097](https://github.com/viktor2097) using AI-assisted coding and auditing. Built on [LTSharpe/OblivionRemasteredPerformanceFix](https://github.com/LTSharpe/OblivionRemasteredPerformanceFix) (MIT License, Copyright © 2026 LTSharpe and contributors: Mishu117, mkusm, cgisquet, bpodwinski, luisAzcuaga). Not affiliated with Bethesda Softworks, ZeniMax, Virtuos, Epic Games, NVIDIA, or AMD.

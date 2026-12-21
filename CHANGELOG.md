@@ -9,6 +9,37 @@ Downloads, checksums and build attestations: https://github.com/LTSharpe/Oblivio
 Bug fixes say whose bug it was: **game bug** = also happens without OblivionPerfFix (in the game, its engine or a
 driver library); **our bug** = caused by an earlier version of OblivionPerfFix.
 
+## 2.0.2-beta1
+2026-12-21. Beta fork build on top of OblivionPerfFix 2.0.2 (Steam build 19115871; also Xbox / PC Game Pass and OBSE64).
+
+**In short:** major frame-pacing, rendering, memory, loading/door, and optional distant-LOD pop-in optimizations on top
+of OblivionPerfFix 2.0.2. Eliminates 60–90 ms Windows D3D12 shader-cache WAL checkpoint stalls, PSO busy-spin worker
+starvation, 30–50 ms local-map GC purge spikes, Shivering Isles / Tamriel upload-pool & TLAS resize hitches, and
+80 ms/s INI config polling; cuts cold save load by 44% and door transitions by 31–83% vs 2.0.2; adds optional
+`HlodGapFill=1` to eliminate open-world landmark & detail pop-in across Cyrodiil and Shivering Isles.
+
+### Added on top of 2.0.2
+- **D3D12 OS shader cache stalls** (`D3dShaderCacheNoCompress=1`, `D3dShaderCacheAsyncFlush=1`): swallows
+  `FSCTL_SET_COMPRESSION` on `.dxcache`/`.val` SQLite shader caches and moves main-database `FlushFileBuffers` off
+  `D3DSCache.dll`'s exclusive lock onto a low-priority background thread (WAL flushes remain synchronous).
+- **PSO wait busy-spin fix** (`PsoWaitNoSpin=1`): replaces UE 5.3's `QueryPerformanceCounter` spin inside
+  `FD3D12PipelineState::InternalGetPipelineState` with `WaitOnAddress` and TaskGraph reserve-worker handoff.
+- **Upload pools, TLAS & instance buffers** (`GpuPoolSpareUploadStream=1`): quiet-scheduled streaming overflow upload
+  spares with a VRAM-gated loading-screen pre-warm ladder (192/320/480 MiB), 64→96 MiB big-block upload ceiling on
+  16+ GB GPUs, +25% geometric RT `SceneBuffer` growth, and 8M-slot (384 MiB) `InstanceSceneData` floor on 24+ GB GPUs.
+- **Batched local-map GC teardown** (`LocalMapDestroyBatch=1`): replaces O(N×M) repeated capture-list scans in
+  `ULocalMapComponent::BeginDestroy` with an O(N+M) batched pass and per-purge-slice skip cache.
+- **Rendering, physics, streaming, NPC & load/door fast paths**: RVT/RT zero-UB SBT cache, direct SBT upload, shared
+  L2 RT hit-group cache, RT PSO cache eviction disable, parallel VT gather & fast page lookup, Lumen add/remove fast
+  paths, AVX2 Chaos overlap/sweep/raycast queries, Chaos push-keep & physics pre-drain, fast water quadtree, fast ISM
+  transform builder, `EndPlay` delegate & `StateCond` caches, `ControlRig` init & `PairingSync` fast paths,
+  `FMallocBinned2` TLS thread caches & unlock path, lightweight navmesh portal detach, `LoadFast` & first-bind PSO
+  warmup, and stat-gated single-`ReadFile` INI config caching.
+- **Optional distant LOD pop-in fix** (`HlodGapFill=1`, off-switchable with zero hooks): background cooked-package
+  scanner (cached per map to `OblivionPerfFix-hlodgap-<Map>.bin`) injecting lightweight non-ticking Instanced Static
+  Meshes for missing HLOD0 landmarks (768 m) and clean small details (320 m, shadow-free & non-streamed) across all
+  World Partition maps while keeping `MainGrid` at 128 m.
+
 ## 2.0.2
 2026-12-18. For Oblivion Remastered, Steam build 19115871 (also Xbox / PC Game Pass; a few fixes switch themselves off there).
 

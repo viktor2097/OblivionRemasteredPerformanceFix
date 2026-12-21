@@ -7,8 +7,6 @@
 name: Nexus upload
 
 on:
-  release:
-    types: [published]
   workflow_dispatch:
     inputs:
       tag:

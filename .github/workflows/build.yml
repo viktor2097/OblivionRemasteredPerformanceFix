@@ -6,7 +6,7 @@ name: Build
 
 on:
   push:
-    branches: [main]
+    branches: [main, beta, v2-modernize]
     tags: ['v*']
   pull_request:
   workflow_dispatch:
@@ -172,8 +172,8 @@ jobs:
           $ghArgs = @('release', 'create', '${{ github.ref_name }}', '${{ steps.pkg.outputs.zip }}', '${{ steps.pkg.outputs.zipGamePass }}',
                       '${{ steps.pkg.outputs.zipObse }}', '${{ steps.pkg.outputs.zipBench }}', '${{ steps.pkg.outputs.zipReportTool }}', 'SHA256SUMS.txt', 'src/OblivionPerfFix/build/OblivionPerfFix.pdb',
                       '--draft', '--title', 'OblivionPerfFix ${{ steps.pkg.outputs.version }}', '--notes-file', 'release-notes.md')
-          # Normal releases are Latest once published; only -rc / -test tags are pre-releases (the -beta tags of 1.x were normal releases).
-          if ('${{ steps.pkg.outputs.version }}' -match '-(rc|test)') { $ghArgs += '--prerelease' } else { $ghArgs += '--latest' }
+          # Pre-release tags (-rc, -test, -beta) are marked as pre-releases on GitHub Releases.
+          if ('${{ steps.pkg.outputs.version }}' -match '-(rc|test|beta)') { $ghArgs += '--prerelease' } else { $ghArgs += '--latest' }
           gh @ghArgs
           if ($LASTEXITCODE) { throw "gh release create failed ($LASTEXITCODE)" }
 
