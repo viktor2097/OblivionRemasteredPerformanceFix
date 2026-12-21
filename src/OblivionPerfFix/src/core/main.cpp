@@ -175,7 +175,7 @@ DWORD WINAPI MonitorThread(LPVOID)
         // upload hand-back only in loading frames). The loading state is read by the frame hook only while a reader key is on.
         SetLoadingStateWanted(cfg.loadPeakKeepsBack != 0 || cfg.rtSceneGrowToPeak != 0 || cfg.loadPeakDrain != 0 ||
                               cfg.uploadPagePreGrow != 0 || cfg.uploadPageScreenRelease != 0 || cfg.dfMappingReserve != 0 ||
-                              cfg.loadStagingRam != 0 || cfg.d3dShaderCacheAsyncFlush);
+                              cfg.loadStagingRam != 0 || cfg.d3dShaderCacheAsyncFlush || cfg.gpuPoolSpareUploadStream);
         SetLoadPeakDrain(cfg.loadPeakDrain != 0);  // LoadPeakDrain: live (the page part only does something once installed)
         SetLoadPeakDrainPages(cfg.loadPeakDrainPages);
         SetUploadPageScreenRelease(cfg.uploadPageScreenRelease != 0, cfg.uploadPageScreenReleaseMs);  // live once its stub is installed
@@ -435,6 +435,7 @@ DWORD WINAPI MonitorThread(LPVOID)
         SetOwnerScanHint(cfg.ownerScanHint);                  // OwnerScanHint: no-op unless installed at start-up
         SetGcMarkPriority(cfg.gcMarkPriority);                // GcMarkPriority (live once installed)
         SetGcPassAfterBusy(cfg.gcPassAfterBusy, relief.osCache);  // GcPassAfterBusy (live once installed; RAM/commit short = never hold)
+        SetLocalMapDestroyFast(cfg.localMapDestroyBatch);         // LocalMapDestroyBatch: live once installed
         SetGcPrepAhead(cfg.gcPrepAhead, cfg.gcPrepAheadMinAgeMs, cfg.gcPrepAheadMaxPerFrame, cfg.gcPrepAheadBudgetUs,
                        cfg.gcPrepAheadWindowMs);  // GcPrepAhead (live once installed)
         SetStreamRegisterGranularity(cfg.streamRegisterGranularity);  // the key (live); applied on the game thread at AddToWorld
@@ -532,7 +533,7 @@ DWORD WINAPI MonitorThread(LPVOID)
                 {&LogNpcFadeInStats, &g_fadeInHooked}, {&LogCollisionPrepareStats}, {&LogPhysicsDestroyBatchStats, &g_destroyBatch},
                 {&LogBodyRemovalSpreadStats}, {&LogStreamOutEndPlaySliceStats}, {&LogResetLoadersNoFlushStats}, {&LogStartupBarFinishStats},
                 {&LogTopicSortStats}, {&LogFormCastCacheStats}, {&LogOwnerScanHintStats}, {&LogParallelFileReadsStats},
-                {&LogGcPassAfterBusyStats}, {&LogGcPrepAheadStats}, {&LogMenuCloseCapSkipStats}, {&LogCapSleepSkipStats},
+                {&LogGcPassAfterBusyStats}, {&LogLocalMapDestroyFastStats}, {&LogGcPrepAheadStats}, {&LogMenuCloseCapSkipStats}, {&LogCapSleepSkipStats},
                 {&LogGcMarkPriorityStats}, {&StreamGranLogStats}, {&LogLumenCardsNarrowStats, &g_lumenNarrowHooked},
                 {[] { LogLumenScanCullStats(false); }, &g_lumenScanHooked}, {&LogLumenRemoveFastStats}, {&LogLumenAddFastStats},
                 {&LogAsyncWorkNoBusyWaitStats}, {&LogRepathParallelStats}, {&LogPairReleaseOnceStats}, {&LogFlowSessionGuardStats},
@@ -1790,6 +1791,9 @@ void Init(const char* loadedVia, bool proxyOk, LoadStage requested)
     // GcMarkPriority (gc104): ProcessAsync's two ProcessSync pointers (4-byte lea displacements) go through our wrapper, which
     // raises a below-normal task worker for its mark part. Start-up when != 0 (lab: always, the lab GcMarkProbe watches it).
     OPF_INSTALL("GcMarkPriority", InstallGcMarkPriority(beforeGameCode, cfg.gcMarkPriority));
+    // LocalMapDestroyBatch: O(N+M) batched ShowOnlyComponents compaction in ULocalMapComponent::BeginDestroy (exe+0x4824280).
+    if (cfg.localMapDestroyBatch && OPF_INSTALL("LocalMapDestroyBatch", InstallLocalMapDestroyFast(beforeGameCode)))
+        SetLocalMapDestroyFast(true);
     // BodyRemovalSpread: a streamed-out level's instance bodies terminated over frames; three call sites and the physics
     // scene's deleting-destructor slot, installed at start-up when != 0 (lab: always) and NpcCreationPacing's frame hooks
     // are in (it drains at their post-actor tick), then live. After the lab's probes (as in the lab, where it was first run).

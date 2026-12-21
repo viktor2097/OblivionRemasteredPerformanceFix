@@ -28,6 +28,11 @@ bool GpuPoolSpareTestDiscoverNonDeletingDtor(const GameModule& game, uint32_t* n
 void GpuPoolSpareTestNonDeletingDtor(void* allocator);
 void GpuPoolSpareTestSetNonDeletingDtor(void* origNonDelDtor, bool hooked);
 void GpuPoolSpareTestUploadStreamAge(uint64_t ms);
+void GpuPoolSpareTestSetUploadQuiet(uint32_t quietMs, uint32_t paceMs);
+void GpuPoolSpareTestSetUploadEnv(int loadingNow, int highVram);
+void GpuPoolSpareTestUploadAgeClocks(uint64_t ms);
+void GpuPoolSpareNoteRtBurst();
+uint32_t GpuPoolSpareUploadMaxAlloc();
 int GpuPoolSpareTestUploadReady(const void* allocator, uint32_t size);
 }  // namespace opf
 
@@ -621,6 +626,98 @@ inline void Run(const opf::GameModule& game)
                   noWorkAfterEnd && g_live.load() == 0 && g_liveBacking.load() == 0,
               "up-stream non-deleting dtor teardown: waits unconditionally for mid-Orig() upload spare, retires ready+in-flight spares "
               "before OrigNonDelDtor, 0 duplicate destroys on subsequent DtorHook (pools=0, backing=0)");
+    }
+
+    // 11. Quiet-window + inter-map cooldown + loading-screen bypass + 64->96 MiB raise + oversize-hint guard
+    ResetCounters();
+    {
+        FakeAlloc bigBlock(8 * M, 64 * M, 2);
+        void* got[12] = {};
+        int n = 0;
+
+        GpuPoolSpareTestSetup(reinterpret_cast<void*>(&FakeCreate), g_vtbl, reinterpret_cast<void*>(&FakeAllocDtor));
+        GpuPoolSpareTestSetNonDeletingDtor(reinterpret_cast<void*>(&FakeNonDelDtor), true);
+        GpuPoolSpareTestSetUploadQuiet(1000, 350);
+        GpuPoolSpareTestSetUploadEnv(/*loadingNow=*/0, /*highVram=*/0);
+        SetGpuPoolSpare(true, 384, 0);
+        SetGpuPoolSpareUploadStream(true, 384, false);
+
+        // 11a. In play, miss queues spares, but quiet window (1000 ms) defers Lock2 off the burst frame!
+        got[n++] = GpuPoolSpareTestCall(bigBlock.b, 0, 12 * M, 1);
+        uint32_t retryMs = 0;
+        const bool ranDuringBurst = GpuPoolSpareTestWork(&retryMs);
+        Check(!ranDuringBurst && retryMs > 0 && retryMs <= 1005 && GpuPoolSpareTestUploadReady(bigBlock.b, 0) == 0,
+              "up-stream quiet: defers Lock2 off active growth burst in play and schedules retry timer");
+
+        // Oversize hint (>64 MiB when maxAlloc == 64 MiB) MUST be ignored (no unusable 64 MiB spare queued)!
+        GpuPoolSpareHintUpload(70 * M);
+        Check(GpuPoolSpareTestUploadReady(bigBlock.b, 64 * M) == 0,
+              "up-stream oversize-hint: ignores raw >64 MiB hint when BigBlockAllocator max is 64 MiB");
+
+        // After quiet elapses, ONE spare is made, then 350 ms pace cooldown blocks back-to-back chaining!
+        GpuPoolSpareTestUploadAgeClocks(1100);
+        const bool madeFirst = GpuPoolSpareTestWork(&retryMs);
+        const bool ranBackToBack = GpuPoolSpareTestWork(&retryMs);
+        Check(madeFirst && !ranBackToBack && retryMs > 0 && retryMs <= 360 &&
+                  GpuPoolSpareTestUploadReady(bigBlock.b, 0) == 1,
+              "up-stream pace: makes one spare after quiet window, then pauses 350 ms before next Lock2");
+
+        // Behind a loading screen, quiet/pace is bypassed immediately (all pending spares finish at once)!
+        GpuPoolSpareTestSetUploadEnv(/*loadingNow=*/1, /*highVram=*/0);
+        Drain();
+        Check(GpuPoolSpareTestUploadReady(bigBlock.b, 16 * M) == 2 && GpuPoolSpareTestUploadReady(bigBlock.b, 32 * M) == 1,
+              "up-stream loading bypass: finishes pending upload spares immediately behind loading screen");
+
+        // 11b. High-VRAM (16 GB+ with 2-4 GiB free -> 320 MiB) and Ultra-VRAM (>=4 GiB free -> 480 MiB 4-frame ladder)!
+        // Behind a loading screen, pre-warms 2x16+3x32+3x64 (320 MiB) or 6x16+4x32+4x64 (480 MiB).
+        // In play (quiet-scheduled at >=320 MiB), never speculatively triggers >=64 MiB Lock2 maps (30-55 ms VidMm stalls).
+        GpuPoolSpareTestSetUploadEnv(/*loadingNow=*/1, /*highVram=*/1);
+        SetGpuPoolSpareUploadStream(true, 384, false);
+        const uint64_t highCap = GpuPoolSpareUploadCap();
+        Drain();
+        const bool loadLadder320Ready = (GpuPoolSpareTestUploadReady(bigBlock.b, 16 * M) == 2 &&
+                                         GpuPoolSpareTestUploadReady(bigBlock.b, 32 * M) == 3 &&
+                                         GpuPoolSpareTestUploadReady(bigBlock.b, 64 * M) == 3 &&
+                                         GpuPoolSpareUploadBytes() == 320ull * M);
+        GpuPoolSpareTestSetUploadEnv(/*loadingNow=*/1, /*highVram=*/2);
+        SetGpuPoolSpareUploadStream(true, 384, false);
+        const uint64_t ultraCap = GpuPoolSpareUploadCap();
+        Drain();
+        const bool loadLadder480Ready = (GpuPoolSpareTestUploadReady(bigBlock.b, 16 * M) == 6 &&
+                                         GpuPoolSpareTestUploadReady(bigBlock.b, 32 * M) == 4 &&
+                                         GpuPoolSpareTestUploadReady(bigBlock.b, 64 * M) == 4 &&
+                                         GpuPoolSpareUploadBytes() == 480ull * M);
+        // Switch to play: taking a 64 MiB spare or sending a 48 MiB hint MUST NOT trigger 64/96 MiB Lock2 in play!
+        GpuPoolSpareTestSetUploadEnv(/*loadingNow=*/0, /*highVram=*/2);
+        const int createsBeforeTake64 = g_createCalls.load();
+        got[n++] = GpuPoolSpareTestCall(bigBlock.b, 1, 40 * M, 1);  // consumes 1 of 4 pre-warmed 64 MiB spares at 0 ms
+        GpuPoolSpareHintUpload(48 * M);
+        GpuPoolSpareTestUploadAgeClocks(2000);
+        Drain();
+        const bool noBigLock2InPlay = (g_createCalls.load() == createsBeforeTake64 &&
+                                       Indexed(got[n - 1], 1, 64 * M) &&
+                                       GpuPoolSpareTestUploadReady(bigBlock.b, 64 * M) == 3 &&
+                                       GpuPoolSpareTestUploadReady(bigBlock.b, 96 * M) == 0);
+        // Next loading screen replenishes 64 MiB back to 4x, and reactive >64 MiB call raises max 64 -> 96 MiB!
+        GpuPoolSpareTestSetUploadEnv(/*loadingNow=*/1, /*highVram=*/2);
+        Drain();
+        const bool loadReplenished64 = (GpuPoolSpareTestUploadReady(bigBlock.b, 64 * M) == 4);
+        got[n++] = GpuPoolSpareTestCall(bigBlock.b, 2, 70 * M, 1);
+        const uint64_t raisedField = *reinterpret_cast<uint64_t*>(bigBlock.b + 0x18);
+        Drain();
+        const uint32_t step70 = RtSceneInstanceUploadStepSize(294 * kQuantum, kStride);  // 64.3 MiB -> stepped inside 96 MiB!
+        Check(highCap == 320ull * M && loadLadder320Ready && ultraCap == 480ull * M && loadLadder480Ready &&
+                  noBigLock2InPlay && loadReplenished64 && raisedField == 96ull * M &&
+                  GpuPoolSpareUploadMaxAlloc() == 96u * M && Indexed(got[n - 1], 2, 96 * M) &&
+                  GpuPoolSpareTestUploadReady(bigBlock.b, 96 * M) >= 1 &&
+                  step70 >= 294 * kQuantum && step70 <= 96 * M && (step70 % kQuantum) == 0,
+              "up-stream 96 MiB + tiered load ladders: pre-warms 320/480 MiB behind loads, zero >=64 MiB Lock2 in play, pools reactive >64 MiB");
+
+        GpuPoolSpareTestEnd();
+        for (int i = 0; i < n; ++i)
+            if (got[i]) FakeDelete(got[i], 1);
+        Check(g_live.load() == 0 && g_liveBacking.load() == 0,
+              "up-stream quiet+96MiB cleanup: zero pools or backing allocations leaked");
     }
 }
 

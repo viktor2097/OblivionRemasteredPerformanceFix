@@ -671,6 +671,7 @@ static uint64_t HashWords(uint64_t seed, const void* data, size_t bytes)
 #include "selftest_pso_wait.h"                // PsoWaitNoSpin (FD3D12PipelineState::InternalGetPipelineState)
 #include "selftest_engine_thread_caches.h"    // EngineThreadCaches (OblivionThread + Reserve Workers + FD3D12Thread)
 #include "selftest_rt_upload_spare.h"    // RT InstanceUploadBuffer stepped growth + upload pool spare-ahead
+#include "selftest_local_map_destroy.h"  // LocalMapDestroyBatch (ULocalMapComponent::BeginDestroy O(N+M))
 #include "selftest_control_rig_init.h"   // ControlRigInitFast (CacheBones + ResolveFunctions + ForceSingleThread)
 #include "selftest_anim_defer_gc_rig.h"  // Anim-Eval deferral + GC deferred-pass drain + RigImportTemplate pre-counts
 #include "selftest_gc_defer_coherence.h" // GC defer coherence + fail-closed clock + single wall-clock deadline
@@ -9883,6 +9884,7 @@ int wmain(int argc, wchar_t** argv)
     selftest_core_v2::Run(game);         // Stage 1 core C++20 foundation (util/pattern/detour/ue_reflect)
     engine_thread_caches::Run(game);     // EngineThreadCaches
     rt_upload_spare::Run(game);          // RT InstanceUploadBuffer + Upload Pool Spare-Ahead
+    local_map_destroy::Run(game);        // LocalMapDestroyBatch (ULocalMapComponent::BeginDestroy)
     control_rig_init::Run(game);         // ControlRigInitFast (CacheBones + ResolveFunctions + ForceSingleThread)
     AnimDeferGcRigRun(game);             // Anim-Eval deferral + GC drain + RigImportTemplate pre-counts
     RunGcDeferCoherenceTests();          // GC defer state + fail-closed clock + 15 ms pre-admission wall-clock

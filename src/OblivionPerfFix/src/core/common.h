@@ -2107,6 +2107,8 @@ void GpuPoolSpareUploadScreenBack();                      // game thread: the us
 void GpuPoolSpareUploadScreenBegan();                     // game thread: a new loading screen began (S2-2: our thread looks now)
 void SetGpuPoolSpareUploadStream(bool on, int keepBudgetMB, bool relief);  // monitor thread: live switch for streaming overflow UPLOAD spares
 void GpuPoolSpareHintUpload(uint32_t bytes);
+void GpuPoolSpareNoteRtBurst();
+uint32_t GpuPoolSpareUploadMaxAlloc();
 bool GpuPoolSpareUploadThrottled();
 void SetAllocatorTrimCopyFloor(int floor);            // copy pool kept at >= floor outside over-budget mode; 0 = off; live
 void SetImmediateAllocatorLists(int lists);           // part 2, switchable live; 0/1 = off
@@ -3075,7 +3077,14 @@ void SetRtSceneKeep(int mode);                 // live once installed: 1 keep, 0
 void LogRtSceneKeepStats();
 bool RtSceneLogCreate(int site, uint32_t size, uint32_t was, uint64_t us);  // whether a buffer creation gets a log line (0 = TLAS)
 uint32_t RtSceneGrowSize(uint32_t need, uint32_t last, uint32_t peak, int loading);  // RtSceneBufferGrowToPeak: the TLAS buffer size to make (loading 1 / 0 / -1 unknown)
+uint32_t RtScenePlayGrowSize(uint32_t need, uint32_t last, bool headroomOk);         // budget-gated geometric TLAS growth in play
 void SetRtSceneGrowPeak(bool on);
+// ---- memory/local_map_destroy_fast.cpp (LocalMapDestroyBatch): O(N+M) batched ULocalMapComponent::BeginDestroy ----
+bool InstallLocalMapDestroyFast(bool beforeGameCode);  // start-up only
+void SetLocalMapDestroyFast(bool on);                  // monitor thread: live on/off
+void LocalMapDestroyEnterPurgeSlice();                 // game thread (PurgeSliceHook): opens per-slice swept-clean cache
+void LocalMapDestroyLeavePurgeSlice();                 // game thread (PurgeSliceHook): closes per-slice swept-clean cache
+void LogLocalMapDestroyFastStats();
 // ---- memory/load_peak_keeps.cpp (LoadPeakKeepsBack, and the loading-screen state both S-001 keys read) ----
 void LoadingStateFrame(bool travelPending);  // game thread, once per frame (NpcCreationPacing's frame hook)
 int LoadingStateOf(int32_t named, int32_t mode, bool travel, bool known);  // 1 loading screen, 0 not, -1 unknown (self-test)

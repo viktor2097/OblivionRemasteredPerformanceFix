@@ -55,6 +55,8 @@
 
 namespace opf {
 void GpuPoolSpareHintUpload(uint32_t bytes);
+void GpuPoolSpareNoteRtBurst();
+uint32_t GpuPoolSpareUploadMaxAlloc();
 bool GpuPoolSpareUploadThrottled();
 uint32_t RtSceneInstanceUploadStepSize(uint32_t need, uint32_t stride);
 namespace {
@@ -117,16 +119,26 @@ void** CreateHook(void* rhi, void** out, uint8_t* cmdList, const BufferDesc* des
     const BufferDesc* use = desc;
     const uint32_t need = desc ? desc->size : 0;
     if constexpr (N == kScene) {
-        if (desc && g_mode.load(std::memory_order_relaxed) == 1 && g_growPeak.load(std::memory_order_relaxed)) {
+        const uint32_t prev = s_lastSize[N].load(std::memory_order_relaxed);
+        if (desc && g_mode.load(std::memory_order_relaxed) == 1) {
+            uint32_t to = need;
+            if (g_growPeak.load(std::memory_order_relaxed)) {
 #ifdef OPF_SELFTEST
-            const int forced = g_testLoading.load(std::memory_order_relaxed);
-            const int loading = forced != kNoTest ? forced : LoadingScreenNow();
+                const int forced = g_testLoading.load(std::memory_order_relaxed);
+                const int loading = forced != kNoTest ? forced : LoadingScreenNow();
 #else
-            const int loading = LoadingScreenNow();
+                const int loading = LoadingScreenNow();
 #endif
-            const uint32_t to = RtSceneGrowSize(need, s_lastSize[N].load(std::memory_order_relaxed),
-                                                static_cast<uint32_t>(s_peakNeed.load(std::memory_order_relaxed)), loading);
-            if (to != need) {
+                to = RtSceneGrowSize(need, prev, static_cast<uint32_t>(s_peakNeed.load(std::memory_order_relaxed)), loading);
+            }
+            // In play, replace 16 MiB linear ramp-up (15-22 RT stalls) with budget-gated +25% geometric steps.
+            if (to == need && need > prev && !LoadPeakDrainNow() && !GpuPoolSpareUploadThrottled()) {
+                uint64_t used = 0, budget = 0;
+                const bool headroomOk = LatestGameVram(&used, &budget) && budget >= (14000ull << 20) && budget > used &&
+                                        (budget - used) >= (2048ull << 20);
+                to = RtScenePlayGrowSize(need, prev, headroomOk);
+            }
+            if (to > need) {
                 memcpy(&grown, desc, sizeof grown);
                 grown.size = to;
                 use = &grown;
@@ -134,10 +146,11 @@ void** CreateHook(void* rhi, void** out, uint8_t* cmdList, const BufferDesc* des
             }
         }
         util::AtomicMax(s_peakNeed, static_cast<uint64_t>(need));  // review S3-2 (a second Create caller cannot lose a peak)
+        if (need != prev) GpuPoolSpareNoteRtBurst();
     } else if constexpr (N == kInstanceUpload) {
         // Bucket-aware stepped growth for FRayTracingScene::InstanceUploadBuffer: reduces 224 KiB churn to coarse rungs
         // aligned to UE's 8192 * 28 B quantum (exact multiple of stride 28, 512, and 4096) without crossing a BigBlockAllocator
-        // power-of-two pool bucket (8/16/32/64 MiB) or triggering UE's need < size / 2 shrink. Paused under relief / load drain.
+        // pool bucket (8/16/32/64/96 MiB) or triggering UE's need < size / 2 shrink. Paused under relief / load drain.
         if (desc && g_mode.load(std::memory_order_relaxed) == 1 && !LoadPeakDrainNow() && !GpuPoolSpareUploadThrottled()) {
             const uint32_t to = RtSceneInstanceUploadStepSize(need, desc->stride);
             if (to > need) {
@@ -147,13 +160,14 @@ void** CreateHook(void* rhi, void** out, uint8_t* cmdList, const BufferDesc* des
                 s_uploadStepped.fetch_add(1, std::memory_order_relaxed);
             }
         }
+        if (need >= (1u << 20)) GpuPoolSpareNoteRtBurst();
     }
     const uint64_t t0 = util::NowUs();
     void** const r = create(rhi, out, cmdList, use, access, createInfo);
     const uint64_t us = util::NowUs() - t0;
     const uint32_t size = use ? use->size : 0;
     if constexpr (N == kScene) {
-        if (use != desc) Log("[rtscene] SceneBuffer grown to this session's peak: %.1f MiB (needed %.1f MiB)", size / 1048576.0, need / 1048576.0);
+        if (use != desc) Log("[rtscene] SceneBuffer grown ahead: %.1f MiB (needed %.1f MiB)", size / 1048576.0, need / 1048576.0);
     } else if constexpr (N == kInstanceUpload) {
         if (g_mode.load(std::memory_order_relaxed) == 1 && size >= (1u << 20)) GpuPoolSpareHintUpload(size);
     }
@@ -224,20 +238,41 @@ uint32_t RtSceneGrowSize(uint32_t need, uint32_t last, uint32_t peak, int loadin
     return static_cast<uint32_t>(peak < cap ? peak : cap);
 }
 
-// Coarse, power-of-two-bucket-respecting stepped capacity for FRayTracingScene::InstanceUploadBuffer.
+// Budget-gated geometric growth for FRayTracingScene::SceneBuffer in play: collapses 16 MiB linear stepping
+// (e.g. 15-22 RenderThread stalls during open-world streaming) to +25% 16 MiB-aligned rungs when ample VRAM headroom
+// is available. Keeps small buffers (< 64 MiB), first creations (last == 0), and tight-VRAM GPUs at exact stock sizes.
+uint32_t RtScenePlayGrowSize(uint32_t need, uint32_t last, bool headroomOk)
+{
+    constexpr uint32_t kStepAlign = 16u << 20;
+    constexpr uint32_t kMinNeed = 64u << 20;
+    constexpr uint64_t kMaxCap = 1024ull << 20;
+    if (!headroomOk || last == 0 || need <= last || need < kMinNeed || (need & (kStepAlign - 1)) != 0) return need;
+    const uint64_t extra = (need / 4) > kStepAlign ? (need / 4) : kStepAlign;
+    uint64_t target = (static_cast<uint64_t>(need) + extra + (kStepAlign - 1)) & ~static_cast<uint64_t>(kStepAlign - 1);
+    const uint64_t twice = static_cast<uint64_t>(need) * 2u;
+    if (target > twice) target = twice;
+    if (target > kMaxCap) target = kMaxCap;
+    return target > need ? static_cast<uint32_t>(target) : need;
+}
+
+// Coarse, pool-bucket-respecting stepped capacity for FRayTracingScene::InstanceUploadBuffer.
 // Guarantees: out >= need, out % stride == 0 (preserving 8192*stride quantum when present), out <= 2 * need (no shrink bounce),
-// and PoolBucket(out) == PoolBucket(need) in BigBlockAllocator (8/16/32/64 MiB) so LockBuffer never jumps a pool tier early.
+// and PoolBucket(out) == PoolBucket(need) in BigBlockAllocator (8/16/32/64 MiB, plus 96 MiB when raised on 16 GB+ GPUs).
 uint32_t RtSceneInstanceUploadStepSize(uint32_t need, uint32_t stride)
 {
     constexpr uint32_t kMinStepNeed = 1u << 20;  // below 1 MiB (menu / tiny interior): keep exact need
-    constexpr uint32_t kMaxBucket = 64u << 20;   // BigBlockAllocator MaxAllocationSize (above 64 MiB is standalone committed)
-    if (!need || !stride || need < kMinStepNeed || need > kMaxBucket || (need % stride) != 0) return need;
+    const uint32_t maxBucket = GpuPoolSpareUploadMaxAlloc();
+    if (!need || !stride || need < kMinStepNeed || need > maxBucket || (need % stride) != 0) return need;
     uint32_t bucket = 8u << 20;
-    while (bucket < need && bucket < kMaxBucket) bucket <<= 1;
+    while (bucket < need && bucket < maxBucket) {
+        const uint64_t doubled = static_cast<uint64_t>(bucket) * 2u;
+        bucket = doubled < maxBucket ? static_cast<uint32_t>(doubled) : maxBucket;
+    }
     const uint64_t q64 = 8192ull * stride;
     const uint32_t unit = (q64 <= need && (need % static_cast<uint32_t>(q64)) == 0) ? static_cast<uint32_t>(q64) : stride;
     static constexpr uint32_t kRungsKiB[] = {1536, 2048, 3072, 4096, 6144, 8192, 10240, 12288, 16384,
-                                             20480, 24576, 28672, 32768, 40960, 49152, 57344, 65536};
+                                             20480, 24576, 28672, 32768, 40960, 49152, 57344, 65536,
+                                             73728, 81920, 90112, 98304};
     const uint64_t twice = static_cast<uint64_t>(need) * 2u;
     const uint64_t maxAllowed = twice < bucket ? twice : bucket;
     for (uint32_t kib : kRungsKiB) {

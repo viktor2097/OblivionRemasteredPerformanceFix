@@ -170,6 +170,21 @@ struct TileMeta {
     uint32_t dstSideOff[4] = {}, dstSideCnt[4] = {};  // exact edges on side, sorted by (polyIdx, edgeIdx)
 };
 
+// Lightweight detach-only portal-polygon index: scans ONLY dtPoly headers (ZERO verts reads, ZERO double math,
+// ZERO 80-byte PortalEdge copies) so RemoveTile -> UnconnectHook never triggers full BuildTileMeta on cache misses.
+struct UnconnectMeta {
+    uint32_t gen = 0;
+    uint32_t salt = 0;
+    const void* header = nullptr;
+    uint16_t polyCount = 0;
+    uint8_t dirs = 0;
+    uint8_t unsafe = 0;
+    uint8_t bigDir = 0;
+    uint8_t pad = 0;
+    uint32_t allOff = 0, allCnt = 0;
+    uint32_t sideOff[4] = {}, sideCnt[4] = {};
+};
+
 // Zero-alloc per-thread flat cache: reused across chunks without freeing memory!
 struct TileCache {
     uint32_t gen = 1;
@@ -179,15 +194,22 @@ struct TileCache {
     std::unordered_map<const uint8_t*, TileMeta> fallback;  // only when nav == nullptr (selftest skip)
     std::vector<PortalEdge> tmpSide[4]; // scratch reused while building one tile
     std::vector<PortalEdge> tmpDst[4];
+    std::vector<UnconnectMeta> uSlots;  // direct-indexed lightweight detach metadata
+    std::vector<uint16_t> uPolys;       // flat pool of deduplicated portal polygon indices
+    std::unordered_map<const uint8_t*, UnconnectMeta> uFallback;
+    std::vector<uint16_t> uTmpSide[4];
 
     void ResetScope()
     {
         if (++gen == 0) {
             gen = 1;
             for (auto& s : slots) s.gen = 0;
+            for (auto& u : uSlots) u.gen = 0;
         }
         edges.clear();
         if (!fallback.empty()) fallback.clear();
+        uPolys.clear();
+        if (!uFallback.empty()) uFallback.clear();
     }
 };
 
@@ -602,6 +624,88 @@ TileMeta GetMeta(const void* nav, const uint8_t* tile)
     return m;
 }
 
+void BuildUnconnectMeta(TileCache& c, UnconnectMeta& u, const uint8_t* tile, uint32_t salt, const uint8_t* header, uint16_t polyCount)
+{
+    u.gen = c.gen;
+    u.salt = salt;
+    u.header = header;
+    u.polyCount = polyCount;
+    u.dirs = 0;
+    u.unsafe = !header ? 1 : 0;
+    u.bigDir = 0;
+    u.allOff = u.allCnt = 0;
+    for (int k = 0; k < 4; ++k) {
+        u.sideOff[k] = u.sideCnt[k] = 0;
+        c.uTmpSide[k].clear();
+    }
+    if (!header) return;
+
+    const uint8_t* const polys = Ptr<uint8_t>(tile + 0x10);
+    const uint32_t allStart = static_cast<uint32_t>(c.uPolys.size());
+    for (unsigned i = 0; i < polyCount; ++i) {
+        const uint8_t* const poly = polys + i * kPolySize;
+        const unsigned nv = poly[0x1E];
+        if (nv > 6) {
+            u.unsafe = 1;
+            continue;
+        }
+        uint8_t sideMask = 0;
+        for (unsigned j = 0; j < nv; ++j) {
+            const uint16_t nei = U16(poly + 0x10 + 2 * j);
+            if (!(nei & 0x8000u)) continue;
+            const unsigned dir = nei & 0xFFu;
+            if (dir < 8) u.dirs |= static_cast<uint8_t>(1u << dir);
+            else u.bigDir = 1;
+            if ((dir & ~6u) == 0) sideMask |= static_cast<uint8_t>(1u << (dir >> 1));
+        }
+        if (sideMask) {
+            c.uPolys.push_back(static_cast<uint16_t>(i));
+            for (unsigned k = 0; k < 4; ++k)
+                if (sideMask & (1u << k)) c.uTmpSide[k].push_back(static_cast<uint16_t>(i));
+        }
+    }
+    u.allOff = allStart;
+    u.allCnt = static_cast<uint32_t>(c.uPolys.size()) - allStart;
+    for (int k = 0; k < 4; ++k) {
+        if (!c.uTmpSide[k].empty()) {
+            u.sideOff[k] = static_cast<uint32_t>(c.uPolys.size());
+            u.sideCnt[k] = static_cast<uint32_t>(c.uTmpSide[k].size());
+            c.uPolys.insert(c.uPolys.end(), c.uTmpSide[k].begin(), c.uTmpSide[k].end());
+        }
+    }
+}
+
+UnconnectMeta GetUnconnectMeta(const void* nav, const uint8_t* tile)
+{
+    TileCache& c = Cache();
+    const uint32_t salt = U32(tile);
+    const uint8_t* const header = Ptr<uint8_t>(tile + 8);
+    const uint16_t polyCount = header ? U16(header + 4) : 0;
+
+    if (nav) {
+        const uint8_t* const tilesBase = Ptr<uint8_t>(static_cast<const uint8_t*>(nav) + 0xE8);
+        if (tilesBase && tile >= tilesBase) {
+            const uint64_t diff = static_cast<uint64_t>(tile - tilesBase);
+            const uint64_t idx = diff / kTileSize;
+            if (idx * kTileSize == diff && idx < 262144u) {
+                if (c.lastTilesBase != tilesBase) {
+                    c.lastTilesBase = tilesBase;
+                    c.ResetScope();
+                }
+                if (idx >= c.uSlots.size()) c.uSlots.resize(static_cast<size_t>(idx) + 64);
+                UnconnectMeta& u = c.uSlots[static_cast<size_t>(idx)];
+                if (u.gen == c.gen && header && u.header == header && u.salt == salt && u.polyCount == polyCount) return u;
+                BuildUnconnectMeta(c, u, tile, salt, header, polyCount);
+                return u;
+            }
+        }
+    }
+    UnconnectMeta& u = c.uFallback[tile];
+    if (u.gen == c.gen && header && u.header == header && u.salt == salt && u.polyCount == polyCount) return u;
+    BuildUnconnectMeta(c, u, tile, salt, header, polyCount);
+    return u;
+}
+
 int SkipClassWithMeta(const TileMeta& ti, const TileMeta& gi, uint64_t side64)
 {
     if (ti.unsafe || gi.unsafe) return 0;
@@ -975,7 +1079,7 @@ void UnconnectHook(void* nav, uint8_t* tile, uint8_t* target)
         return;
     }
 
-    const TileMeta tm = GetMeta(nav, tile);
+    const UnconnectMeta tm = GetUnconnectMeta(nav, tile);
     if (tm.unsafe || tm.bigDir || (tm.dirs & 0xAAu) != 0) {
         s_unconnectFb.fetch_add(1, std::memory_order_relaxed);
         g_unconnect(nav, tile, target);
@@ -1009,25 +1113,22 @@ void UnconnectHook(void* nav, uint8_t* tile, uint8_t* target)
         // Diagonal neighbours have zero orthogonal portal links (only off-mesh connections possible)
         s_unconnectDiag.fetch_add(1, std::memory_order_relaxed);
     } else if (dx == 1 && dy == 0) {
-        portalOff = tm.srcSideOff[0]; portalCnt = tm.srcSideCnt[0];
+        portalOff = tm.sideOff[0]; portalCnt = tm.sideCnt[0];
     } else if (dx == 0 && dy == 1) {
-        portalOff = tm.srcSideOff[1]; portalCnt = tm.srcSideCnt[1];
+        portalOff = tm.sideOff[1]; portalCnt = tm.sideCnt[1];
     } else if (dx == -1 && dy == 0) {
-        portalOff = tm.srcSideOff[2]; portalCnt = tm.srcSideCnt[2];
+        portalOff = tm.sideOff[2]; portalCnt = tm.sideCnt[2];
     } else if (dx == 0 && dy == -1) {
-        portalOff = tm.srcSideOff[3]; portalCnt = tm.srcSideCnt[3];
+        portalOff = tm.sideOff[3]; portalCnt = tm.sideCnt[3];
     } else {
         // Stacked layer (dx == 0 && dy == 0) or non-adjacent: scan all portal polygons
-        portalOff = tm.srcAllOff; portalCnt = tm.srcAllCnt;
+        portalOff = tm.allOff; portalCnt = tm.allCnt;
     }
 
     if (portalCnt > 0) {
-        const auto& edges = Cache().edges;
-        uint32_t lastPoly = 0xFFFFFFFFu;
+        const auto& uPolys = Cache().uPolys;
         for (uint32_t eIdx = 0; eIdx < portalCnt; ++eIdx) {
-            const uint32_t pi = edges[portalOff + eIdx].polyIdx;
-            if (pi == lastPoly) continue;
-            lastPoly = pi;
+            const uint32_t pi = uPolys[portalOff + eIdx];
             if (!UnlinkPolyToTarget(tile, polys, links, dynLinksS, maxLinkCount, pi, targetId, polyBits, tileMask)) {
                 g_unconnect(nav, tile, target);
                 if (t_connectDepth == 0 && t_chunkDepth == 0) Cache().ResetScope();

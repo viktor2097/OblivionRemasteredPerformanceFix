@@ -11,6 +11,9 @@ static void BufferFloorRun(const GameModule& game)
     // Budgets in MiB as read at the start of a session: 16 GB here 15419; 12 GB about 11560; 8 GB about 7700
     auto c = BufferFloorChoose(15419, 5000, 1, 1);
     Check(c.on && c.instanceSlots == 1u << 22 && c.sceneBytes == 144 * M, "bufferfloor gate: 16 GB card: on, 192 MiB instances, 144 MiB SceneBuffer");
+    auto c24 = BufferFloorChoose(23000, 10000, 1, 0);
+    Check(c24.on && c24.instanceSlots == 1u << 23, "bufferfloor gate: 24+ GB card with >=4 GiB free: 384 MiB (8M) instance floor");
+    Check(BufferFloorChoose(23000, 20000, 1, 0).instanceSlots == 1u << 22, "bufferfloor gate: 24+ GB card with <4 GiB free stays at 192 MiB floor");
     Check(!BufferFloorChoose(11560, 3000, 1, 1).on, "bufferfloor gate: 12 GB card: off");
     Check(!BufferFloorChoose(7700, 1000, 1, 1).on, "bufferfloor gate: 8 GB card: off");
     Check(!BufferFloorChoose(13999, 1000, 1, 1).on && BufferFloorChoose(14000, 1000, 1, 1).on, "bufferfloor gate: the line is 14000 MiB");

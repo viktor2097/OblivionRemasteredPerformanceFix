@@ -52,13 +52,16 @@ namespace {
 
 constexpr uint32_t kNeedAtLeast = 1u << 21;  // slots the game asks for before the floor applies
 constexpr uint32_t kHoldFrom = 1u << 20;     // the need the floor holds down to (what GpuSceneKeepCapacity keeps at a capacity of 2^21)
-constexpr uint32_t kFloorSlots = 1u << 22;   // no saved log has more
-constexpr double kMinBudgetMB = 14000, kMinFreeMB = 1024;  // MiB
+constexpr uint32_t kFloorSlots = 1u << 22;      // 4M slots (192 MiB) on 16 GB-class GPUs
+constexpr uint32_t kFloorSlotsHigh = 1u << 23;  // 8M slots (384 MiB) on 24+ GB GPUs with >= 4 GiB free headroom
+constexpr double kMinBudgetMB = 14000, kMinFreeMB = 1024;          // MiB (16 GB-class gate)
+constexpr double kHighBudgetMB = 22000, kHighFreeMB = 4096;        // MiB (24+ GB gate)
 
 int g_instanceKey = 0, g_sceneKey = 0;
 bool g_installed = false;
 enum class State { Waiting, On, Off };
 State g_state = State::Waiting;  // decided once a session (render thread, under GpuSceneKeep's lock)
+uint32_t g_activeFloorSlots = kFloorSlots;
 double g_testBudget = -1, g_testUsed = 0;  // budget -1: the monitor's sample; 0: not known yet
 
 
@@ -87,7 +90,8 @@ BufferFloorChoice BufferFloorChoose(double budgetMB, double usedMB, int instance
     if (budgetMB - usedMB < kMinFreeMB) { c.why = "under 1024 MB free in the video memory budget"; return c; }
     c.on = true;
     c.why = "budget and free video memory are enough";
-    c.instanceSlots = instanceKey ? kFloorSlots : 0;
+    const bool highTier = (budgetMB >= kHighBudgetMB && (budgetMB - usedMB) >= kHighFreeMB);
+    c.instanceSlots = instanceKey ? (highTier ? kFloorSlotsHigh : kFloorSlots) : 0;
     if (sceneKey == 1) {
         c.sceneBytes = 144ull << 20;
     } else if (sceneKey > 1) {
@@ -104,7 +108,7 @@ uint32_t BufferFloorGrow(int kind, uint32_t use, uint32_t need)
     case State::Off:
         return use;
     case State::On:
-        return g_instanceKey && need >= kNeedAtLeast ? std::max(use, kFloorSlots) : use;
+        return g_instanceKey && need >= kNeedAtLeast ? std::max(use, g_activeFloorSlots) : use;
     case State::Waiting:
         break;
     }
@@ -114,6 +118,7 @@ uint32_t BufferFloorGrow(int kind, uint32_t use, uint32_t need)
     const bool known = Sample(&budget, &used);
     const BufferFloorChoice c = known ? BufferFloorChoose(budget, used, g_instanceKey, g_sceneKey) : BufferFloorChoice{};
     g_state = c.on ? State::On : State::Off;
+    g_activeFloorSlots = c.instanceSlots ? c.instanceSlots : kFloorSlots;
     Log("[bufferfloor] %s for this session: %s; budget %.0f MB, used %.0f MB; at a need of %u slots: instance floor %u slots, SceneBuffer floor %llu MiB", c.on ? "on" : "off",
         known ? c.why : "video memory not known yet", budget, used, need, c.instanceSlots, static_cast<unsigned long long>(c.sceneBytes >> 20));
     if (!c.on) return use;
@@ -124,7 +129,7 @@ bool BufferFloorHold(int kind, uint32_t need, uint32_t capacity)
 {
     // Down to the size stock's own hysteresis would keep at the threshold (a capacity of 2^21 keeps a need of 2^20): below that it shrinks as stock would, so a
     // need going up and down around the threshold makes no more re-creations than stock's, only each at the floor's size.
-    return kind == 0 && g_state == State::On && g_instanceKey && need >= kHoldFrom && capacity <= kFloorSlots;
+    return kind == 0 && g_state == State::On && g_instanceKey && need >= kHoldFrom && capacity <= g_activeFloorSlots;
 }
 
 
@@ -161,6 +166,7 @@ void BufferFloorTestKeys(int instanceKey, int sceneKey, double budgetMB, double 
     g_testUsed = usedMB;
     g_installed = instanceKey || sceneKey;
     g_state = State::Waiting;
+    g_activeFloorSlots = kFloorSlots;
 }
 
 void BufferFloorTestVram(double budgetMB, double usedMB)

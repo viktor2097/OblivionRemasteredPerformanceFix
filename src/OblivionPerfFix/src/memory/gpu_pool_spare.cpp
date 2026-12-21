@@ -113,7 +113,7 @@ constexpr uint32_t kBlkSize = 0x00, kBlkOffset = 0x08, kBlkBits = 0x0C, kBlkPrev
 constexpr uint32_t kHeapDefault = 1;  // D3D12_HEAP_TYPE_DEFAULT: video memory
 constexpr uint16_t kSpareIndex = 0x7FFF;  // our "not placed yet" index (the game's indices are Pools.Num() at most)
 constexpr int kMaxSpares = 64;
-constexpr int kMaxUpStream = 8;
+constexpr int kMaxUpStream = 16;
 constexpr int kMaxEndRetire = kMaxSpares + kMaxUpStream + 4;
 
 using CreateFn = void* (*)(void* allocator, uint16_t index, uint32_t minSize, uint32_t type);
@@ -411,17 +411,29 @@ std::atomic<uint64_t> g_upTakeAt{0}, g_upTakeMadeAt{0}, g_upTakeMadeUs{0}, g_upT
 std::atomic<uint64_t> g_upUnderAt{0}, g_upUnderUs{0}, g_upUnderSize{0}, g_upUnderWhy{0};
 std::atomic<uint64_t> s_upTaken{0}, s_upUnder{0}, s_upMade{0}, s_upBack{0}, s_upScreenMade{0};
 
-// ---- Streaming overflow UPLOAD pool spares (BigBlockAllocator: 16/32/64 MiB overflow pools) ----
+// ---- Streaming overflow UPLOAD pool spares (BigBlockAllocator: 16/32/64/96 MiB overflow pools) ----
 // Standard UE 5.3 D3D12 RHI FD3D12UploadHeapAllocator::BigBlockAllocator (DefaultPoolSize 8 MiB, MaxAllocationSize 64 MiB)
 // creates 16/32/64 MiB committed UPLOAD pools synchronously under its allocator CS on RenderThread whenever a streamed mesh,
-// texture upload, or FRayTracingScene::InstanceUploadBuffer exceeds 8 MiB, blocking in D3D12/dxgmms2.sys (~8-31 ms on NVIDIA,
-// ~35-40 ms on AMD SAM/ReBAR). Enabled ONLY when the embedded non-deleting destructor call site (exe+0x24EFA87 -> 0x2515230)
-// is verified and hooked so teardown quiescence covers 100% of FD3D12PoolAllocator destruction paths.
-// Bounded strictly to min(GpuPoolKeepMB / 2, 192 MiB), drops to 0 immediately on MemoryRelief / VramDemote / LoadPeakKeepsBack /
-// LoadPeakDrainNow(), and expires unused spares automatically after kUpStreamIdleTtlMs.
-constexpr uint32_t kUpStreamMaxPoolSize = 64u << 20;
-constexpr uint64_t kUpStreamCapMax = 192ull << 20;
+// texture upload, or FRayTracingScene::InstanceUploadBuffer exceeds 8 MiB, blocking in D3D12/dxgmms2.sys (~8-38 ms on NVIDIA,
+// ~35-40 ms on AMD SAM/ReBAR via VIDMM_CPU_HOST_APERTURE::MapRange on the single-threaded VidMmWorkerThreadProc).
+// Enabled ONLY when the embedded non-deleting destructor call site (exe+0x24EFA87 -> 0x2515230) is verified and hooked so
+// teardown quiescence covers 100% of FD3D12PoolAllocator destruction paths.
+// Quiet-window scheduling: in play, new Lock2 maps and non-relief evictions/destroys wait for a quiet window after RT scene
+// growth / upload pool activity and are paced apart so OPF-PoolAhead never contends with RenderThread's SceneBuffer residency
+// or CreatePlacedResource VA updates on VidMmWorkerThreadProc. Behind loading screens (when not draining), spares build at once
+// including session-peak pre-warm. On 16 GB+ GPUs with >= 2 GiB VRAM headroom, BigBlockAllocator's MaxAllocationSize is safely
+// raised from 64 -> 96 MiB so dense RT scenes (>2.39M instances) remain pooled instead of hitting every-frame standalone maps.
+constexpr uint32_t kUpStreamBaseMaxPoolSize = 64u << 20;
+constexpr uint32_t kUpStreamRaisedMaxPoolSize = 96u << 20;
+constexpr uint64_t kUpStreamCapMaxBase = 192ull << 20;
+constexpr uint64_t kUpStreamCapMaxHigh = 320ull << 20;
+constexpr uint64_t kUpStreamCapMaxUltra = 480ull << 20;
 constexpr uint64_t kUpStreamIdleTtlMs = 180000;  // 3 minutes idle TTL
+constexpr uint32_t kUpStreamDefaultQuietMs = 1000;
+constexpr uint32_t kUpStreamDefaultPaceMs = 350;
+constexpr uint64_t kUpStreamHighVramMinBudget = 14000ull << 20;  // 16 GB+ class GPU
+constexpr uint64_t kUpStreamHighVramMinFree = 2048ull << 20;     // >= 2 GiB free VRAM -> 320 MiB ladder
+constexpr uint64_t kUpStreamUltraVramMinFree = 4096ull << 20;    // >= 4 GiB free VRAM -> 480 MiB 4-frame-in-flight ladder
 
 struct UpStreamSpare {
     void* alloc;
@@ -441,9 +453,39 @@ std::atomic<bool> g_upStreamOn{false};           // GpuPoolSpareUploadStream (li
 std::atomic<bool> g_upStreamRelief{false};       // MemoryRelief / VramDemote / LoadPeakKeepsBack -> cap 0, drain immediately
 std::atomic<uint64_t> g_upStreamCap{0};          // bytes streaming upload spares may hold now
 std::atomic<uint64_t> g_upStreamBytes{0};        // bytes held or pending/making (excluding cancelled slots)
+std::atomic<uint64_t> g_upStreamBurstAt{0};      // QPC of last RT scene create or upload overflow pool call
+std::atomic<uint64_t> g_upStreamLastOpAt{0};     // QPC of last OPF-PoolAhead upload spare create/destroy completion
+std::atomic<uint32_t> g_upStreamQuietMs{kUpStreamDefaultQuietMs};
+std::atomic<uint32_t> g_upStreamPaceMs{kUpStreamDefaultPaceMs};
+std::atomic<uint32_t> g_upStreamMaxAlloc{kUpStreamBaseMaxPoolSize};
+std::atomic<uint32_t> g_upStreamPeakBucket{0};
+std::atomic<bool> g_upStreamHighVram{false};
+std::atomic<bool> g_upStreamRaisedMax{false};
+bool g_upStreamRaisedLogged = false;
 std::atomic<uint64_t> s_upStreamTaken{0}, s_upStreamMade{0}, s_upStreamMadeUs{0}, s_upStreamMadeMaxUs{0};
 std::atomic<uint64_t> s_upStreamUnder{0}, s_upStreamUnderUs{0}, s_upStreamUnderMaxUs{0};
 std::atomic<uint64_t> s_upStreamBack{0}, s_upStreamHints{0}, s_upStreamNoRoom{0};
+std::atomic<uint64_t> s_upStreamBktTaken[4]{}, s_upStreamBktUnder[4]{};  // 0:16M, 1:32M, 2:64M, 3:96M
+#ifdef OPF_SELFTEST
+int g_testUpStreamLoading = -100;  // -100 = real LoadingScreenNow(); else override (0/1/-1)
+int g_testUpStreamHighVram = -1;   // -1 = real LatestGameVram(); 0 = base(192); 1 = high(320); 2 = ultra(480)
+#endif
+
+inline int UpStreamBucketIdx(uint32_t size)
+{
+    if (size <= (16u << 20)) return 0;
+    if (size <= (32u << 20)) return 1;
+    if (size <= (64u << 20)) return 2;
+    return 3;
+}
+
+inline int UpStreamLoadingNow()
+{
+#ifdef OPF_SELFTEST
+    if (g_testUpStreamLoading != -100) return g_testUpStreamLoading;
+#endif
+    return LoadingScreenNow();
+}
 
 bool UpStreamEnabled()
 {
@@ -454,10 +496,28 @@ bool UpStreamEnabled()
 
 int UpStreamTargetDepth(uint32_t want, uint64_t cap)
 {
-    if (want == 0 || want > kUpStreamMaxPoolSize || cap < want) return 0;
-    if (want <= (16u << 20)) return cap >= (96ull << 20) ? 2 : 1;
-    if (want <= (32u << 20)) return cap >= (80ull << 20) ? 2 : 1;
-    return cap >= (192ull << 20) ? 2 : 1;  // 64 MiB: depth 2 when 192 MiB cap fits 2x64 + 1x32/2x32 (double-buffered dense-RT upload bursts)
+    if (want == 0 || want > kUpStreamRaisedMaxPoolSize || cap < want) return 0;
+    if (want <= (16u << 20)) return cap >= (448ull << 20) ? 6 : (cap >= (96ull << 20) ? 2 : 1);
+    if (want <= (32u << 20)) return cap >= (448ull << 20) ? 4 : (cap >= (256ull << 20) ? 3 : (cap >= (80ull << 20) ? 2 : 1));
+    if (want <= (64u << 20)) return cap >= (448ull << 20) ? 4 : (cap >= (256ull << 20) ? 3 : (cap >= (192ull << 20) ? 2 : 1));
+    return cap >= (256ull << 20) ? 2 : 1;  // 96 MiB raised bucket: depth 2 at 320+ MiB cap
+}
+
+// Target depth when refilling on-the-fly during active play vs behind a loading screen:
+// A 64-96 MiB Lock2 map blocks Windows' single-threaded VidMmWorkerThreadProc for 30-55 ms (>2 real frames), causing a
+// guaranteed GPU stall if run during active play. When loading-screen pre-warm is active (cap >= 320 MiB), the 3-4 frame
+// in-flight ring of 64 MiB pools is pre-warmed behind loading screens (0 ms in play) and retained by UploadMemoryKeep for
+// the session, so active play never speculatively triggers >=64 MiB Lock2 maps (loading screens replenish them for free).
+// Smaller 16/32 MiB buckets refill to at most depth 1 during quiet play windows.
+int UpStreamPlayRefillDepth(uint32_t want, uint64_t cap)
+{
+    const int full = UpStreamTargetDepth(want, cap);
+    if (full <= 0) return 0;
+    if (UpStreamLoadingNow() != 1 && g_upStreamQuietMs.load(std::memory_order_relaxed) > 0 && cap >= kUpStreamCapMaxHigh) {
+        if (want >= (64u << 20)) return 0;
+        return 1;
+    }
+    return full;
 }
 
 // Under g_lock: count active (pending/making/ready, non-cancelled) spares of (alloc, type, size).
@@ -502,7 +562,7 @@ bool UpStreamQueueLocked(void* alloc, uint32_t type, uint32_t size, int targetDe
 {
     if (g_ending.load(std::memory_order_acquire) || g_upStreamRelief.load(std::memory_order_relaxed) || LoadPeakDrainNow())
         return false;
-    if (!alloc || !size || size > kUpStreamMaxPoolSize || targetDepth <= 0) return false;
+    if (!alloc || !size || size > kUpStreamRaisedMaxPoolSize || targetDepth <= 0) return false;
     const uint64_t now = Now();
     // Refresh timestamp of existing spares of this bucket so active buckets stay warm against TTL and LRU.
     for (UpStreamSpare& s : g_upStream)
@@ -585,16 +645,29 @@ void* UpHook(void* self, uint16_t index, uint32_t minSize, uint32_t type, bool o
     const bool upOn = on && g_upOn.load(std::memory_order_relaxed);
     const bool streamOn = on && g_upStreamOn.load(std::memory_order_relaxed) && NonDeletingDtorCovered();
     const uint32_t defSize = F<uint32_t>(self, kDefaultPoolSize);
-    const uint32_t maxAlloc = F<uint32_t>(self, kMaxAllocSize);
+    uint32_t maxAlloc = F<uint32_t>(self, kMaxAllocSize);
+    // On 16 GB+ GPUs with >= 2 GiB VRAM headroom, safely raise the stock 64 MiB BigBlockAllocator ceiling to 96 MiB
+    // so dense RT scenes (>2.39M instances, >64 MiB InstanceUploadBuffer) remain pooled instead of standalone-mapping every frame.
+    if (streamOn && !g_upStreamRelief.load(std::memory_order_relaxed) && !LoadPeakDrainNow() &&
+        g_upStreamHighVram.load(std::memory_order_relaxed) && defSize == (8u << 20) &&
+        F<uint64_t>(self, kMaxAllocSize) == static_cast<uint64_t>(kUpStreamBaseMaxPoolSize)) {
+        F<uint64_t>(self, kMaxAllocSize) = kUpStreamRaisedMaxPoolSize;
+        maxAlloc = kUpStreamRaisedMaxPoolSize;
+        g_upStreamMaxAlloc.store(kUpStreamRaisedMaxPoolSize, std::memory_order_release);
+        g_upStreamRaisedMax.store(true, std::memory_order_relaxed);
+    }
     const uint32_t want = PoolSizeFor(self, minSize);
+    if (streamOn) g_upStreamBurstAt.store(Now(), std::memory_order_relaxed);
     void* pool = nullptr;
     bool fromMenuSpare = false;
     bool fromStreamSpare = false;
     uint64_t madeAt = 0, madeUs = 0, why = upOn ? 1 : on ? 4 : 5;
     AcquireSRWLockExclusive(&g_lock);
     UpLearn(self, type, minSize);
-    if (streamOn && want > defSize && maxAlloc > defSize && want <= kUpStreamMaxPoolSize)
+    if (streamOn && want > defSize && maxAlloc > defSize && want <= kUpStreamRaisedMaxPoolSize) {
         g_upStreamLearned = {self, type, defSize, maxAlloc};
+        util::AtomicMax(g_upStreamPeakBucket, want);
+    }
     if (upOn && g_up.state == kReady) {
         if (g_up.alloc == self && g_up.type == type && g_up.size == want) {
             pool = g_up.pool;
@@ -635,13 +708,14 @@ void* UpHook(void* self, uint16_t index, uint32_t minSize, uint32_t type, bool o
         UpHave(self, want);
         if (streamOn && !g_broken.load(std::memory_order_relaxed) && !g_ending.load(std::memory_order_acquire) &&
             !g_upStreamRelief.load(std::memory_order_relaxed) && want > defSize && want <= maxAlloc &&
-            want <= kUpStreamMaxPoolSize) {
+            want <= kUpStreamRaisedMaxPoolSize) {
             const uint64_t cap = g_upStreamCap.load(std::memory_order_relaxed);
-            UpStreamQueueLocked(self, type, want, UpStreamTargetDepth(want, cap), true, &wake);
-            // Proactive ladder: seeing a 16 MiB upload surge warms 1x 32 MiB so even the first 32 MiB surge is 0 ms.
-            if (want == (16u << 20) && (32u << 20) <= maxAlloc && cap >= (64ull << 20) &&
-                UpStreamCountLocked(self, type, 32u << 20) == 0) {
-                UpStreamQueueLocked(self, type, 32u << 20, 1, false, &wake);
+            UpStreamQueueLocked(self, type, want, UpStreamPlayRefillDepth(want, cap), true, &wake);
+            // Proactive ladder: seeing a 16 MiB upload surge warms 32 MiB ahead so even the first 32 MiB surge is 0 ms.
+            if (want == (16u << 20) && (32u << 20) <= maxAlloc && cap >= (64ull << 20)) {
+                const int d32 = cap >= (256ull << 20) ? UpStreamPlayRefillDepth(32u << 20, cap) : 1;
+                if (UpStreamCountLocked(self, type, 32u << 20) < d32)
+                    UpStreamQueueLocked(self, type, 32u << 20, d32, false, &wake);
             }
         }
         ReleaseSRWLockExclusive(&g_lock);
@@ -654,6 +728,7 @@ void* UpHook(void* self, uint16_t index, uint32_t minSize, uint32_t type, bool o
             wake = true;
         } else if (fromStreamSpare) {
             s_upStreamTaken.fetch_add(1, std::memory_order_relaxed);
+            s_upStreamBktTaken[UpStreamBucketIdx(want)].fetch_add(1, std::memory_order_relaxed);
         }
         if (wake) UpWake();
         return pool;
@@ -662,22 +737,25 @@ void* UpHook(void* self, uint16_t index, uint32_t minSize, uint32_t type, bool o
     pool = Orig()(self, index, minSize, type);
     const uint64_t t1 = Now();
     const uint64_t us = Us(t1 - t0);
+    if (streamOn) g_upStreamBurstAt.store(t1, std::memory_order_relaxed);
     AcquireSRWLockExclusive(&g_lock);
     if (pool) UpHave(self, want);
     if (streamOn && !g_broken.load(std::memory_order_relaxed) && !g_ending.load(std::memory_order_acquire) &&
         !g_upStreamRelief.load(std::memory_order_relaxed) && want > defSize && want <= maxAlloc &&
-        want <= kUpStreamMaxPoolSize) {
+        want <= kUpStreamRaisedMaxPoolSize) {
         const uint64_t cap = g_upStreamCap.load(std::memory_order_relaxed);
-        UpStreamQueueLocked(self, type, want, UpStreamTargetDepth(want, cap), true, &wake);
-        if (want == (16u << 20) && (32u << 20) <= maxAlloc && cap >= (64ull << 20) &&
-            UpStreamCountLocked(self, type, 32u << 20) == 0) {
-            UpStreamQueueLocked(self, type, 32u << 20, 1, false, &wake);
+        UpStreamQueueLocked(self, type, want, UpStreamPlayRefillDepth(want, cap), true, &wake);
+        if (want == (16u << 20) && (32u << 20) <= maxAlloc && cap >= (64ull << 20)) {
+            const int d32 = cap >= (256ull << 20) ? UpStreamPlayRefillDepth(32u << 20, cap) : 1;
+            if (UpStreamCountLocked(self, type, 32u << 20) < d32)
+                UpStreamQueueLocked(self, type, 32u << 20, d32, false, &wake);
         }
     }
     ReleaseSRWLockExclusive(&g_lock);
     s_upUnder.fetch_add(1, std::memory_order_relaxed);
     if (streamOn) {
         s_upStreamUnder.fetch_add(1, std::memory_order_relaxed);
+        s_upStreamBktUnder[UpStreamBucketIdx(want)].fetch_add(1, std::memory_order_relaxed);
         s_upStreamUnderUs.fetch_add(us, std::memory_order_relaxed);
         util::AtomicMax(s_upStreamUnderMaxUs, us);
     }
@@ -876,9 +954,16 @@ bool UpWork(DWORD* retryMs)
 }
 
 // Our thread: retire cancelled / over-cap / relief / idle-expired streaming overflow UPLOAD spares first,
-// then make one pending spare outside every allocator lock. True: did something (call again).
+// then make one pending spare outside every allocator lock. In play, non-emergency Lock2 maps and destroys wait
+// for a quiet window after RT scene / upload burst activity and are paced apart so OPF-PoolAhead never contends
+// with RenderThread on the single-threaded VidMmWorkerThreadProc. Behind loading screens, spares build at once
+// including session-peak pre-warm. True: did something (call again).
 bool UpStreamWork(DWORD* retryMs)
 {
+    if (g_upStreamRaisedMax.load(std::memory_order_relaxed) && !g_upStreamRaisedLogged) {
+        g_upStreamRaisedLogged = true;
+        Log("[poolspare] upload stream: raised BigBlockAllocator MaxAllocationSize 64 -> 96 MiB (16 GB+ VRAM headroom)");
+    }
     void* toDestroy = nullptr;
     void* alloc = nullptr;
     uint32_t type = 0, minSize = 0, size = 0;
@@ -892,26 +977,70 @@ bool UpStreamWork(DWORD* retryMs)
                        g_upStreamOn.load(std::memory_order_relaxed) && NonDeletingDtorCovered() &&
                        !g_upStreamRelief.load(std::memory_order_relaxed);
     const bool drain = LoadPeakDrainNow();
-    const uint64_t effCap = (effOn && !drain) ? g_upStreamCap.load(std::memory_order_relaxed) : 0;
+    const bool emergency = !effOn || drain;
+    const uint64_t effCap = emergency ? 0 : g_upStreamCap.load(std::memory_order_relaxed);
     const uint64_t now = Now();
     const uint64_t ttlTicks = MsToTicks(kUpStreamIdleTtlMs);
+    const bool inLoad = (UpStreamLoadingNow() == 1);
 
-    // Pass 1: drop cancelled/disabled/draining pending slots, destroy cancelled or idle-expired ready slots.
-    for (int i = 0; i < kMaxUpStream && !toDestroy; ++i) {
-        UpStreamSpare& s = g_upStream[i];
-        if (s.state == kPending && (s.cancel || !effOn || drain)) {
-            if (!s.cancel) g_upStreamBytes.fetch_sub(s.size, std::memory_order_relaxed);
-            s = {};
-        } else if (s.state == kReady && s.cancel) {
-            toDestroy = s.pool;
-            s = {};
-        } else if (s.state == kReady && (!effOn || drain || (ttlTicks > 0 && now >= s.touched + ttlTicks))) {
-            g_upStreamBytes.fetch_sub(s.size, std::memory_order_relaxed);
-            toDestroy = s.pool;
-            s = {};
+    // Compute remaining quiet/pace delay in play (0 behind a loading screen or when quiet/pace elapsed).
+    uint64_t quietWaitMs = 0;
+    if (!inLoad) {
+        const uint32_t qMs = g_upStreamQuietMs.load(std::memory_order_relaxed);
+        if (qMs > 0) {
+            const uint64_t lastBurst = g_upStreamBurstAt.load(std::memory_order_relaxed);
+            if (lastBurst) {
+                const uint64_t until = lastBurst + MsToTicks(qMs);
+                if (now < until) {
+                    const uint64_t left = Us(until - now) / 1000 + 1;
+                    if (left > quietWaitMs) quietWaitMs = left;
+                }
+            }
+        }
+        const uint32_t pMs = g_upStreamPaceMs.load(std::memory_order_relaxed);
+        if (pMs > 0) {
+            const uint64_t lastOp = g_upStreamLastOpAt.load(std::memory_order_relaxed);
+            if (lastOp) {
+                const uint64_t until = lastOp + MsToTicks(pMs);
+                if (now < until) {
+                    const uint64_t left = Us(until - now) / 1000 + 1;
+                    if (left > quietWaitMs) quietWaitMs = left;
+                }
+            }
         }
     }
-    // Pass 2: enforce effCap (oldest touched first).
+    const bool quietOk = (quietWaitMs == 0);
+    bool needQuietRetry = false;
+
+    // Pass 1: drop cancelled/disabled/draining pending slots (no D3D work); destroy ready spares immediately on
+    // emergency (off / relief / load drain), or after quiet/pace for non-emergency cancelled/TTL expirations.
+    for (int i = 0; i < kMaxUpStream && !toDestroy; ++i) {
+        UpStreamSpare& s = g_upStream[i];
+        if (s.state == kPending && (s.cancel || emergency)) {
+            if (!s.cancel) g_upStreamBytes.fetch_sub(s.size, std::memory_order_relaxed);
+            s = {};
+        } else if (s.state == kReady && emergency) {
+            if (!s.cancel) g_upStreamBytes.fetch_sub(s.size, std::memory_order_relaxed);
+            toDestroy = s.pool;
+            s = {};
+        } else if (s.state == kReady && s.cancel) {
+            if (quietOk) {
+                toDestroy = s.pool;
+                s = {};
+            } else {
+                needQuietRetry = true;
+            }
+        } else if (s.state == kReady && ttlTicks > 0 && now >= s.touched + ttlTicks) {
+            if (quietOk) {
+                g_upStreamBytes.fetch_sub(s.size, std::memory_order_relaxed);
+                toDestroy = s.pool;
+                s = {};
+            } else {
+                needQuietRetry = true;
+            }
+        }
+    }
+    // Pass 2: enforce effCap (oldest touched first; ready destroys gated on quietOk unless emergency).
     while (!toDestroy && g_upStreamBytes.load(std::memory_order_relaxed) > effCap) {
         int old = -1;
         for (int i = 0; i < kMaxUpStream; ++i) {
@@ -920,9 +1049,43 @@ bool UpStreamWork(DWORD* retryMs)
                 old = i;
         }
         if (old < 0) break;  // only in-flight kMaking slots left; discarded when Orig() returns
+        if (g_upStream[old].state == kReady && !emergency && !quietOk) {
+            needQuietRetry = true;
+            break;
+        }
         g_upStreamBytes.fetch_sub(g_upStream[old].size, std::memory_order_relaxed);
         if (g_upStream[old].state == kReady) toDestroy = g_upStream[old].pool;
         g_upStream[old] = {};
+    }
+    // Pass 2.5: behind loading screens, pre-warm the full upload ladder (2x16 + 3x32 + 3x64 = 320 MiB on 16 GB+ GPUs,
+    // or session peak on smaller caps) strictly within remaining free cap (NEVER evicting existing spares, e.g. 96 MiB,
+    // so loading-screen pre-warm can never ping-pong with reactive buckets).
+    if (!toDestroy && !emergency && inLoad && g_upStreamLearned.alloc) {
+        void* const la = g_upStreamLearned.alloc;
+        const uint32_t lt = g_upStreamLearned.type;
+        const uint32_t defSz = g_upStreamLearned.defSize;
+        const uint32_t liveMax = F<uint32_t>(la, kMaxAllocSize);
+        auto queueNoEvict = [&](uint32_t sz, int target) {
+            while (UpStreamCountLocked(la, lt, sz) < target &&
+                   g_upStreamBytes.load(std::memory_order_relaxed) + sz <= effCap) {
+                int freeIdx = -1;
+                for (int i = 0; i < kMaxUpStream; ++i)
+                    if (g_upStream[i].state == kFree) { freeIdx = i; break; }
+                if (freeIdx < 0) break;
+                g_upStream[freeIdx] = {la, lt, sz, sz, nullptr, now, kPending, false};
+                g_upStreamBytes.fetch_add(sz, std::memory_order_relaxed);
+            }
+        };
+        if (effCap >= kUpStreamCapMaxHigh && defSz < (16u << 20) && liveMax >= (64u << 20)) {
+            queueNoEvict(16u << 20, UpStreamTargetDepth(16u << 20, effCap));
+            queueNoEvict(32u << 20, UpStreamTargetDepth(32u << 20, effCap));
+            queueNoEvict(64u << 20, UpStreamTargetDepth(64u << 20, effCap));
+        } else {
+            const uint32_t peak = g_upStreamPeakBucket.load(std::memory_order_relaxed);
+            if (peak > defSz && peak <= liveMax && peak <= kUpStreamRaisedMaxPoolSize) {
+                queueNoEvict(peak, UpStreamTargetDepth(peak, effCap));
+            }
+        }
     }
     // Schedule wake for idle TTL if any ready spare remains.
     if (!toDestroy && retryMs && ttlTicks > 0) {
@@ -934,25 +1097,36 @@ bool UpStreamWork(DWORD* retryMs)
             }
         }
     }
-    // Pass 3: pick one pending spare to make (only after all destroys/evictions so memory never overshoots cap).
-    if (!toDestroy && effOn && !drain) {
+    // Pass 3: pick the first pending spare (FIFO: active bucket before speculative next rung) when quietOk.
+    if (!toDestroy && !emergency) {
+        int pick = -1;
         for (int i = 0; i < kMaxUpStream; ++i) {
             if (g_upStream[i].state == kPending && !g_upStream[i].cancel) {
-                g_upStream[i].state = kMaking;
-                slot = i;
-                alloc = g_upStream[i].alloc;
-                type = g_upStream[i].type;
-                minSize = g_upStream[i].minSize;
-                size = g_upStream[i].size;
+                pick = i;
                 break;
             }
         }
+        if (pick >= 0) {
+            if (quietOk) {
+                g_upStream[pick].state = kMaking;
+                slot = pick;
+                alloc = g_upStream[pick].alloc;
+                type = g_upStream[pick].type;
+                minSize = g_upStream[pick].minSize;
+                size = g_upStream[pick].size;
+            } else {
+                needQuietRetry = true;
+            }
+        }
     }
+    if (needQuietRetry && retryMs && quietWaitMs > 0 && *retryMs > quietWaitMs)
+        *retryMs = static_cast<DWORD>(quietWaitMs);
     if (toDestroy || slot >= 0) ++g_inFlightCount;  // QuiesceAndDrainAtEnd waits unconditionally until g_inFlightCount == 0
     ReleaseSRWLockExclusive(&g_lock);
 
     if (toDestroy) {
         DestroyPool(toDestroy);
+        g_upStreamLastOpAt.store(Now(), std::memory_order_relaxed);
         s_upStreamBack.fetch_add(1, std::memory_order_relaxed);
         AcquireSRWLockExclusive(&g_lock);
         if (g_inFlightCount > 0) --g_inFlightCount;
@@ -965,7 +1139,9 @@ bool UpStreamWork(DWORD* retryMs)
 
     const uint64_t t0 = Now();
     void* const pool = Orig()(alloc, kSpareIndex, minSize, type);
-    const uint64_t us = Us(Now() - t0);
+    const uint64_t doneAt = Now();
+    const uint64_t us = Us(doneAt - t0);
+    g_upStreamLastOpAt.store(doneAt, std::memory_order_relaxed);
     const bool fresh = pool && Untouched(pool, size, type);
     bool keep = false;
     bool destroyNow = false;
@@ -1007,6 +1183,7 @@ bool UpStreamWork(DWORD* retryMs)
         g_broken.store(true, std::memory_order_relaxed);
     } else if (destroyNow) {
         DestroyPool(pool);
+        g_upStreamLastOpAt.store(Now(), std::memory_order_relaxed);
         s_upStreamBack.fetch_add(1, std::memory_order_relaxed);
         AcquireSRWLockExclusive(&g_lock);
         if (g_inFlightCount > 0) --g_inFlightCount;
@@ -1669,7 +1846,8 @@ void GpuPoolSpareUploadScreenBegan()
 {
     g_upBehind.store(false, std::memory_order_relaxed);
     AcquireSRWLockShared(&g_lock);
-    const bool held = g_up.state != kFree && g_up.screen;
+    const bool held = (g_up.state != kFree && g_up.screen) ||
+                      (g_upStreamOn.load(std::memory_order_relaxed) && g_upStreamLearned.alloc != nullptr);
     ReleaseSRWLockShared(&g_lock);
     if (held) UpWake();
 }
@@ -1717,23 +1895,53 @@ void GpuPoolSpareTestUpMaking(bool making)
 void SetGpuPoolSpareUploadStream(bool on, int keepBudgetMB, bool relief)
 {
     static int logged = -1;
+    int vramTier = 0;  // 0: base (192 MiB); 1: 16 GB+ >=2 GiB free (320 MiB); 2: 16 GB+ >=4 GiB free (480 MiB)
+#ifdef OPF_SELFTEST
+    if (g_testUpStreamHighVram >= 0) {
+        vramTier = relief ? 0 : (g_testUpStreamHighVram >= 2 ? 2 : (g_testUpStreamHighVram >= 1 ? 1 : 0));
+    } else
+#endif
+    {
+        uint64_t used = 0, budget = 0;
+        if (!relief && LatestGameVram(&used, &budget) && budget >= kUpStreamHighVramMinBudget && budget > used) {
+            const uint64_t free = budget - used;
+            if (free >= kUpStreamUltraVramMinFree) vramTier = 2;
+            else if (free >= kUpStreamHighVramMinFree) vramTier = 1;
+        }
+    }
+    const bool highVram = (vramTier >= 1);
+    g_upStreamHighVram.store(highVram, std::memory_order_relaxed);
     const bool usable = on && NonDeletingDtorCovered() && !relief && keepBudgetMB > 0;
+    const uint64_t capMax = (vramTier >= 2) ? kUpStreamCapMaxUltra : (vramTier >= 1 ? kUpStreamCapMaxHigh : kUpStreamCapMaxBase);
     uint64_t cap = usable ? (static_cast<uint64_t>(keepBudgetMB) << 20) / 2 : 0;
-    if (cap > kUpStreamCapMax) cap = kUpStreamCapMax;
+    if (usable && highVram && keepBudgetMB >= 384 && cap < capMax) cap = capMax;
+    if (cap > capMax) cap = capMax;
     const bool wasOn = g_upStreamOn.exchange(on);
     const bool wasRelief = g_upStreamRelief.exchange(relief);
     const uint64_t oldCap = g_upStreamCap.exchange(cap);
-    if ((wasOn && !on) || (relief && !wasRelief) || cap < oldCap) UpWake();
+    if ((wasOn && !on) || (relief && !wasRelief) || cap < oldCap || (cap > oldCap && UpStreamLoadingNow() == 1)) UpWake();
     if (g_installed && logged != static_cast<int>(on)) {
         logged = on ? 1 : 0;
-        Log("[poolspare] GpuPoolSpareUploadStream %d (streaming overflow UPLOAD spares up to %.0f MB, capped by GpuPoolKeepMB/2 and MemoryRelief%s)",
+        Log("[poolspare] GpuPoolSpareUploadStream %d (streaming overflow UPLOAD spares up to %.0f MB, quiet-scheduled in play%s)",
             logged, cap / 1048576.0, g_nonDeletingDtorHooked ? "" : "; embedded dtor not hooked: disabled");
     }
 }
 
+void GpuPoolSpareNoteRtBurst()
+{
+    if (g_upStreamOn.load(std::memory_order_relaxed))
+        g_upStreamBurstAt.store(Now(), std::memory_order_relaxed);
+}
+
+uint32_t GpuPoolSpareUploadMaxAlloc()
+{
+    return g_upStreamMaxAlloc.load(std::memory_order_acquire);
+}
+
 // Proactive upload-pool hint from FRayTracingScene::InstanceUploadBuffer stepped growth.
-// Pre-warms the matching overflow bucket (and the next rung up to 64 MiB once >= 75% of the current bucket)
-// ONLY when streaming upload spares and the non-deleting destructor hook are active and healthy.
+// Pre-warms the matching overflow bucket (and the next rung up to live MaxAllocationSize once >= 75% of the current
+// bucket) ONLY when streaming upload spares and the non-deleting destructor hook are active and healthy.
+// Guards raw `bytes` against live MaxAllocationSize BEFORE clamping so an oversize request never queues an unusable spare.
 void GpuPoolSpareHintUpload(uint32_t bytes)
 {
     if ((!g_installed && !g_testNoThread) || !bytes || !UpStreamEnabled() || g_upStreamRelief.load(std::memory_order_relaxed) ||
@@ -1746,24 +1954,32 @@ void GpuPoolSpareHintUpload(uint32_t bytes)
         void* const alloc = g_upStreamLearned.alloc;
         const uint32_t type = g_upStreamLearned.type;
         const uint32_t defSize = g_upStreamLearned.defSize;
-        const uint32_t maxAlloc = g_upStreamLearned.maxAlloc;
-        const uint32_t want = PoolSizeFor(defSize, maxAlloc, bytes);
-        const uint64_t cap = g_upStreamCap.load(std::memory_order_relaxed);
-        if (want > defSize && want <= kUpStreamMaxPoolSize && want <= maxAlloc) {
-            hinted = true;
-            UpStreamQueueLocked(alloc, type, want, UpStreamTargetDepth(want, cap), false, &wake);
-            const uint32_t nextRung = want * 2;
-            const uint64_t minCapForNext = (nextRung >= (64u << 20)) ? (128ull << 20) : (64ull << 20);
-            if (bytes >= (want / 4) * 3 && want <= (32u << 20) && nextRung <= maxAlloc && nextRung <= kUpStreamMaxPoolSize &&
-                cap >= minCapForNext) {
-                const int nextDepth = (nextRung >= (64u << 20)) ? UpStreamTargetDepth(nextRung, cap) : 1;
-                if (UpStreamCountLocked(alloc, type, nextRung) < nextDepth)
-                    UpStreamQueueLocked(alloc, type, nextRung, nextDepth, false, &wake);
+        const uint32_t liveMax = F<uint32_t>(alloc, kMaxAllocSize);
+        if (bytes <= liveMax && bytes <= kUpStreamRaisedMaxPoolSize) {
+            const uint32_t want = PoolSizeFor(defSize, liveMax, bytes);
+            const uint64_t cap = g_upStreamCap.load(std::memory_order_relaxed);
+            if (want > defSize && want <= kUpStreamRaisedMaxPoolSize && want <= liveMax) {
+                hinted = true;
+                util::AtomicMax(g_upStreamPeakBucket, want);
+                UpStreamQueueLocked(alloc, type, want, UpStreamPlayRefillDepth(want, cap), false, &wake);
+                const uint32_t nextRung = want * 2;
+                const uint64_t minCapForNext = (nextRung >= (64u << 20)) ? (128ull << 20) : (64ull << 20);
+                // Speculatively pre-warm next rung up to 64 MiB once >= 62.5% of current bucket (covers the 23.84 MiB
+                // quantum rung inside 32 MiB). Never speculatively pre-warm 96 MiB in play (~50 ms Lock2 for a rung
+                // rarely reached); 96 MiB is pooled reactively if a scene actually exceeds 64 MiB.
+                if (bytes >= (want / 8) * 5 && want <= (32u << 20) && nextRung > want && nextRung <= liveMax &&
+                    nextRung <= kUpStreamBaseMaxPoolSize && cap >= minCapForNext) {
+                    const int nextDepth = (nextRung >= (64u << 20) || cap >= (256ull << 20))
+                                              ? UpStreamPlayRefillDepth(nextRung, cap)
+                                              : 1;
+                    if (UpStreamCountLocked(alloc, type, nextRung) < nextDepth)
+                        UpStreamQueueLocked(alloc, type, nextRung, nextDepth, false, &wake);
+                }
+            } else if (want == defSize && bytes >= (defSize / 8) * 5 && (defSize * 2) <= liveMax && (defSize * 2) <= (32u << 20)) {
+                hinted = true;
+                if (UpStreamCountLocked(alloc, type, defSize * 2) == 0)
+                    UpStreamQueueLocked(alloc, type, defSize * 2, 1, false, &wake);
             }
-        } else if (want == defSize && bytes >= (defSize / 4) * 3 && (defSize * 2) <= maxAlloc && (defSize * 2) <= (32u << 20)) {
-            hinted = true;
-            if (UpStreamCountLocked(alloc, type, defSize * 2) == 0)
-                UpStreamQueueLocked(alloc, type, defSize * 2, 1, false, &wake);
         }
     }
     ReleaseSRWLockExclusive(&g_lock);
@@ -1808,17 +2024,26 @@ void LogGpuPoolSpareStats()
                    uUnderMax = s_upStreamUnderMaxUs.exchange(0), uBack = s_upStreamBack.exchange(0),
                    uHints = s_upStreamHints.exchange(0), uNoRoom = s_upStreamNoRoom.exchange(0);
     if (uTaken || uMade || uUnder || uBack || uNoRoom) {
+        uint64_t bt[4], bu[4];
+        for (int i = 0; i < 4; ++i) {
+            bt[i] = s_upStreamBktTaken[i].exchange(0);
+            bu[i] = s_upStreamBktUnder[i].exchange(0);
+        }
         int uReady = 0;
         AcquireSRWLockShared(&g_lock);
         for (const UpStreamSpare& s : g_upStream) uReady += s.state == kReady && !s.cancel;
         ReleaseSRWLockShared(&g_lock);
         Log("[poolspare] upload stream: %llu overflow pools taken from a spare (0 ms under lock); %llu made under lock, "
             "%.1f ms waited (longest %.1f); %llu spares made ahead, %.1f ms on our thread (longest %.1f); %d ready, %.0f MB (cap %.0f MB); "
-            "%llu given back; %llu hints; %llu without room",
+            "%llu given back; %llu hints; %llu without room (buckets taken/lock 16:%llu/%llu 32:%llu/%llu 64:%llu/%llu 96:%llu/%llu)",
             static_cast<unsigned long long>(uTaken), static_cast<unsigned long long>(uUnder), uUnderUs / 1000.0, uUnderMax / 1000.0,
             static_cast<unsigned long long>(uMade), uMadeUs / 1000.0, uMadeMax / 1000.0, uReady,
             g_upStreamBytes.load() / 1048576.0, g_upStreamCap.load() / 1048576.0,
-            static_cast<unsigned long long>(uBack), static_cast<unsigned long long>(uHints), static_cast<unsigned long long>(uNoRoom));
+            static_cast<unsigned long long>(uBack), static_cast<unsigned long long>(uHints), static_cast<unsigned long long>(uNoRoom),
+            static_cast<unsigned long long>(bt[0]), static_cast<unsigned long long>(bu[0]),
+            static_cast<unsigned long long>(bt[1]), static_cast<unsigned long long>(bu[1]),
+            static_cast<unsigned long long>(bt[2]), static_cast<unsigned long long>(bu[2]),
+            static_cast<unsigned long long>(bt[3]), static_cast<unsigned long long>(bu[3]));
     }
 }
 
@@ -1884,9 +2109,22 @@ void GpuPoolSpareTestSetup(void* orig, const void* vtbl, void* origDtor)
     g_upStreamRelief = false;
     g_upStreamCap = 0;
     g_upStreamBytes = 0;
+    g_upStreamBurstAt = 0;
+    g_upStreamLastOpAt = 0;
+    g_upStreamQuietMs = 0;
+    g_upStreamPaceMs = 0;
+    g_upStreamMaxAlloc = kUpStreamBaseMaxPoolSize;
+    g_upStreamPeakBucket = 0;
+    g_upStreamHighVram = false;
+    g_upStreamRaisedMax = false;
+    g_upStreamRaisedLogged = false;
+    g_testUpStreamLoading = -100;
+    g_testUpStreamHighVram = -1;
     s_upStreamTaken = 0; s_upStreamMade = 0; s_upStreamMadeUs = 0; s_upStreamMadeMaxUs = 0;
     s_upStreamUnder = 0; s_upStreamUnderUs = 0; s_upStreamUnderMaxUs = 0;
     s_upStreamBack = 0; s_upStreamHints = 0; s_upStreamNoRoom = 0;
+    for (auto& x : s_upStreamBktTaken) x = 0;
+    for (auto& x : s_upStreamBktUnder) x = 0;
     g_testOrigNonDelDtor = nullptr;
     g_testNonDeletingDtor = false;
     g_ending = false;
@@ -1922,6 +2160,24 @@ void GpuPoolSpareTestUploadStreamAge(uint64_t ms)
     for (UpStreamSpare& s : g_upStream)
         if (s.state != kFree) s.touched -= ticks;
     ReleaseSRWLockExclusive(&g_lock);
+}
+void GpuPoolSpareTestSetUploadQuiet(uint32_t quietMs, uint32_t paceMs)
+{
+    g_upStreamQuietMs.store(quietMs, std::memory_order_relaxed);
+    g_upStreamPaceMs.store(paceMs, std::memory_order_relaxed);
+}
+void GpuPoolSpareTestSetUploadEnv(int loadingNow, int highVram)
+{
+    g_testUpStreamLoading = loadingNow;
+    g_testUpStreamHighVram = highVram;
+}
+void GpuPoolSpareTestUploadAgeClocks(uint64_t ms)
+{
+    const uint64_t ticks = MsToTicks(ms);
+    if (const uint64_t b = g_upStreamBurstAt.load(std::memory_order_relaxed))
+        g_upStreamBurstAt.store(b > ticks ? b - ticks : 1, std::memory_order_relaxed);
+    if (const uint64_t o = g_upStreamLastOpAt.load(std::memory_order_relaxed))
+        g_upStreamLastOpAt.store(o > ticks ? o - ticks : 1, std::memory_order_relaxed);
 }
 int GpuPoolSpareTestUploadReady(const void* allocator, uint32_t size)
 {
@@ -1995,6 +2251,17 @@ void GpuPoolSpareTestEnd()
     g_testBusyFlag = false;
     ReleaseSRWLockExclusive(&g_lock);
     g_upStreamBytes = 0;
+    g_upStreamBurstAt = 0;
+    g_upStreamLastOpAt = 0;
+    g_upStreamQuietMs = kUpStreamDefaultQuietMs;
+    g_upStreamPaceMs = kUpStreamDefaultPaceMs;
+    g_upStreamMaxAlloc = kUpStreamBaseMaxPoolSize;
+    g_upStreamPeakBucket = 0;
+    g_upStreamHighVram = false;
+    g_upStreamRaisedMax = false;
+    g_upStreamRaisedLogged = false;
+    g_testUpStreamLoading = -100;
+    g_testUpStreamHighVram = -1;
     g_testOrig = nullptr;
     g_testOrigDtor = nullptr;
     g_testOrigNonDelDtor = nullptr;

@@ -21,6 +21,14 @@ inline void RtSceneSelfTest(const opf::GameModule& game)
     Check(RtSceneGrowSize(32 * MiB, 32 * MiB, 112 * MiB, 1) == 32 * MiB, "rtscene grow: a same-size re-creation (menu) stays at its size");
     Check(RtSceneGrowSize(64 * MiB, 16 * MiB, 0, 1) == 64 * MiB, "rtscene grow: no peak yet, the need");
     Check(RtSceneGrowSize(80 * MiB, 64 * MiB, 112 * MiB, 1) % (16 * MiB) == 0, "rtscene grow: the size stays on the game's 16 MiB granularity");
+    // Budget-gated geometric growth in play (RtScenePlayGrowSize)
+    Check(RtScenePlayGrowSize(208 * MiB, 192 * MiB, false) == 208 * MiB, "rtscene play-grow: tight VRAM stays on stock 16 MiB steps");
+    Check(RtScenePlayGrowSize(208 * MiB, 0, true) == 208 * MiB, "rtscene play-grow: initial creation (last==0) stays exact");
+    Check(RtScenePlayGrowSize(48 * MiB, 32 * MiB, true) == 48 * MiB, "rtscene play-grow: small <64 MiB stays exact");
+    Check(RtScenePlayGrowSize(208 * MiB, 192 * MiB, true) == 272 * MiB &&
+              RtScenePlayGrowSize(288 * MiB, 272 * MiB, true) == 368 * MiB &&
+              RtScenePlayGrowSize(384 * MiB, 368 * MiB, true) == 480 * MiB,
+          "rtscene play-grow: +25% 16 MiB-aligned geometric ladder collapses 208->448 MiB from 15 steps to 3");
     // LoadPeakKeepsBack's decision (MB): within the margin of the budget, only in a loading screen
     Check(LoadPeakKeepsDecide(true, 1, 9700, 11200, 12950, 2560), "loadkeeps: a loading screen after play near the budget: keeps back");
     Check(LoadPeakKeepsDecide(true, 1, 12100, 9900, 12950, 2560), "loadkeeps: the load itself climbs near the budget: keeps back");

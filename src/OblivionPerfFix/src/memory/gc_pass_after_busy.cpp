@@ -233,6 +233,10 @@ void PurgeSliceHook(bool bUseTimeLimit, double timeLimit)
     if (action == 2) s_purgeFloors.fetch_add(1, std::memory_order_relaxed);
     else if (action == 3) s_purgeTrims.fetch_add(1, std::memory_order_relaxed);
     else if (action == 4) s_purgeBoosts.fetch_add(1, std::memory_order_relaxed);
+    LocalMapDestroyEnterPurgeSlice();
+    struct PurgeLeaveGuard {
+        ~PurgeLeaveGuard() { LocalMapDestroyLeavePurgeSlice(); }
+    } lmGuard;
     g_origPurge(bUseTimeLimit, eff);
 }
 

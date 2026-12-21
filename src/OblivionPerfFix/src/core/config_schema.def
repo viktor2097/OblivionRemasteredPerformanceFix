@@ -399,6 +399,7 @@ OPF_CFG_INT(allocatorTrimWindowSeconds, L"Fixes", L"AllocatorTrimWindowSeconds",
 OPF_CFG_INT(allocatorTrimHeadroomMB, L"Fixes", L"AllocatorTrimHeadroomMB", 2048)
 OPF_CFG_BOOL(gpuPoolSpareAhead, L"Fixes", L"GpuPoolSpareAhead", true)
 OPF_CFG_BOOL(gpuPoolSpareUploadStream, L"Fixes", L"GpuPoolSpareUploadStream", true)
+OPF_CFG_BOOL(localMapDestroyBatch, L"Fixes", L"LocalMapDestroyBatch", true)
 OPF_CFG_BOOL(d3dShaderCacheNoCompress, L"Fixes", L"D3dShaderCacheNoCompress", true)
 OPF_CFG_BOOL(d3dShaderCacheAsyncFlush, L"Fixes", L"D3dShaderCacheAsyncFlush", true)
 OPF_CFG_BOOL(psoWaitNoSpin, L"Fixes", L"PsoWaitNoSpin", true)
