@@ -3682,6 +3682,7 @@ void MaxTickRateHook(void* engine)
     g_lastCapEndUs.store(t1, std::memory_order_relaxed);
     if (!OnGameThread()) return;
     RvtAndRtFastGameThreadTick();  // one-time zero-visual-loss engine defaults on GameThread
+    HlodGapFillGameThreadTick();   // HlodGapFill: async zero-stall HLOD0 gap injection (no-op unless installed and on)
     HdrMenuFrameEnd();   // HdrMenuRows / HudAspectRow / DlssRayReconstruction (no-op unless installed)
     HdrGammaFrameEnd();  // HdrGamma22 (no-op unless installed; writes only while on)
     StuckEffectLookFrameEnd();  // StuckEffectLookFix: leftover status-effect looks (no-op unless installed)

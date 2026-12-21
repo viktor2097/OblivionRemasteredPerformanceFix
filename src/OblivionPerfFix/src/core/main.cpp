@@ -162,9 +162,37 @@ int LumenPriorSpareMB(const Config& cfg)
 
 DWORD WINAPI MonitorThread(LPVOID)
 {
+    Config cfg = LoadConfig(g_iniPath.c_str());
+    bool haveIniStamp = false;
+    bool lastIniExisted = false;
+    uint64_t lastIniMtime = 0;
+    uint64_t lastIniSize = 0;
+    {
+        WIN32_FILE_ATTRIBUTE_DATA fad{};
+        if (GetFileAttributesExW(g_iniPath.c_str(), GetFileExInfoStandard, &fad)) {
+            lastIniExisted = true;
+            lastIniMtime = (static_cast<uint64_t>(fad.ftLastWriteTime.dwHighDateTime) << 32) | fad.ftLastWriteTime.dwLowDateTime;
+            lastIniSize = (static_cast<uint64_t>(fad.nFileSizeHigh) << 32) | fad.nFileSizeLow;
+        }
+        haveIniStamp = true;
+    }
+
     for (unsigned seconds = 1;; ++seconds) {
         Sleep(1000);
-        const Config cfg = LoadConfig(g_iniPath.c_str());
+        // Only re-read OblivionPerfFix.ini when its file stamp changes (or once every 10 s as safety fallback).
+        bool needReload = !haveIniStamp || (seconds % 10u) == 0u;
+        WIN32_FILE_ATTRIBUTE_DATA fad{};
+        const bool exists = GetFileAttributesExW(g_iniPath.c_str(), GetFileExInfoStandard, &fad) != 0;
+        const uint64_t mtime = exists ? ((static_cast<uint64_t>(fad.ftLastWriteTime.dwHighDateTime) << 32) | fad.ftLastWriteTime.dwLowDateTime) : 0;
+        const uint64_t fsize = exists ? ((static_cast<uint64_t>(fad.nFileSizeHigh) << 32) | fad.nFileSizeLow) : 0;
+        if (exists != lastIniExisted || mtime != lastIniMtime || fsize != lastIniSize) {
+            needReload = true;
+            lastIniExisted = exists;
+            lastIniMtime = mtime;
+            lastIniSize = fsize;
+            haveIniStamp = true;
+        }
+        if (needReload) cfg = LoadConfig(g_iniPath.c_str());
         SetHangReportSeconds(cfg.hangReportSeconds);  // HangReportSeconds: live
         CrashReportAlive();                           // the event ring's "alive" event every 10 s
         GpuMemoryRecordTick();                        // GPU / driver facts for the GPU crash report; GpuMemoryRecord's late route
@@ -270,6 +298,7 @@ DWORD WINAPI MonitorThread(LPVOID)
         SetD3dShaderCacheFast(cfg.d3dShaderCacheNoCompress, cfg.d3dShaderCacheAsyncFlush);
         D3dShaderCacheFastTick();
         SetPsoWaitNoSpin(cfg.psoWaitNoSpin);
+        SetHlodGapFill(cfg.hlodGapFill);
         PsoCompileThreadPoolTick(cfg.psoCompileThreadPool, cfg.psoCompileThreadPoolPriority);  // start-up only: later changes are only logged
         IndirectArgBufferPoolTick(cfg.indirectArgBufferPool);  // start-up only: later changes are only logged
         SetParallelFileReads(cfg.parallelFileReads);  // ParallelFileReads: live once installed at start-up
@@ -570,7 +599,7 @@ DWORD WINAPI MonitorThread(LPVOID)
                 {&LogChaosMaxPayloadSizeLive}, {&LogVtFileCacheSizeLive}, {&LogVtLockedIoPriorityStats}, {&LogVtGatherParallelStats},
                 {&LogIoCellFlushStats}, {&LogLegacyFaceGenSkipStats}, {&LogPhysicsPreDrainStats}, {&LogNavLayersFastStats},
                 {&LogPairingSyncFastStats}, {&LogTickQueuePrefetchStats}, {&LogChaosPushKeepStats}, {&LogPsoFirstBindWarmStats},
-                {&LogD3dShaderCacheFastStats}, {&LogPsoWaitNoSpinStats}, {&LogEngineThreadCachesStats}, {&LogControlRigInitFastStats},
+                {&LogD3dShaderCacheFastStats}, {&LogPsoWaitNoSpinStats}, {&LogHlodGapFillStats}, {&LogEngineThreadCachesStats}, {&LogControlRigInitFastStats},
                 {&LogStreamChurnStats}, {&LogAllocatorTrimStats}, {&LogNpcPacingStats}, {&LogClothRegisterStats},
                 {&LogEquipRefreshOneSpawnStats}, {&LogUnfreezeClothStats}, {&LogClothBuildDeferStats}, {&LogParallelStaticBodiesStats},
                 {&LogPipelinedSceneAddStats}, {&LogPipelinedBodyCreationStats}, {&LogBusyWaitStats}, {&LogDirtyTreeQuickInsertStats},
@@ -1870,6 +1899,9 @@ void Init(const char* loadedVia, bool proxyOk, LoadStage requested)
     // PsoWaitNoSpin: eliminates UE 5.3's tight QueryPerformanceCounter spin under per-PSO SRW lock in
     // FD3D12PipelineState::InternalGetPipelineState (with reserve-worker handoff on TaskGraph workers).
     OPF_INSTALL("PsoWaitNoSpin", InstallPsoWaitNoSpin(beforeGameCode, cfg.psoWaitNoSpin));
+    // HlodGapFill: automatically fills missing distant HLOD0 landmarks (768 m) and clean detail geometry (320 m)
+    // across all World Partition maps (L_Tamriel, L_SEWorld, modded WP maps) while keeping MainGrid at 128 m.
+    OPF_INSTALL("HlodGapFill", InstallHlodGapFill(beforeGameCode, cfg.hlodGapFill, g_iniPath.c_str()));
     // EngineThreadCaches: enable stock FMallocBinned2::SetupTLSCachesOnCurrentThread on
     // OblivionThread, FD3D12Thread (RHISubmissionThread + RHIInterruptThread), and all 14 UE 5.3 Reserve Workers.
     OPF_INSTALL("EngineThreadCaches", InstallEngineThreadCaches(beforeGameCode));
@@ -1975,6 +2007,7 @@ BOOL WINAPI DllMain(HMODULE module, DWORD reason, LPVOID reserved)
         // the game's normal end (ExitProcess, reserved != null: every other thread has ended): a crash record still pending
         // (CrashReport), then the log's last lines
         opf::ShutdownD3dShaderCacheFast(reserved != nullptr);
+        opf::ShutdownHlodGapFill(reserved != nullptr);
         opf::ShutdownPsoFirstBindWarm(reserved != nullptr);
         opf::ShutdownEngineThreadCaches(reserved != nullptr);
         opf::CrashReportProcessExit(reserved != nullptr);

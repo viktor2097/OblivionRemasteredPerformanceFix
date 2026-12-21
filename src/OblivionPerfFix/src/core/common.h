@@ -3337,6 +3337,13 @@ void ShutdownD3dShaderCacheFast(bool otherThreadsEnded);
 bool InstallPsoWaitNoSpin(bool beforeGameCode, bool enabled);
 void SetPsoWaitNoSpin(bool enabled);
 void LogPsoWaitNoSpinStats();
+
+// ---- streaming/hlod_gap_fill.cpp (HlodGapFill) ----
+bool InstallHlodGapFill(bool beforeGameCode, bool enabled, const wchar_t* iniPath);
+void SetHlodGapFill(bool enabled);
+void HlodGapFillGameThreadTick();
+void LogHlodGapFillStats();
+void ShutdownHlodGapFill(bool otherThreadsEnded);
 }  // namespace opf
 
 #ifdef OPF_SELFTEST
