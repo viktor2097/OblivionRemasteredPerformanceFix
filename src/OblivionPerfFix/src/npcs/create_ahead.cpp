@@ -510,8 +510,9 @@ void ReleaseAll(const char* why, std::atomic<uint64_t>* counter)
 
 // FActorSpawnParameters (UE 5.3): Name, Template, Owner, Instigator, OverrideLevel, OverrideParentComponent (0x00-0x2F);
 // collision handling 0x30, scale method 0x31, the flag bits 0x32 (remote owned, no fail, defer construction, allow during
-// construction script, force globally unique name), name mode 0x33, ObjectFlags 0x34; the pre-spawn TFunction 0x38
-// (UE 5.3 Function.h:663-666: Callable 0x38, Storage's heap allocation 0x40; both 0 = unbound). Returns 0 when equal to the
+// construction script, force globally unique name), name mode 0x33, ObjectFlags 0x34; 0x38-0x3F is 8 bytes of uninitialized
+// alignment padding before the 16-byte-aligned pre-spawn TFunction (Callable 0x40, Storage heap allocation 0x50; Callable == 0
+// means unbound, verified in UWorld::SpawnActor exe+0x332DF77 and copy ctor exe+0x471EFB0). Returns 0 when equal to the
 // template, else the first differing offset + 1.
 int ParamsDiffer(const uint8_t* tmpl, const uint8_t* p)
 {
@@ -522,7 +523,6 @@ int ParamsDiffer(const uint8_t* tmpl, const uint8_t* p)
     if ((p[0x32] & 0x1F) != (tmpl[0x32] & 0x1F)) return 0x33;
     if (p[0x33] != tmpl[0x33]) return 0x34;
     if (memcmp(p + 0x34, tmpl + 0x34, 4)) return 0x35;
-    if (*reinterpret_cast<const uint64_t*>(p + 0x38)) return 0x39;
     if (*reinterpret_cast<const uint64_t*>(p + 0x40)) return 0x41;
     return 0;
 }
@@ -532,8 +532,7 @@ bool ParamsUsable(const uint8_t* p)
 {
     for (int o = 0; o < 0x30; o += 8)
         if (*reinterpret_cast<const uint64_t*>(p + o)) return false;
-    return p[0x30] == 1 && (p[0x32] & 4) && *reinterpret_cast<const uint64_t*>(p + 0x38) == 0 &&
-           *reinterpret_cast<const uint64_t*>(p + 0x40) == 0;
+    return p[0x30] == 1 && (p[0x32] & 4) && *reinterpret_cast<const uint64_t*>(p + 0x40) == 0;
 }
 // The scale rule: the three requested components equal the build scale bit for bit, and scale * (1 / scale) is exactly 1
 // (FinishSpawning's re-place computes root * original^-1 * requested: exact only then).

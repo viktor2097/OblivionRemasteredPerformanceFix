@@ -182,7 +182,13 @@ inline void CreateAheadSelfTest(const opf::GameModule& game)
     bool ok = CreateAheadTestParams(tmpl, p) == 0;
     p[0x32] = 0xE4;  // the padding bits above the five flags are not compared
     ok = ok && CreateAheadTestParams(tmpl, p) == 0;
-    static const int kFields[] = {0x00, 0x08, 0x10, 0x18, 0x20, 0x28, 0x30, 0x31, 0x33, 0x34, 0x38, 0x40};
+    // +0x38..+0x3F is 8 bytes of uninitialized alignment padding before 16-byte-aligned TFunction Callable (+0x40):
+    // arbitrary non-zero stack garbage there must be ignored by both ParamsUsable and ParamsDiffer.
+    memcpy(p, tmpl, sizeof p);
+    memset(p + 0x38, 0xCC, 8);
+    Check(CreateAheadTestParams(tmpl, p) == 0 && CreateAheadTestParams(p, p) == 0,
+          "createahead: uninitialized alignment padding at FActorSpawnParameters+0x38..0x3F is ignored");
+    static const int kFields[] = {0x00, 0x08, 0x10, 0x18, 0x20, 0x28, 0x30, 0x31, 0x33, 0x34, 0x40};
     for (int o : kFields) {
         memcpy(p, tmpl, sizeof p);
         p[o] ^= 2;
@@ -194,7 +200,7 @@ inline void CreateAheadSelfTest(const opf::GameModule& game)
         ok = ok && CreateAheadTestParams(tmpl, p) == 0x33;
     }
     Check(ok, "createahead: parameters compare field by field (name, template, owner, instigator, level, parent, collision, scale "
-              "method, the five flags, name mode, object flags, no pre-spawn function: its callable and its storage)");
+              "method, the five flags, name mode, object flags, no pre-spawn function callable at +0x40)");
     memcpy(p, tmpl, sizeof p);
     p[0x10] = 1;  // an owner
     alignas(16) uint8_t notDeferred[0x80] = {};

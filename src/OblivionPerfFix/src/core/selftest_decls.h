@@ -1891,4 +1891,52 @@ void PsoWaitNoSpinTestSetOrig(void* origFn, bool enabled);
 void* PsoWaitNoSpinTestCall(void* psoEntry);
 void PsoWaitNoSpinTestGetStats(PsoWaitNoSpinStats* out);
 
+// ---- menus/web_browser_idle_skip.cpp (WebBrowserIdleSkip) ----
+struct WebBrowserIdleSkipStats {
+    uint64_t ticks = 0;
+    uint64_t skippedZeroWin = 0;
+    uint64_t skippedCefWork = 0;
+    uint64_t passMenu = 0;
+    uint64_t passLiveWin = 0;
+    uint64_t maxWinInPlay = 0;
+};
+bool WebBrowserIdleSkipTestDiscover(const GameModule& game, uint32_t outRvas[3], const char** why = nullptr);
+void WebBrowserIdleSkipTestSetup(void* fakeOrigTick, void* fakeOrigCefWork,
+                                 bool (*fakeFreeze)(int32_t*, int32_t*), bool enabled);
+bool WebBrowserIdleSkipTestCallTick(uint8_t* self, float dt);
+void WebBrowserIdleSkipTestCallCefWork();
+void WebBrowserIdleSkipTestGetStats(WebBrowserIdleSkipStats* out);
+
+// ---- streaming/cell_lock_wait_fast.cpp (CellLockWaitFast) ----
+struct CellLockWaitFastStats {
+    uint64_t waits = 0;
+    uint64_t spinHits = 0;
+    uint64_t kernelWaits = 0;
+    uint64_t wakes = 0;
+    uint64_t timeouts = 0;
+    uint64_t totalWaitUs = 0;
+    uint64_t maxWaitUs = 0;
+};
+bool CellLockWaitFastTestDiscover(const GameModule& game, uint32_t outRvas[5], const char** why = nullptr);
+void CellLockWaitFastTestSetup(void* fakeLock, void* fakeUnlock, void* fakeSleep, bool enabled);
+void CellLockWaitFastTestLockMutex(void* mutex, const char* tag);
+void CellLockWaitFastTestSleepWait(uint32_t sleepMs, uint8_t immediate);
+uintptr_t CellLockWaitFastTestUnlockMutex(void* mutex);
+void CellLockWaitFastTestGetStats(CellLockWaitFastStats* out);
+
+// ---- framegen/frame_cap_present_pace.cpp (FrameCapPresentPace) ----
+struct FrameCapPresentPaceStats {
+    uint64_t pacedFrames = 0;
+    uint64_t lateFrames = 0;
+    uint64_t resets = 0;
+    uint64_t fgYields = 0;
+    uint64_t vsyncPassthroughs = 0;
+    uint64_t gtSkips = 0;
+    uint64_t lastWaitUs = 0;
+};
+bool FrameCapPresentPaceTestDiscover(const GameModule& game, uint32_t outRvas[2], const char** why = nullptr);
+void FrameCapPresentPaceTestSetup(void* fakeOrigPresent, bool (*fakeFg)(), bool enabled);
+bool FrameCapPresentPaceTestPresent(void* viewport, int32_t syncInterval);
+void FrameCapPresentPaceTestGetStats(FrameCapPresentPaceStats* out);
+
 }  // namespace opf

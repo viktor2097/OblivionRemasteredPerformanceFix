@@ -108,6 +108,7 @@ bool FindFrameCapStart();
 uint8_t* AltarCommandSetter();  // Altar's command setter, bool (const {FString name, FString value}*, bool force); nullptr if not found
 bool InstallFrameCapStart(bool beforeGameCode, int mode);  // start-up only (version.dll and OBSE64 routes, while T's state is off)
 const uint32_t* FrameCapStartTestVendor();                 // self-test: GRHIVendorId as found through T's vendor check
+bool FrameCapStartFgActive();                              // frame_cap_start.cpp: Altar global FG active byte
 // ---- streaming/nanite_stream_buffers.cpp (NaniteInitialRootPages; the probe and minimums are lab-only) ----
 bool FindNaniteStreamBuffers();                   // ProcessNewResources' three resizes (the root-page variable is checked against it)
 int32_t* FindNaniteRootPagesVar();                // r.Nanite.Streaming.NumInitialRootPages' value (nullptr if not found)
@@ -399,6 +400,7 @@ bool InstallCapSleepSkip(bool beforeGameCode, int key);  // npc_pacing.cpp (CapS
 void SetCapSleepSkip(int bits, int maxMs, int addBack);  // monitor thread, each second (live once installed; addBack: lab only)
 void LogCapSleepSkipStats();                             // stats interval (no line when nothing ran)
 bool InstallMenuCloseCapSkip(bool beforeGameCode);       // npc_pacing.cpp (MenuCloseCapSkip): start-up, after NpcPacing
+bool NpcPacingEnsureCapRateHook(const char* key);        // npc_pacing.cpp: patches GetMaxTickRate call once (shared)
 void SetMenuCloseCapSkip(bool on);                       // monitor thread, each second (live once installed)
 void LogMenuCloseCapSkipStats();                         // stats interval (no line without a new close message)
 bool InstallMenuCloseMessages(bool beforeGameCode);      // menu_gpu_warm.cpp: the old engine's four close handlers counted (once, start-up)
@@ -3337,6 +3339,25 @@ void ShutdownD3dShaderCacheFast(bool otherThreadsEnded);
 bool InstallPsoWaitNoSpin(bool beforeGameCode, bool enabled);
 void SetPsoWaitNoSpin(bool enabled);
 void LogPsoWaitNoSpinStats();
+
+// ---- menus/web_browser_idle_skip.cpp (WebBrowserIdleSkip) ----
+bool InstallWebBrowserIdleSkip(bool beforeGameCode, bool enabled);
+void SetWebBrowserIdleSkip(bool enabled);
+void LogWebBrowserIdleSkipStats();
+
+// ---- streaming/cell_lock_wait_fast.cpp (CellLockWaitFast) ----
+bool InstallCellLockWaitFast(bool beforeGameCode, bool enabled);
+void SetCellLockWaitFast(bool enabled);
+void LogCellLockWaitFastStats();
+
+// ---- framegen/frame_cap_present_pace.cpp (FrameCapPresentPace) ----
+bool InstallFrameCapPresentPace(bool beforeGameCode, bool enabled);
+void SetFrameCapPresentPace(bool enabled);
+bool FrameCapPresentPaceOnRate(float rate, bool menuCut);
+bool FrameCapPresentPaceActive();
+bool FrameCapPresentPaceFgActive();
+uint64_t FrameCapPresentPaceLastWaitUs();
+void LogFrameCapPresentPaceStats();
 
 // ---- streaming/hlod_gap_fill.cpp (HlodGapFill) ----
 bool InstallHlodGapFill(bool beforeGameCode, bool enabled, const wchar_t* iniPath);

@@ -3387,16 +3387,19 @@ void EndFrameStats()
 }
 
 // The frame's unit budget: PacingBudgetMs, or, while a frame-rate cap holds the game thread (PacingUseSlack), the
-// time the cap would otherwise sleep: capped frame period - the game thread's own busy time - a margin.
+// time the cap would otherwise sleep — bounded to preserve >= 4 ms headroom and at most +2 ms over PacingBudgetMs
+// so a single capped frame never bursts 8-14 NPC units past the frame budget or creates Present phase spikes.
 uint64_t FrameBudget()
 {
     const uint64_t fixed = static_cast<uint64_t>(g.budgetUs.load(std::memory_order_relaxed));
     // only under a frame-rate cap (the engine's own GetMaxTickRate, read every frame)
     if (!g.useSlack.load(std::memory_order_relaxed) || g.capPeriodUs <= 0) return fixed;
-    const double slack = g.capPeriodUs - g.busyUs - static_cast<double>(kSlackMarginUs);
+    constexpr double kCappedHeadroomUs = 4000.0;
+    const double slack = g.capPeriodUs - g.busyUs - kCappedHeadroomUs;
     if (slack <= static_cast<double>(fixed)) return fixed;
     s.slackFrames.fetch_add(1, std::memory_order_relaxed);
-    const uint64_t b = static_cast<uint64_t>(slack);
+    const uint64_t maxSlackBudget = fixed + 2000ull;
+    const uint64_t b = std::min(static_cast<uint64_t>(slack), maxSlackBudget);
     AtomicMax(s.maxBudgetUs, b);
     return b;
 }
@@ -3463,6 +3466,13 @@ float CapRateHook(void* engine, float delta, bool allowSmoothing)
     g_capSkipCutS = 0;
     g_capNoWait = false;
     if (noWait && rate > 1.0f && rate < 1000.0f) {  // no wait, and nothing for CapSkipRestoreDelta: the engine's own step is right
+        FrameCapPresentPaceOnRate(rate, true);
+        g_capDeltaAddS = 0;
+        return 0.0f;
+    }
+    if (FrameCapPresentPaceOnRate(rate, false)) {
+        // Present-time pacing owns the frame-rate cap on the RHI thread: skip UE's GameThread frame-start sleep
+        // so variable GT work never phase-shifts Present() into 20-28 ms gaps.
         g_capDeltaAddS = 0;
         return 0.0f;
     }
@@ -3711,9 +3721,12 @@ void MaxTickRateHook(void* engine)
     ImpactPreloadFrame();  // ImpactPreload (loading/impact_preload.cpp): no-op unless installed and on
     RowPreloadGtFrame();   // RowPreload (streaming/row_preload.cpp): the menu / loading freeze for the OT (no-op unless installed)
     const uint64_t sleep = t1 - t0, period = g.lastPaceEnd ? t1 - g.lastPaceEnd : 0;
-    {  // CreateAhead (create_ahead.cpp): one SpawnActor half after a frame with slack, while nothing is held (no-op unless on)
+    const uint64_t effectiveSleep = FrameCapPresentPaceActive() ? FrameCapPresentPaceLastWaitUs() : sleep;
+    {  // CreateAhead (create_ahead.cpp): one SpawnActor half after a frame with real FPS-cap slack (never uncapped Reflex/FG sleep)
         const uint8_t* const tesNow = g.tes ? *g.tes : nullptr;
-        CreateAheadFrame(sleep, g.count != 0 || g.aheadDeferred, tesNow && tesNow[kTesTravelPending]);
+        const uint64_t createAheadSlackUs =
+            (g.capPeriodUs > 0.0 && !FrameCapPresentPaceFgActive()) ? effectiveSleep : 0;
+        CreateAheadFrame(createAheadSlackUs, g.count != 0 || g.aheadDeferred, tesNow && tesNow[kTesTravelPending]);
         g.aheadDeferred = false;
         // CellObjectPreload (streaming/cell_preload.cpp): the files of objects in cells loaded ahead (no-op unless on)
         CellObjectPreloadFrame(tesNow && tesNow[kTesTravelPending]);
@@ -3722,7 +3735,7 @@ void MaxTickRateHook(void* engine)
     g.lastPeriodUs = period > g.unitUs ? period - g.unitUs : 0;  // PacingHairActor fade rate: the frame without our units
     g.lastPaceEnd = t1;
     if (!period || period > 200000) return;
-    const uint64_t busyAll = period > sleep ? period - sleep : 0;
+    const uint64_t busyAll = period > effectiveSleep ? period - effectiveSleep : 0;
     const double busy = static_cast<double>(busyAll > g.spentUs ? busyAll - g.spentUs : 0);  // without our units
     g.busyUs = busy > g.busyUs ? busy : g.busyUs * 0.9 + busy * 0.1;
     float cap = 0;
@@ -4874,6 +4887,12 @@ bool PatchCapCall(const char* key)
     if (!ro.applied) { Log("%s: could not patch the call: not installed", key); return false; }
     done = true;
     return true;
+}
+
+bool NpcPacingEnsureCapRateHook(const char* key)
+{
+    if (!g.installed || !g.origMaxTick || !g_capCallSite) return false;
+    return PatchCapCall(key);
 }
 
 // ---- MenuCloseCapSkip ----

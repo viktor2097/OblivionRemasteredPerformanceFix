@@ -334,6 +334,12 @@ bool InstallFrameCapStart(bool beforeGameCode, int mode)
 // Production-called by render/rvt_rt_fast.cpp as well as self-tests.
 const uint32_t* FrameCapStartTestVendor() { return g_vendor; }
 
+// Read-only query of Altar's global Frame Generation flag (discovered by FindFrameCapStart).
+bool FrameCapStartFgActive()
+{
+    return util::SafeReadOr<uint8_t>(g_state, 0) != 0;
+}
+
 #ifdef OPF_SELFTEST
 bool FrameCapStartTestPatched()
 {

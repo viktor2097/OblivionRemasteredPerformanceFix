@@ -298,6 +298,9 @@ DWORD WINAPI MonitorThread(LPVOID)
         SetD3dShaderCacheFast(cfg.d3dShaderCacheNoCompress, cfg.d3dShaderCacheAsyncFlush);
         D3dShaderCacheFastTick();
         SetPsoWaitNoSpin(cfg.psoWaitNoSpin);
+        SetWebBrowserIdleSkip(cfg.webBrowserIdleSkip);
+        SetCellLockWaitFast(cfg.cellLockWaitFast);
+        SetFrameCapPresentPace(cfg.frameCapPresentPace);
         SetHlodGapFill(cfg.hlodGapFill);
         PsoCompileThreadPoolTick(cfg.psoCompileThreadPool, cfg.psoCompileThreadPoolPriority);  // start-up only: later changes are only logged
         IndirectArgBufferPoolTick(cfg.indirectArgBufferPool);  // start-up only: later changes are only logged
@@ -599,7 +602,7 @@ DWORD WINAPI MonitorThread(LPVOID)
                 {&LogChaosMaxPayloadSizeLive}, {&LogVtFileCacheSizeLive}, {&LogVtLockedIoPriorityStats}, {&LogVtGatherParallelStats},
                 {&LogIoCellFlushStats}, {&LogLegacyFaceGenSkipStats}, {&LogPhysicsPreDrainStats}, {&LogNavLayersFastStats},
                 {&LogPairingSyncFastStats}, {&LogTickQueuePrefetchStats}, {&LogChaosPushKeepStats}, {&LogPsoFirstBindWarmStats},
-                {&LogD3dShaderCacheFastStats}, {&LogPsoWaitNoSpinStats}, {&LogHlodGapFillStats}, {&LogEngineThreadCachesStats}, {&LogControlRigInitFastStats},
+                {&LogD3dShaderCacheFastStats}, {&LogPsoWaitNoSpinStats}, {&LogWebBrowserIdleSkipStats}, {&LogCellLockWaitFastStats}, {&LogFrameCapPresentPaceStats}, {&LogHlodGapFillStats}, {&LogEngineThreadCachesStats}, {&LogControlRigInitFastStats},
                 {&LogStreamChurnStats}, {&LogAllocatorTrimStats}, {&LogNpcPacingStats}, {&LogClothRegisterStats},
                 {&LogEquipRefreshOneSpawnStats}, {&LogUnfreezeClothStats}, {&LogClothBuildDeferStats}, {&LogParallelStaticBodiesStats},
                 {&LogPipelinedSceneAddStats}, {&LogPipelinedBodyCreationStats}, {&LogBusyWaitStats}, {&LogDirtyTreeQuickInsertStats},
@@ -1899,6 +1902,15 @@ void Init(const char* loadedVia, bool proxyOk, LoadStage requested)
     // PsoWaitNoSpin: eliminates UE 5.3's tight QueryPerformanceCounter spin under per-PSO SRW lock in
     // FD3D12PipelineState::InternalGetPipelineState (with reserve-worker handoff on TaskGraph workers).
     OPF_INSTALL("PsoWaitNoSpin", InstallPsoWaitNoSpin(beforeGameCode, cfg.psoWaitNoSpin));
+    // WebBrowserIdleSkip: skips UE 5.3's periodic idle CEF message-loop pump (CefDoMessageLoopWork) on
+    // the GameThread during active open-world gameplay when no live browser window exists.
+    OPF_INSTALL("WebBrowserIdleSkip", InstallWebBrowserIdleSkip(beforeGameCode, cfg.webBrowserIdleSkip));
+    // CellLockWaitFast: replaces blind Sleep([rdi+0x100]) retry waits in TES::s_CellLockMap keyed lock
+    // with brief spin + Dekker-ordered WaitOnAddress / WakeByAddressAll + bounded timeout fallback.
+    OPF_INSTALL("CellLockWaitFast", InstallCellLockWaitFast(beforeGameCode, cfg.cellLockWaitFast));
+    // FrameCapPresentPace: moves UE 5.3's in-game Frame Rate Limit (t.MaxFPS) wait from GameThread frame-start
+    // to Present-time (FD3D12Viewport::PresentChecked) when FG is off, eliminating 20-28 ms Present phase spikes.
+    if (g_pacingHooked) OPF_INSTALL("FrameCapPresentPace", InstallFrameCapPresentPace(beforeGameCode, cfg.frameCapPresentPace));
     // HlodGapFill: automatically fills missing distant HLOD0 landmarks (768 m) and clean detail geometry (320 m)
     // across all World Partition maps (L_Tamriel, L_SEWorld, modded WP maps) while keeping MainGrid at 128 m.
     OPF_INSTALL("HlodGapFill", InstallHlodGapFill(beforeGameCode, cfg.hlodGapFill, g_iniPath.c_str()));
