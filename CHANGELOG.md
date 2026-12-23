@@ -9,6 +9,41 @@ Downloads, checksums and build attestations: https://github.com/LTSharpe/Oblivio
 Bug fixes say whose bug it was: **game bug** = also happens without OblivionPerfFix (in the game, its engine or a
 driver library); **our bug** = caused by an earlier version of OblivionPerfFix.
 
+## 2.0.2-beta2
+2026-12-23. Beta fork update on top of `2.0.2-beta1` (Steam build 19115871; also Xbox / PC Game Pass and OBSE64).
+
+**In short:** eliminates in-game FPS cap sawtooth jitter (`FrameCapPresentPace=1`), stops periodic 8–20 ms idle
+Chromium browser stalls on the GameThread during open-world play (`WebBrowserIdleSkip=1`), replaces blind `Sleep()`
+cell-lock retries with immediate OS wait/wake (`CellLockWaitFast=1`), and fixes the `CreateAhead` parameter-padding
+regression so pre-built NPCs actually work again under frame caps without interfering with uncapped Frame Generation /
+Reflex.
+
+### Fixed & Added since 2.0.2-beta1
+- **Present-time in-game FPS cap pacing** (`FrameCapPresentPace=1`, game engine behaviour; live toggle): Unreal Engine
+  5.3's built-in Frame Rate Limit (`t.MaxFPS`) sleeps on the GameThread at frame *start*, so any swing in CPU work
+  shows up 1:1 as Present jitter on screen (turning a 60 FPS cap into 10–27 ms sawtooth even when every frame beats
+  16.67 ms). Moving the cap wait to `FD3D12Viewport::PresentChecked` with a high-resolution waitable timer + sub-ms
+  finish spin flattens 60 FPS cap pacing in real 4K Ultra Hardware Lumen horse riding (`P99 Present jitter 5.99 → 0.23 ms`,
+  `P99 Monitor Flip jitter 6.75 → 0.58 ms`, `1% Low 50.7 → 59.6 FPS`, `0.1% Low 40.7 → 59.3 FPS`, frames `>= 20 ms`:
+  `33 → 0`). Uses closed-loop VSync detection (works with VSync OFF, G-Sync/FreeSync `Hz - 3`, fixed-Hz VSync,
+  multi-monitor, and driver overrides) and automatically yields whenever DLSS-G / FSR FG / XeSS FG is active. Trades
+  ~1 frame of latency when capped (same tradeoff as RTSS/Special K); set `FrameCapPresentPace=0` for stock UE cap.
+- **Idle Chromium browser tick suppression** (`WebBrowserIdleSkip=1`, game engine behaviour; live toggle): UE keeps
+  `FWebBrowserSingleton::Tick` / `CefDoMessageLoopWork()` running on the GameThread during open-world gameplay even
+  with zero browser windows open, causing periodic 8–20 ms main-thread stalls every few seconds. Now skipped in active
+  gameplay when zero live browser windows exist; menus, pause screens, title/EULA overlays, loading screens, and any
+  active browser window pass straight through untouched.
+- **Fast cell-lock wait/wake** (`CellLockWaitFast=1`, game engine behaviour; live toggle): replaces blind `Sleep()`
+  retries inside `TES::s_CellLockMap` lock contention with a brief spin and Dekker-ordered `WaitOnAddress` /
+  `WakeByAddressAll` (keeping the stock sleep duration as a bounded safety timeout).
+- **`CreateAhead` + NPC pacing fixes** (`CreateAhead`, `NpcCreationPacing`, our bug / game behaviour):
+  - Fixed `ParamsUsable` / `ParamsDiffer` rejecting uninitialized 8-byte alignment padding at
+    `FActorSpawnParameters+0x38..+0x3F`, restoring `CreateAhead` pre-building & adoption under FPS caps.
+  - Guarded `CreateAhead` slack detection so uncapped NVIDIA Reflex / Frame Gen sleeps are never mistaken for FPS-cap
+    slack (`2× FG` 4K horse gallop improves `1% Low 128.4 → 132.7 FPS`, `Max 14.5 → 13.2 ms`, `0` regressions on Tamriel
+    300 m/s stress).
+  - Bounded `PacingUseSlack` bursts under an active frame cap to prevent oversized single-frame NPC pacing spikes.
+
 ## 2.0.2-beta1
 2026-12-21. Beta fork build on top of OblivionPerfFix 2.0.2 (Steam build 19115871; also Xbox / PC Game Pass and OBSE64).
 
